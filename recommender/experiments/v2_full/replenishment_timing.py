@@ -1,0 +1,1211 @@
+"""Strictly causal (< as_of_date) replenishment timing features (`CUST_11` & `cand_43`) for `v2_full`.
+
+Precomputes bounded nonlinear timing features using robust gap standard deviation (`sigma`) and
+canonical-volume quantity adjustment so the fast bilinear cross-attention bias can interact with
+replenishment timing directly without requiring a slow pairwise attention MLP.
+
+Deleted / superseded redundant or zero-correlation features (NOT fed to the model):
+  - `customer_overdue_ratio` (removed in `CUST_7`)
+  - old naive `cust_due_delta_norm` (Pearson r=0.937 with `cust_due_z_norm`)
+  - old naive `base_sku_urgency` (col 4 of `cand_42`, replaced in-place by `item_qty_due_z_norm`)
+  - `item_due_z_norm` (Pearson r=0.929 with `item_qty_due_z_norm`; superseded by quantity-adjusted z)
+  - `item_last_vs_avg_vol_norm` (near-zero standalone correlation r=-0.042; volume info folded into `item_qty_due_z_norm`)
+  - raw `median_gap`, raw `std`/`IQR`, raw `last_vol`, raw `avg_vol`, raw `last_gap`, raw `n_gaps`
+
+Kept orthogonal absolute-recency anchors (verified via train-only logistic CV):
+  - `customer_age` (col 0 of `CUST_7`) and `days_since_last_base_sku_buy_norm` (col 3 of `cand_42`),
+    because scale-free z-scores divide out absolute timescale (`7d` vs `180d` cycles).
+
+Active derived timing features (ZERO collinear pairs |r| >= 0.80):
+  - Customer Token 0 (`CUST_11 = CUST_7 + cust_timing_4`, 11D total):
+      7. `cust_due_z_norm`    = tanh(z_cust / 2),  z_cust = (days_since_last - cust_med_gap) / sigma_cust
+      8. `cust_cycle_peak`    = exp(-0.5 * z_cust^2)
+      9. `cust_gap_trend`     = tanh((last_gap - cust_med_gap) / max(cust_med_gap, 7))
+     10. `cust_cadence_conf`  = min(1, log1p(n_gaps) / log1p(20))
+  - Per-Item Candidate (`cand_43`, keeps non-repeat cols 5..41 untouched for OptionAUnseenHead):
+      4. `item_qty_due_z_norm` = tanh(z_item_qty / 2)   [replaces deleted `base_sku_urgency`; canonical-volume days-of-supply]
+     42. `item_cycle_peak`     = exp(-0.5 * z_item^2)   [strongest single repeat timing signal, Train ROC-AUC 0.6981]
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+
+from recommender.artifacts import atomic_json, file_digest, json_digest
+from recommender.catalogue import load_product_catalogue
+from recommender.experiments.roadmap_v2.parsed_spec_features import parse_pack_size_liters_kg
+from recommender.sequences import DAYS_PER_YEAR, PURCHASE_DATE_ORIGIN
+from recommender.shared_data import atomic_torch_save
+
+from .config import (
+    PREPARED_ROOT,
+    RAW_ITEMS_PATH,
+    TEST_START_V2,
+    TRAIN_CUTOFF_V2,
+    load_v2_development_purchases,
+)
+from .extra_features import (
+    CAND_42_FEATURE_NAMES,
+    CUST_7_FEATURE_NAMES,
+    NUM_CAND_42_FEATURES,
+    NUM_CUST_7_FEATURES,
+    prune_cust_7,
+)
+from .prepare_v2_full import load_prepared_metadata
+from .provenance import input_digest
+
+REPLENISHMENT_TIMING_CACHE_VERSION: int = 3
+MIN_ROBUST_GAP_STD_DAYS: float = 3.0
+MAX_ROBUST_GAP_STD_DAYS: float = 180.0
+_IQR_TO_STD: float = 1.3489795003921634
+_LOG1P_20: float = math.log1p(20.0)
+_LOG1P_365: float = math.log1p(365.0)
+
+CUST_TIMING_4_NAMES: Tuple[str, ...] = (
+    "cust_due_z_norm",
+    "cust_cycle_peak",
+    "cust_gap_trend",
+    "cust_cadence_conf",
+)
+CUST_11_TIMING_FEATURE_NAMES: Tuple[str, ...] = CUST_7_FEATURE_NAMES + CUST_TIMING_4_NAMES
+NUM_CUST_11_TIMING_FEATURES: int = len(CUST_11_TIMING_FEATURE_NAMES)
+assert NUM_CUST_11_TIMING_FEATURES == 11
+
+ITEM_TIMING_2_NAMES: Tuple[str, ...] = (
+    "item_qty_due_z_norm",
+    "item_cycle_peak",
+)
+# Col 4 replaces deleted `base_sku_urgency`; cols 5..41 remain exact CAND_42_NON_REPEAT_INDICES!
+CAND_43_TIMING_FEATURE_NAMES: Tuple[str, ...] = (
+    CAND_42_FEATURE_NAMES[:4]
+    + ("item_qty_due_z_norm",)
+    + CAND_42_FEATURE_NAMES[5:]
+    + ("item_cycle_peak",)
+)
+NUM_CAND_43_TIMING_FEATURES: int = len(CAND_43_TIMING_FEATURE_NAMES)
+assert NUM_CAND_43_TIMING_FEATURES == 43
+assert CAND_43_TIMING_FEATURE_NAMES[4] == "item_qty_due_z_norm"
+assert CAND_43_TIMING_FEATURE_NAMES[42] == "item_cycle_peak"
+assert CAND_43_TIMING_FEATURE_NAMES[5:42] == CAND_42_FEATURE_NAMES[5:42]
+
+
+def robust_gap_std(
+    gaps: Sequence[float] | np.ndarray,
+    *,
+    fallback_std: float = 15.0,
+    min_std: float = MIN_ROBUST_GAP_STD_DAYS,
+    max_std: float = MAX_ROBUST_GAP_STD_DAYS,
+) -> float:
+    """Compute outlier-resistant gap spread `sigma` in days from strictly past inter-order intervals.
+
+    - `k < 2`: returns train-only cross-customer `fallback_std` (floored at `min_std`).
+    - `k == 2`: shrinks `std` 50/50 toward `fallback_std` so 2 noisy intervals don't overfit.
+    - `k >= 3`: caps raw `std` at `1.5 * (IQR / 1.349)` so one anomalous shutdown doesn't explode
+      `sigma`, while preserving genuine erratic buyer variance.
+    """
+    fb = float(np.clip(fallback_std, min_std, max_std))
+    arr = np.asarray(gaps, dtype=np.float64)
+    k = len(arr)
+    if k < 2:
+        return fb
+    raw_std = float(np.std(arr, ddof=0))
+    if k == 2:
+        return float(np.clip(0.5 * raw_std + 0.5 * fb, min_std, max_std))
+    q25, q75 = np.percentile(arr, [25.0, 75.0])
+    sigma_iqr = float((q75 - q25) / _IQR_TO_STD)
+    capped = min(raw_std, 1.5 * sigma_iqr)
+    return float(np.clip(capped, min_std, max_std))
+
+
+def _category_by_bn(catalogue, pid_to_bn_idx):
+    categories = {}
+    if "product_category" in catalogue:
+        for pid, category in zip(catalogue["product_id"], catalogue["product_category"], strict=True):
+            bn = pid_to_bn_idx.get(str(pid).strip())
+            if bn is not None and pd.notna(category) and str(category).strip():
+                categories.setdefault(bn, str(category).strip())
+    return categories
+
+
+class _GapHistogram(Counter):
+    """Exact linear quantiles of integer day gaps without retaining individual events."""
+
+    def summary(self, fallback_std):
+        days, counts = np.array(sorted(self.items()), dtype=np.float64).T
+        cumulative = counts.cumsum()
+        n = cumulative[-1]
+        ranks = (n - 1) * np.array([0.25, 0.5, 0.75])
+        lo = days[np.searchsorted(cumulative, np.floor(ranks), side="right")]
+        hi = days[np.searchsorted(cumulative, np.ceil(ranks), side="right")]
+        q25, median, q75 = lo + (ranks % 1) * (hi - lo)
+        mean = np.dot(days, counts) / n
+        std = math.sqrt(np.dot((days - mean)**2, counts) / n)
+        if n < 2:
+            sigma = fallback_std
+        elif n == 2:
+            sigma = (std + fallback_std) / 2
+        else:
+            sigma = min(std, 1.5 * (q75 - q25) / _IQR_TO_STD)
+        return float(np.clip(median, 1, 365)), float(np.clip(sigma, 3, 180))
+
+
+class _ExpandingPriors:
+    def __init__(self, categories, min_observations):
+        self.categories = categories
+        self.minimum = min_observations
+        self.customers = _GapHistogram()
+        self.items = _GapHistogram()
+        self.by_category = defaultdict(_GapHistogram)
+        self.by_product = defaultdict(_GapHistogram)
+        self.cache = {}
+
+    def add_item(self, bn, gap):
+        self.items[gap] += 1
+        self.by_product[bn][gap] += 1
+        if bn in self.categories:
+            self.by_category[self.categories[bn]][gap] += 1
+
+    def customer_prior(self):
+        if "customer" not in self.cache:
+            if self.customers:
+                median, _ = self.customers.summary(15)
+                self.cache["customer"] = self.customers.summary(max(median / 2, 10))
+            else:
+                self.cache["customer"] = (30.0, 15.0)
+        return self.cache["customer"]
+
+    def item_prior(self, bn):
+        if bn not in self.cache:
+            if "item" not in self.cache:
+                customer = self.customer_prior()
+                self.cache["item"] = self.items.summary(customer[1]) if self.items else customer
+            prior = self.cache["item"]
+            for hist in (self.by_product[bn], self.by_category[self.categories.get(bn)]):
+                if hist.total() >= self.minimum:
+                    prior = hist.summary(prior[1])
+                    break
+            self.cache[bn] = prior
+        return self.cache[bn]
+
+
+def _customer_timing(days, query_day, prior):
+    age = query_day - days[-1]
+    median, sigma = prior
+    trend = confidence = 0.0
+    if len(days) >= 2:
+        gaps = np.diff(days)
+        median = max(1.0, float(np.median(gaps)))
+        sigma = robust_gap_std(gaps, fallback_std=sigma)
+        trend = math.tanh((gaps[-1] - median) / max(median, 7))
+        confidence = min(1.0, math.log1p(len(gaps)) / _LOG1P_20)
+    z = (age - median) / sigma
+    return (math.tanh(z / 2), math.exp(-0.5 * min(z*z, 60)), trend, confidence), median, sigma
+
+
+def _item_timing(state, query_day, prior):
+    days, total_volume, last_volume = state
+    age = query_day - days[-1]
+    median, sigma = prior
+    ratio = 1.0
+    if len(days) >= 2:
+        gaps = np.diff(days)
+        median = max(1.0, float(np.median(gaps)))
+        sigma = robust_gap_std(gaps, fallback_std=sigma)
+        prior_average = (total_volume - last_volume) / (len(days) - 1)
+        if prior_average > 1e-6 and last_volume > 1e-6:
+            ratio = min(4.0, max(0.25, last_volume / prior_average))
+    z = (age - median) / sigma
+    qty_z = (age - max(1.0, median * ratio)) / sigma
+    return (math.tanh(qty_z / 2), math.exp(-0.5 * min(z*z, 60))), median, z, ratio
+
+
+def validate_development_events(purchases, test_start):
+    boundary = pd.Timestamp(test_start).normalize()
+    dates = pd.to_datetime(purchases["purchase_date"], format="mixed")
+    if boundary > TEST_START_V2 or dates.isna().any() or dates.ge(boundary).any():
+        raise ValueError(f"Expected development purchases strictly < {boundary.date()}")
+
+
+def compute_train_only_replenishment_priors(
+    dev_purchases: pd.DataFrame,
+    universe: Mapping[str, Any],
+    catalogue: pd.DataFrame,
+    *,
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    min_observations: int = 3,
+) -> Dict[str, Any]:
+    """Compute strictly train-only (`< train_cutoff`) cross-customer median & robust-std gap priors.
+
+    Every gap is computed within each `(customer_id, base_name)` (or `customer_id`) first, then
+    aggregated across training customers with hierarchical backoff:
+      `product (>= min_observations) -> category -> global item -> global customer`.
+    """
+    train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
+    if train_cutoff_ts > TRAIN_CUTOFF_V2:
+        raise ValueError("Train cutoff exceeds TRAIN_CUTOFF_V2")
+    df = dev_purchases[["customer_id", "purchase_date", "product_id"]].copy()
+    df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
+    df = df.loc[df["purchase_date"] < train_cutoff_ts].copy()
+    if df.empty:
+        raise ValueError(f"No training purchases found strictly < {train_cutoff_ts.date()}.")
+
+    df["customer_id"] = df["customer_id"].astype(str).str.strip()
+    df["product_id"] = df["product_id"].astype(str).str.strip()
+    df["day"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
+
+    # 1. Global cross-customer inter-order gap median & robust std
+    cust_order_days = (
+        df[["customer_id", "day"]]
+        .drop_duplicates()
+        .sort_values(["customer_id", "day"], kind="mergesort")
+    )
+    all_cust_gaps: List[np.ndarray] = []
+    for _, grp in cust_order_days.groupby("customer_id", sort=False):
+        d = grp["day"].to_numpy(dtype=np.int64)
+        if len(d) >= 2:
+            all_cust_gaps.append(np.diff(d))
+    if all_cust_gaps:
+        cat_cust_gaps = np.concatenate(all_cust_gaps)
+        global_cust_gap = float(np.clip(np.median(cat_cust_gaps), 1.0, 365.0))
+        global_cust_std = robust_gap_std(cat_cust_gaps, fallback_std=max(0.5 * global_cust_gap, 10.0))
+    else:
+        global_cust_gap = 30.0
+        global_cust_std = 15.0
+
+    # 2. Per-product (base_name) cross-customer within-customer reorder gap median & robust std
+    by_bn = universe["bn_to_idx"]
+    all_pid_to_bn = universe["all_pid_to_bn"]
+    n_bn = int(universe["num_base_names"])
+    pid_to_bn_idx = {str(p).strip(): by_bn[b] for p, b in all_pid_to_bn.items() if b in by_bn}
+
+    df["bn_idx"] = df["product_id"].map(pid_to_bn_idx)
+    df_bn = df.dropna(subset=["bn_idx"]).copy()
+    df_bn["bn_idx"] = df_bn["bn_idx"].astype(np.int64)
+    cb_days = (
+        df_bn[["customer_id", "bn_idx", "day"]]
+        .drop_duplicates()
+        .sort_values(["bn_idx", "customer_id", "day"], kind="mergesort")
+    )
+
+    gaps_by_bn: Dict[int, List[np.ndarray]] = defaultdict(list)
+    for (_, bn_i), grp in cb_days.groupby(["customer_id", "bn_idx"], sort=False):
+        d = grp["day"].to_numpy(dtype=np.int64)
+        if len(d) >= 2:
+            gaps_by_bn[int(bn_i)].append(np.diff(d))
+
+    bn_to_cat = _category_by_bn(catalogue, pid_to_bn_idx)
+
+    all_item_gaps: List[np.ndarray] = []
+    gaps_by_cat: Dict[str, List[np.ndarray]] = defaultdict(list)
+    bn_gap_arrays: Dict[int, np.ndarray] = {}
+    for bn_i, g_list in gaps_by_bn.items():
+        merged = np.concatenate(g_list)
+        bn_gap_arrays[bn_i] = merged
+        all_item_gaps.append(merged)
+        cat_name = bn_to_cat.get(bn_i)
+        if cat_name is not None:
+            gaps_by_cat[cat_name].append(merged)
+
+    if all_item_gaps:
+        cat_item_gaps = np.concatenate(all_item_gaps)
+        global_item_gap = float(np.clip(np.median(cat_item_gaps), 1.0, 365.0))
+        global_item_std = robust_gap_std(cat_item_gaps, fallback_std=global_cust_std)
+    else:
+        global_item_gap = global_cust_gap
+        global_item_std = global_cust_std
+
+    cat_medians: Dict[str, float] = {}
+    cat_stds: Dict[str, float] = {}
+    for cname, g_list in gaps_by_cat.items():
+        merged = np.concatenate(g_list)
+        if len(merged) >= int(min_observations):
+            cat_medians[cname] = float(np.clip(np.median(merged), 1.0, 365.0))
+            cat_stds[cname] = robust_gap_std(merged, fallback_std=global_item_std)
+
+    prod_med = np.full(n_bn, global_item_gap, dtype=np.float32)
+    prod_std = np.full(n_bn, global_item_std, dtype=np.float32)
+    n_direct = 0
+    n_cat_fb = 0
+    n_global_fb = 0
+    for bn_i in range(n_bn):
+        g = bn_gap_arrays.get(bn_i)
+        if g is not None and len(g) >= int(min_observations):
+            prod_med[bn_i] = float(np.clip(np.median(g), 1.0, 365.0))
+            prod_std[bn_i] = robust_gap_std(g, fallback_std=global_item_std)
+            n_direct += 1
+        elif bn_to_cat.get(bn_i) in cat_medians:
+            cname = bn_to_cat[bn_i]
+            prod_med[bn_i] = cat_medians[cname]
+            prod_std[bn_i] = cat_stds[cname]
+            n_cat_fb += 1
+        else:
+            prod_med[bn_i] = global_item_gap
+            prod_std[bn_i] = global_item_std
+            n_global_fb += 1
+
+    return {
+        "train_cutoff": str(train_cutoff_ts.date()),
+        "min_observations": int(min_observations),
+        "global_cust_median_gap_days": global_cust_gap,
+        "global_cust_std_gap_days": global_cust_std,
+        "global_item_median_gap_days": global_item_gap,
+        "global_item_std_gap_days": global_item_std,
+        "product_median_gap_days": prod_med,
+        "product_std_gap_days": prod_std,
+        "stats": {
+            "num_base_names": n_bn,
+            "products_direct_prior": n_direct,
+            "products_category_fallback": n_cat_fb,
+            "products_global_fallback": n_global_fb,
+            "total_train_cust_gaps": int(sum(len(x) for x in all_cust_gaps)),
+            "total_train_item_gaps": int(sum(len(x) for x in all_item_gaps)),
+        },
+    }
+
+
+def _build_pid_to_bn_and_pack_vol(
+    catalogue: pd.DataFrame,
+    universe: Mapping[str, Any],
+) -> Dict[str, Tuple[int, float]]:
+    """Map every `product_id` to `(bn_idx, canonical_pack_volume_liters_kg)` (fallback `1.0` if unitless)."""
+    by_bn = universe["bn_to_idx"]
+    all_pid_to_bn = universe["all_pid_to_bn"]
+    pid_to_bn_idx = {str(p).strip(): int(by_bn[b]) for p, b in all_pid_to_bn.items() if b in by_bn}
+
+    pid_vol: Dict[str, float] = {}
+    if "product_id" in catalogue.columns and "product_name" in catalogue.columns:
+        for pid, pname in zip(catalogue["product_id"], catalogue["product_name"], strict=True):
+            p_str = str(pid).strip()
+            vol = None if pd.isna(pname) else parse_pack_size_liters_kg(str(pname))
+            pid_vol[p_str] = float(vol) if (vol is not None and math.isfinite(vol) and vol > 0.0) else 1.0
+
+    return {pid: (bn_i, pid_vol.get(pid, 1.0)) for pid, bn_i in pid_to_bn_idx.items()}
+
+
+def compute_replenishment_timing_arrays(
+    *,
+    dev_purchases: pd.DataFrame,
+    catalogue: pd.DataFrame,
+    universe: Mapping[str, Any],
+    priors: Mapping[str, Any],
+    splits: Mapping[str, Mapping[str, Any]],
+    item_out_paths: Mapping[str, Path],
+    test_start: pd.Timestamp = TEST_START_V2,
+) -> Dict[str, torch.Tensor]:
+    """Compute strictly causal (`< as_of_date`) `cust_timing_4` & `item_timing_4` across splits.
+
+    Single chronological pass over `< test_start` purchases:
+      - Same-day multi-pack lines for the same `(customer, base_name)` are summed into one event's
+        canonical volume (`quantity * pack_size_liters_kg`).
+      - Every query `(cid, query_day)` reads ONLY strictly prior events (`event_day < query_day`).
+      - Writes `(N_rows, N_bn, 4)` float16 memmaps to `item_out_paths[split_name]`.
+      - Returns `{split_name: cust_timing_4_tensor (N_rows, 4) float32}`.
+    """
+    test_start_ts = pd.Timestamp(test_start).normalize()
+    n_bn = int(universe["num_base_names"])
+    prod_med_prior = np.asarray(priors["product_median_gap_days"], dtype=np.float32)
+    prod_std_prior = np.asarray(priors["product_std_gap_days"], dtype=np.float32)
+    fb_cust_med = float(priors["global_cust_median_gap_days"])
+    fb_cust_std = float(priors["global_cust_std_gap_days"])
+
+    pid_map = _build_pid_to_bn_and_pack_vol(catalogue, universe)
+
+    validate_development_events(dev_purchases, test_start_ts)
+    cutoff = pd.Timestamp(priors["train_cutoff"])
+    cutoff_day = (cutoff - PURCHASE_DATE_ORIGIN).days
+    if cutoff > TRAIN_CUTOFF_V2 or cutoff > test_start_ts:
+        raise ValueError("Invalid prior cutoff")
+    rolling = _ExpandingPriors(
+        _category_by_bn(catalogue, {pid: pair[0] for pid, pair in pid_map.items()}),
+        priors["min_observations"],
+    )
+
+    # Filter & aggregate purchases strictly < test_start
+    df = dev_purchases[["customer_id", "purchase_date", "product_id", "quantity"]].copy()
+    df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
+    if bool(df["purchase_date"].isna().any()) or bool(df["purchase_date"].ge(test_start_ts).any()):
+        raise ValueError(f"Expected development purchases strictly < {test_start_ts.date()}.")
+    df["customer_id"] = df["customer_id"].astype(str).str.strip()
+    df["product_id"] = df["product_id"].astype(str).str.strip()
+    df["day"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
+    df["qty"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0.0).clip(lower=0.0)
+
+    # Collapse customer-level order days (all paid merchandise lines) and (customer, day, bn_idx) canonical volumes
+    mapped_bn = df["product_id"].map(lambda p: pid_map[p][0] if p in pid_map else -1)
+    mapped_pack = df["product_id"].map(lambda p: pid_map[p][1] if p in pid_map else 1.0)
+    df["bn_idx"] = mapped_bn.astype(np.int64)
+    df["canon_vol"] = (df["qty"].to_numpy(dtype=np.float64) * mapped_pack.to_numpy(dtype=np.float64))
+
+    # Build day-grouped purchase stream sorted chronologically
+    cust_day_events: Dict[int, List[str]] = defaultdict(list)
+    for day_val, grp in df[["day", "customer_id"]].drop_duplicates().groupby("day", sort=True):
+        cust_day_events[int(day_val)] = grp["customer_id"].tolist()
+
+    df_bn = df.loc[df["bn_idx"] >= 0]
+    bn_day_events: Dict[int, List[Tuple[str, int, float]]] = defaultdict(list)
+    if not df_bn.empty:
+        agg_bn = (
+            df_bn.groupby(["day", "customer_id", "bn_idx"], sort=True)["canon_vol"]
+            .sum()
+            .reset_index()
+        )
+        for day_val, grp in agg_bn.groupby("day", sort=True):
+            bn_day_events[int(day_val)] = list(
+                zip(
+                    grp["customer_id"].tolist(),
+                    grp["bn_idx"].astype(int).tolist(),
+                    grp["canon_vol"].astype(float).tolist(),
+                    strict=True,
+                )
+            )
+
+    event_days_sorted = sorted(set(cust_day_events.keys()) | set(bn_day_events.keys()))
+
+    # Allocate outputs and gather all queries across splits sorted by query_day
+    cust_out: Dict[str, np.ndarray] = {}
+    item_mms: Dict[str, np.memmap] = {}
+    queries: List[Tuple[int, str, int, str]] = []
+    for s_name, meta in splits.items():
+        cids = list(meta["customer_ids"])
+        query_days = meta["prediction_days"]
+        limit_day = (test_start_ts - PURCHASE_DATE_ORIGIN).days
+        if (query_days.ndim != 1 or not torch.isfinite(query_days).all()
+                or (query_days != query_days.round()).any() or (query_days >= limit_day).any()):
+            raise ValueError("Timing query outside development dates")
+        qdays = query_days.long().tolist()
+        n_rows = len(cids)
+        cust_out[s_name] = np.zeros((n_rows, 4), dtype=np.float32)
+        item_out_paths[s_name].parent.mkdir(parents=True, exist_ok=True)
+        mm = np.lib.format.open_memmap(
+            item_out_paths[s_name],
+            mode="w+",
+            dtype=np.float16,
+            shape=(n_rows, n_bn, 2),
+        )
+        mm[:] = 0.0
+        item_mms[s_name] = mm
+        for row_i, (cid, qd) in enumerate(zip(cids, qdays, strict=True)):
+            queries.append((int(qd), s_name, row_i, str(cid)))
+
+    queries.sort(key=lambda t: t[0])
+
+    # Running strictly-prior per-customer and per-(customer, bn) histories
+    cust_order_days: Dict[str, List[int]] = defaultdict(list)
+    # item_state[cid][bn_idx] = [days_list, vol_sum, last_vol]
+    item_state: Dict[str, Dict[int, List[Any]]] = defaultdict(dict)
+
+    ev_ptr = 0
+    n_ev_days = len(event_days_sorted)
+
+    for q_day, s_name, row_i, cid in queries:
+        # Advance purchase stream strictly BEFORE q_day (event_day < q_day)
+        while ev_ptr < n_ev_days and event_days_sorted[ev_ptr] < q_day:
+            e_day = event_days_sorted[ev_ptr]
+            rolling.cache.clear()
+            for c_ev in cust_day_events.get(e_day, ()):
+                if e_day < cutoff_day and cust_order_days[c_ev]:
+                    rolling.customers[e_day - cust_order_days[c_ev][-1]] += 1
+                cust_order_days[c_ev].append(e_day)
+            for c_ev, bn_i, c_vol in bn_day_events.get(e_day, ()):
+                st = item_state[c_ev].get(bn_i)
+                if st is None:
+                    item_state[c_ev][bn_i] = [[e_day], float(c_vol), float(c_vol)]
+                else:
+                    if e_day < cutoff_day:
+                        rolling.add_item(bn_i, e_day - st[0][-1])
+                    st[0].append(e_day)
+                    st[1] += float(c_vol)
+                    st[2] = float(c_vol)
+            ev_ptr += 1
+
+        # 1. Customer-level timing features (4D)
+        c_days = cust_order_days.get(cid)
+        if c_days:
+            prior = rolling.customer_prior() if q_day < cutoff_day else (fb_cust_med, fb_cust_std)
+            cust_out[s_name][row_i] = _customer_timing(c_days, q_day, prior)[0]
+        for bn_i, state in item_state.get(cid, {}).items():
+            prior = (rolling.item_prior(bn_i) if q_day < cutoff_day
+                     else (prod_med_prior[bn_i], prod_std_prior[bn_i]))
+            item_mms[s_name][row_i, bn_i] = _item_timing(state, q_day, prior)[0]
+
+    for mm in item_mms.values():
+        mm.flush()
+    del item_mms
+
+    return {s_name: torch.from_numpy(arr) for s_name, arr in cust_out.items()}
+
+
+def build_or_load_positive_timing_cache(
+    *,
+    prepared_root: Path = PREPARED_ROOT,
+    raw_items_path: Path = RAW_ITEMS_PATH,
+    dev_purchases: Optional[pd.DataFrame] = None,
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    test_start: pd.Timestamp = TEST_START_V2,
+    force: bool = False,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Build or reuse sealed positive-split replenishment timing cache (`item_timing_4`, `cust_timing_4`, `priors`)."""
+    prepared_root = Path(prepared_root)
+    shared_meta, tr_meta, va_meta = load_prepared_metadata(
+        prepared_root, train_cutoff=train_cutoff, test_start=test_start
+    )
+    if dev_purchases is None:
+        dev_purchases = load_v2_development_purchases()
+    validate_development_events(dev_purchases, test_start)
+    items_sha = file_digest(raw_items_path)
+    identity = json_digest(
+        {
+            "version": REPLENISHMENT_TIMING_CACHE_VERSION,
+            "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
+            "test_start": str(pd.Timestamp(test_start).normalize()),
+            "num_base_names": int(shared_meta["universe"]["num_base_names"]),
+            "base_names": list(shared_meta["universe"]["base_names"]),
+            "train_pos_count": len(tr_meta["customer_ids"]),
+            "val_pos_count": len(va_meta["customer_ids"]),
+            "items_sha256": items_sha,
+            "inputs": input_digest((dev_purchases, shared_meta["universe"],
+                                    tr_meta["customer_ids"], tr_meta["prediction_days"],
+                                    va_meta["customer_ids"], va_meta["prediction_days"])),
+        }
+    )
+    cache_dir = prepared_root / "replenishment_timing" / identity
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = cache_dir / "manifest.json"
+    expected_files = (
+        "priors.pt",
+        "pos_train_cust_timing_4.pt",
+        "pos_val_cust_timing_4.pt",
+        "pos_train_item_timing_2.npy",
+        "pos_val_item_timing_2.npy",
+    )
+    if not force and manifest_path.is_file() and all((cache_dir / f).is_file() for f in expected_files):
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("identity") == identity and all(
+            manifest.get("output_sha256", {}).get(f) == file_digest(cache_dir / f) for f in expected_files
+        ):
+            print(f"[v2-timing] Reusing verified positive timing cache -> {manifest_path}", flush=True)
+            return cache_dir, manifest
+
+    t0 = time.perf_counter()
+    catalogue = load_product_catalogue(raw_items_path)
+    priors = compute_train_only_replenishment_priors(
+        dev_purchases, shared_meta["universe"], catalogue, train_cutoff=train_cutoff
+    )
+    print(
+        f"[v2-timing] Building positive replenishment timing cache ({len(tr_meta['customer_ids']):,} tr, "
+        f"{len(va_meta['customer_ids']):,} va) | priors: cust_med={priors['global_cust_median_gap_days']:.1f}d, "
+        f"cust_std={priors['global_cust_std_gap_days']:.1f}d, item_med={priors['global_item_median_gap_days']:.1f}d, "
+        f"item_std={priors['global_item_std_gap_days']:.1f}d...",
+        flush=True,
+    )
+    with TemporaryDirectory(dir=cache_dir) as scratch:
+        tr_tmp = Path(scratch) / "pos_train_item_timing_2.npy"
+        va_tmp = Path(scratch) / "pos_val_item_timing_2.npy"
+        cust_tensors = compute_replenishment_timing_arrays(
+            dev_purchases=dev_purchases,
+            catalogue=catalogue,
+            universe=shared_meta["universe"],
+            priors=priors,
+            splits={"train": tr_meta, "val": va_meta},
+            item_out_paths={"train": tr_tmp, "val": va_tmp},
+            test_start=test_start,
+        )
+        tr_tmp.replace(cache_dir / "pos_train_item_timing_2.npy")
+        va_tmp.replace(cache_dir / "pos_val_item_timing_2.npy")
+        atomic_torch_save(cust_tensors["train"], cache_dir / "pos_train_cust_timing_4.pt")
+        atomic_torch_save(cust_tensors["val"], cache_dir / "pos_val_cust_timing_4.pt")
+        atomic_torch_save(priors, cache_dir / "priors.pt")
+
+    manifest = {
+        "version": REPLENISHMENT_TIMING_CACHE_VERSION,
+        "identity": identity,
+        "cust_timing_4_names": list(CUST_TIMING_4_NAMES),
+        "item_timing_2_names": list(ITEM_TIMING_2_NAMES),
+        "cand_43_timing_names": list(CAND_43_TIMING_FEATURE_NAMES),
+        "cust_11_names": list(CUST_11_TIMING_FEATURE_NAMES),
+        "priors_summary": {
+            "global_cust_median_gap_days": priors["global_cust_median_gap_days"],
+            "global_cust_std_gap_days": priors["global_cust_std_gap_days"],
+            "global_item_median_gap_days": priors["global_item_median_gap_days"],
+            "global_item_std_gap_days": priors["global_item_std_gap_days"],
+            "stats": priors["stats"],
+        },
+        "output_sha256": {f: file_digest(cache_dir / f) for f in expected_files},
+        "elapsed_seconds": float(time.perf_counter() - t0),
+    }
+    atomic_json(manifest, manifest_path, overwrite=True)
+    print(f"[v2-timing] Sealed positive timing cache in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
+    return cache_dir, manifest
+
+
+def load_positive_timing_cache(
+    cache_dir: Path,
+    *,
+    in_memory: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Load `(pos_tr_cust_timing_4, pos_va_cust_timing_4, pos_tr_item_timing_2, pos_va_item_timing_2, priors)`."""
+    cache_dir = Path(cache_dir)
+    mmap_mode = None if in_memory else "r"
+    tr_cu4 = torch.load(cache_dir / "pos_train_cust_timing_4.pt", map_location="cpu", weights_only=False)
+    va_cu4 = torch.load(cache_dir / "pos_val_cust_timing_4.pt", map_location="cpu", weights_only=False)
+    tr_it2 = np.load(cache_dir / "pos_train_item_timing_2.npy", mmap_mode=mmap_mode)
+    va_it2 = np.load(cache_dir / "pos_val_item_timing_2.npy", mmap_mode=mmap_mode)
+    priors = torch.load(cache_dir / "priors.pt", map_location="cpu", weights_only=False)
+    return tr_cu4, va_cu4, tr_it2, va_it2, priors
+
+
+def fallback_cust_timing_4_from_sequence(
+    prediction_days: torch.Tensor,
+    seq_purchase_dates: torch.Tensor,
+    attention_mask: torch.Tensor,
+    cust_median_gap_days: Optional[torch.Tensor] = None,
+    *,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> torch.Tensor:
+    """Pure-tensor fallback computing `(B, 4)` `cust_timing_4` from sequence dates when cache isn't attached."""
+    pred_d = prediction_days.to(dtype=torch.float32)
+    b_size = int(pred_d.shape[0])
+    ev_days = seq_purchase_dates.to(device=pred_d.device, dtype=torch.float32) * float(DAYS_PER_YEAR)
+    valid = attention_mask.to(device=pred_d.device) > 0
+    out = np.zeros((b_size, 4), dtype=np.float32)
+    fb_med = max(1.0, float(fallback_cust_median_gap_days))
+    fb_std = max(MIN_ROBUST_GAP_STD_DAYS, float(fallback_cust_std_gap_days))
+
+    pred_np = pred_d.detach().cpu().numpy()
+    ev_np = ev_days.detach().cpu().numpy()
+    val_np = valid.detach().cpu().numpy()
+    med_np = cust_median_gap_days.detach().cpu().numpy() if cust_median_gap_days is not None else None
+
+    for i in range(b_size):
+        v_days = ev_np[i, val_np[i]]
+        if len(v_days) == 0:
+            continue
+        uniq = np.unique(np.round(v_days).astype(np.int64))
+        days_since = max(0.0, float(pred_np[i]) - float(uniq[-1]))
+        if len(uniq) >= 2:
+            gaps = np.diff(uniq).astype(np.float64)
+            c_med = max(1.0, float(med_np[i])) if med_np is not None else max(1.0, float(np.median(gaps)))
+            c_sigma = robust_gap_std(gaps, fallback_std=fb_std)
+            c_trend = math.tanh((float(gaps[-1]) - c_med) / max(c_med, 7.0))
+            c_conf = min(1.0, math.log1p(len(gaps)) / _LOG1P_20)
+        else:
+            c_med = fb_med
+            c_sigma = fb_std
+            c_trend = 0.0
+            c_conf = 0.0
+        z_c = (days_since - c_med) / c_sigma
+        out[i, 0] = math.tanh(z_c / 2.0)
+        out[i, 1] = math.exp(-0.5 * min(z_c * z_c, 60.0))
+        out[i, 2] = c_trend
+        out[i, 3] = c_conf
+    return torch.from_numpy(out).to(device=pred_d.device, dtype=torch.float32)
+
+
+def fallback_item_timing_2_from_cand42(
+    cand42_np: np.ndarray,
+    *,
+    product_prior_median_gap_days: Optional[np.ndarray] = None,
+    product_prior_std_gap_days: Optional[np.ndarray] = None,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> np.ndarray:
+    """Pure-array fallback computing `(B, C, 2)` `[item_qty_due_z_norm, item_cycle_peak]` when sidecar isn't attached."""
+    c42 = np.asarray(cand42_np, dtype=np.float32)
+    b_size, n_c, _ = c42.shape
+    has_bought = c42[..., 0] > 0.5
+    days_norm = np.clip(c42[..., 3], 0.0, 1.0)
+    urgency = np.clip(c42[..., 4], 0.0, 1.0)
+    delta_days = np.expm1(days_norm * _LOG1P_365)
+
+    if product_prior_median_gap_days is not None:
+        med_fb = np.maximum(np.asarray(product_prior_median_gap_days, dtype=np.float32).reshape(1, n_c), 1.0)
+    else:
+        med_fb = np.full((1, n_c), max(1.0, float(fallback_cust_median_gap_days)), dtype=np.float32)
+    if product_prior_std_gap_days is not None:
+        std_fb = np.maximum(
+            np.asarray(product_prior_std_gap_days, dtype=np.float32).reshape(1, n_c),
+            MIN_ROBUST_GAP_STD_DAYS,
+        )
+    else:
+        std_fb = np.full((1, n_c), max(MIN_ROBUST_GAP_STD_DAYS, float(fallback_cust_std_gap_days)), dtype=np.float32)
+
+    has_item_cycle = has_bought & (urgency > 1e-6)
+    est_med = np.where(has_item_cycle, np.clip(delta_days / np.maximum(5.0 * urgency, 1e-4), 1.0, 365.0), med_fb)
+    z_i = (delta_days - est_med) / std_fb
+    due_z = np.where(has_bought, np.tanh(z_i / 2.0), 0.0).astype(np.float32)
+    peak = np.where(has_bought, np.exp(-0.5 * np.minimum(z_i * z_i, 60.0)), 0.0).astype(np.float32)
+    out = np.zeros((b_size, n_c, 2), dtype=np.float32)
+    out[..., 0] = due_z
+    out[..., 1] = peak
+    return out
+
+
+def assemble_cand_43_timing(
+    cand42_np: np.ndarray,
+    item_timing_2_np: np.ndarray,
+) -> np.ndarray:
+    """Build `(B, C, 43)` float32: replaces deleted col 4 (`base_sku_urgency`) with `item_qty_due_z_norm` and appends `item_cycle_peak`."""
+    c42 = np.asarray(cand42_np, dtype=np.float32)
+    t2 = np.asarray(item_timing_2_np, dtype=np.float32)
+    if c42.ndim != 3 or c42.shape[-1] != NUM_CAND_42_FEATURES:
+        raise ValueError(f"Expected cand42 shape (B, C, 42), got {c42.shape}")
+    if t2.shape != (c42.shape[0], c42.shape[1], 2):
+        raise ValueError(f"Expected item_timing_2 shape {(c42.shape[0], c42.shape[1], 2)}, got {t2.shape}")
+    out = np.empty((c42.shape[0], c42.shape[1], NUM_CAND_43_TIMING_FEATURES), dtype=np.float32)
+    out[..., :NUM_CAND_42_FEATURES] = c42
+    out[..., 4] = t2[..., 0]     # replaces deleted `base_sku_urgency` in-place (cols 5..41 untouched!)
+    out[..., 42] = t2[..., 1]    # `item_cycle_peak`
+    return out
+
+
+def build_cust_11_timing_features(
+    tabular_features: torch.Tensor,
+    cust_timing_4: torch.Tensor,
+) -> torch.Tensor:
+    """Build `(B, 11)` customer features: `CUST_7` (drops `customer_overdue_ratio` & dead cols) + `cust_timing_4`."""
+    if tabular_features.shape[-1] == 11:
+        cust_7 = prune_cust_7(tabular_features).to(dtype=torch.float32)
+    elif tabular_features.shape[-1] == NUM_CUST_7_FEATURES:
+        cust_7 = tabular_features.to(dtype=torch.float32)
+    else:
+        raise ValueError(f"Expected 11 or 7 customer features, got {tabular_features.shape[-1]}")
+    ct4 = cust_timing_4.to(device=cust_7.device, dtype=torch.float32)
+    if ct4.shape != (cust_7.shape[0], 4):
+        raise ValueError(f"Expected cust_timing_4 shape {(cust_7.shape[0], 4)}, got {ct4.shape}")
+    return torch.cat([cust_7, ct4], dim=-1)
+
+
+def _rankdata_avg(x: np.ndarray) -> np.ndarray:
+    """Fast tie-averaged ranks for Spearman correlation without requiring scipy."""
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    order = np.argsort(arr, kind="mergesort")
+    sorted_x = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_x[j] == sorted_x[i]:
+            j += 1
+        avg_r = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_r
+        i = j
+    return ranks
+
+
+def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float:
+    x64 = np.asarray(x, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    xm = x64 - x64.mean()
+    ym = y64 - y64.mean()
+    denom = float(np.sqrt(np.sum(xm * xm) * np.sum(ym * ym)))
+    if denom <= 1e-12:
+        return 0.0
+    return float(np.clip(np.sum(xm * ym) / denom, -1.0, 1.0))
+
+
+def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
+    if len(x) < 2:
+        return 0.0
+    return _safe_pearson(_rankdata_avg(x), _rankdata_avg(y))
+
+
+def audit_feature_matrix_correlations(
+    features: Mapping[str, np.ndarray],
+    y: np.ndarray,
+    *,
+    groups: Optional[Sequence[str]] = None,
+    feature_sets: Optional[Mapping[str, Sequence[str]]] = None,
+    collinearity_threshold: float = 0.80,
+) -> Dict[str, Any]:
+    """Programmatically compute univariate ROC-AUC, PR-AUC, Spearman/Pearson correlations & collinearity.
+
+    Returns:
+      - `per_feature`: sorted list (by `abs_roc_auc_lift = |roc_auc - 0.5|`) with `roc_auc`,
+        `pr_auc`, `pearson_r`, `spearman_rho`, `pos_mean`, `neg_mean`, `nonzero_rate`.
+      - `high_collinearity_pairs`: all feature pairs with `|pearson_r| >= collinearity_threshold`.
+      - `pearson_matrix`: full pairwise Pearson correlation dict.
+      - `grouped_logistic_cv`: optional customer-grouped 2-fold LogisticRegression ROC-AUC / PR-AUC
+        comparing named `feature_sets` (e.g. `old_features` vs `new_features` vs `combined`).
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    y_bin = np.asarray(y, dtype=np.int32)
+    if y_bin.ndim != 1 or len(y_bin) == 0:
+        raise ValueError("Expected non-empty 1D binary label vector y.")
+    n_pos = int(y_bin.sum())
+    n_neg = int(len(y_bin) - n_pos)
+    names = list(features.keys())
+    cols = {k: np.nan_to_num(np.asarray(v, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0) for k, v in features.items()}
+
+    per_feature: List[Dict[str, Any]] = []
+    pos_mask = y_bin == 1
+    neg_mask = ~pos_mask
+    for name in names:
+        x = cols[name]
+        if len(x) != len(y_bin):
+            raise ValueError(f"Feature {name!r} length {len(x)} != len(y) {len(y_bin)}")
+        if n_pos > 0 and n_neg > 0 and float(np.std(x)) > 1e-12:
+            raw_auc = float(roc_auc_score(y_bin, x))
+            # Report both directional ROC-AUC and flipped-sign ROC-AUC (for inverse features like days_since_last)
+            best_dir = "+" if raw_auc >= 0.5 else "-"
+            dir_auc = raw_auc if raw_auc >= 0.5 else (1.0 - raw_auc)
+            pr_auc = float(average_precision_score(y_bin, x if best_dir == "+" else -x))
+            pr_r = _safe_pearson(x, y_bin)
+            sp_r = _safe_spearman(x, y_bin)
+        else:
+            raw_auc, dir_auc, pr_auc, pr_r, sp_r, best_dir = 0.5, 0.5, 0.0, 0.0, 0.0, "+"
+        per_feature.append(
+            {
+                "feature": name,
+                "roc_auc_raw": raw_auc,
+                "roc_auc_best_dir": dir_auc,
+                "direction": best_dir,
+                "pr_auc_best_dir": pr_auc,
+                "pearson_r": pr_r,
+                "spearman_rho": sp_r,
+                "pos_mean": float(x[pos_mask].mean()) if n_pos else 0.0,
+                "neg_mean": float(x[neg_mask].mean()) if n_neg else 0.0,
+                "nonzero_rate": float(np.mean(np.abs(x) > 1e-9)),
+            }
+        )
+    per_feature.sort(key=lambda r: abs(r["roc_auc_raw"] - 0.5), reverse=True)
+
+    pearson_mat: Dict[str, Dict[str, float]] = {k: {} for k in names}
+    high_pairs: List[Dict[str, Any]] = []
+    for i, ni in enumerate(names):
+        pearson_mat[ni][ni] = 1.0
+        for j in range(i + 1, len(names)):
+            nj = names[j]
+            r_ij = _safe_pearson(cols[ni], cols[nj])
+            pearson_mat[ni][nj] = r_ij
+            pearson_mat[nj][ni] = r_ij
+            if abs(r_ij) >= float(collinearity_threshold):
+                high_pairs.append(
+                    {
+                        "feature_a": ni,
+                        "feature_b": nj,
+                        "pearson_r": r_ij,
+                        "spearman_rho": _safe_spearman(cols[ni], cols[nj]),
+                    }
+                )
+    high_pairs.sort(key=lambda p: abs(p["pearson_r"]), reverse=True)
+
+    cv_results: Dict[str, Dict[str, float]] = {}
+    if feature_sets and n_pos > 10 and n_neg > 10:
+        if groups is not None:
+            import hashlib
+
+            fold_ids = np.array(
+                [int(hashlib.blake2b(str(g).encode("utf-8"), digest_size=4).hexdigest(), 16) % 2 for g in groups],
+                dtype=np.int32,
+            )
+        else:
+            fold_ids = np.arange(len(y_bin), dtype=np.int32) % 2
+
+        for set_name, f_list in feature_sets.items():
+            X = np.column_stack([cols[f] for f in f_list])
+            oof_p = np.zeros(len(y_bin), dtype=np.float64)
+            ok = True
+            for f_idx in (0, 1):
+                tr_m = fold_ids != f_idx
+                va_m = ~tr_m
+                if y_bin[tr_m].sum() == 0 or y_bin[tr_m].sum() == tr_m.sum() or va_m.sum() == 0:
+                    ok = False
+                    break
+                clf = LogisticRegression(C=1.0, max_iter=300)
+                clf.fit(X[tr_m], y_bin[tr_m])
+                oof_p[va_m] = clf.predict_proba(X[va_m])[:, 1]
+            if ok:
+                cv_results[set_name] = {
+                    "num_features": len(f_list),
+                    "oof_roc_auc": float(roc_auc_score(y_bin, oof_p)),
+                    "oof_pr_auc": float(average_precision_score(y_bin, oof_p)),
+                }
+
+    return {
+        "samples": int(len(y_bin)),
+        "positives": n_pos,
+        "negatives": n_neg,
+        "positive_rate": float(n_pos / len(y_bin)),
+        "per_feature": per_feature,
+        "high_collinearity_pairs": high_pairs,
+        "pearson_matrix": pearson_mat,
+        "grouped_logistic_cv": cv_results,
+    }
+
+
+def run_train_only_replenishment_correlation_audit(
+    *,
+    dev_purchases: Optional[pd.DataFrame] = None,
+    catalogue: Optional[pd.DataFrame] = None,
+    raw_items_path: Path = RAW_ITEMS_PATH,
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    neg_order_share: float = 0.5,
+    max_gap_fraction_after_prev: float = 0.8,
+    max_train_queries: int = 30000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Strictly TRAIN-ONLY (`< train_cutoff`) programmatic ROC-AUC & correlation audit of old vs. new timing features.
+
+    Evaluates:
+      1. Date-level Buy vs. No-Buy across returning positive train dates + generated 0.8x-ramp negative train dates.
+      2. Item-level Repeat Buy vs. No-Buy across previously bought items on those exact same train dates.
+    Zero Validation or Held-Out Test data is ever touched!
+    """
+    from recommender.catalogue import RollingCandidatePool
+    from recommender.experiments.roadmap_v2.dated_baskets import basket_cases
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_universe
+
+    from .negative_dates import sample_negative_date_cases
+
+    train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
+    from recommender.experiments.roadmap_v2.native_base_name import customer_recency_features, item_recency_feature
+
+    if train_cutoff_ts > TRAIN_CUTOFF_V2:
+        raise ValueError("Audit cutoff exceeds TRAIN_CUTOFF_V2")
+    if catalogue is None:
+        catalogue = load_product_catalogue(raw_items_path)
+    if dev_purchases is None:
+        dev_purchases = load_v2_development_purchases(before=train_cutoff_ts)
+    tr_df = dev_purchases.copy()
+    tr_df["purchase_date"] = pd.to_datetime(tr_df["purchase_date"], format="mixed").dt.normalize()
+    tr_df = tr_df.loc[tr_df["purchase_date"] < train_cutoff_ts].copy()
+    if tr_df.empty:
+        raise ValueError(f"No training rows < {train_cutoff_ts.date()}.")
+    pids = sorted(tr_df["product_id"].astype(str).str.strip().unique().tolist())
+    universe = build_base_name_universe(pids, catalogue, tr_df, train_cutoff=train_cutoff_ts)
+    priors = compute_train_only_replenishment_priors(tr_df, universe, catalogue, train_cutoff=train_cutoff_ts)
+    pool = RollingCandidatePool(catalogue, tr_df)
+    pos_cases_all, _ = basket_cases(
+        tr_df, pids, universe, pool, train_cutoff=train_cutoff_ts, test_start=train_cutoff_ts
+    )
+    pos_tr = [b for b in pos_cases_all["train"] if not b.first]
+    neg_cases_all, sample_stats = sample_negative_date_cases(
+        tr_df,
+        pids,
+        universe,
+        pool,
+        positive_cases={"train": pos_tr, "val": []},
+        train_cutoff=train_cutoff_ts,
+        test_start=train_cutoff_ts,
+        neg_order_share=neg_order_share,
+        pre_due_negative_fraction=0.5,
+        max_gap_fraction_after_prev=max_gap_fraction_after_prev,
+        fallback_cust_median_gap_days=priors["global_cust_median_gap_days"],
+        seed=seed,
+    )
+    neg_tr = neg_cases_all["train"]
+
+    rng = np.random.default_rng(int(seed))
+    if max_train_queries > 0 and (len(pos_tr) + len(neg_tr)) > max_train_queries:
+        half = max_train_queries // 2
+        if len(pos_tr) > half:
+            pos_idx = np.sort(rng.choice(len(pos_tr), size=half, replace=False))
+            pos_tr = [pos_tr[int(i)] for i in pos_idx]
+        rem = max_train_queries - len(pos_tr)
+        if len(neg_tr) > rem:
+            neg_idx = np.sort(rng.choice(len(neg_tr), size=rem, replace=False))
+            neg_tr = [neg_tr[int(i)] for i in neg_idx]
+
+    # Single chronological replay strictly < query_day comparing OLD vs NEW customer & repeat-item features
+    pid_map = _build_pid_to_bn_and_pack_vol(catalogue, universe)
+    tr_df["customer_id"] = tr_df["customer_id"].astype(str).str.strip()
+    tr_df["product_id"] = tr_df["product_id"].astype(str).str.strip()
+    tr_df["day"] = (tr_df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
+    tr_df["qty"] = pd.to_numeric(tr_df["quantity"], errors="coerce").fillna(0.0).clip(lower=0.0)
+    tr_df["bn_idx"] = tr_df["product_id"].map(lambda p: pid_map[p][0] if p in pid_map else -1).astype(np.int64)
+    tr_df["canon_vol"] = tr_df["qty"].to_numpy(dtype=np.float64) * tr_df["product_id"].map(
+        lambda p: pid_map[p][1] if p in pid_map else 1.0
+    ).to_numpy(dtype=np.float64)
+
+    cust_day_ev: Dict[int, List[str]] = defaultdict(list)
+    for d_v, g in tr_df[["day", "customer_id"]].drop_duplicates().groupby("day", sort=True):
+        cust_day_ev[int(d_v)] = g["customer_id"].tolist()
+
+    bn_day_ev: Dict[int, List[Tuple[str, int, float]]] = defaultdict(list)
+    df_bn = tr_df.loc[tr_df["bn_idx"] >= 0]
+    if not df_bn.empty:
+        agg = df_bn.groupby(["day", "customer_id", "bn_idx"], sort=True)["canon_vol"].sum().reset_index()
+        for d_v, g in agg.groupby("day", sort=True):
+            bn_day_ev[int(d_v)] = list(
+                zip(
+                    g["customer_id"].tolist(),
+                    g["bn_idx"].astype(int).tolist(),
+                    g["canon_vol"].astype(float).tolist(),
+                    strict=True,
+                )
+            )
+    ev_days = sorted(set(cust_day_ev.keys()) | set(bn_day_ev.keys()))
+
+    all_q: List[Tuple[int, str, int, np.ndarray, np.ndarray]] = []
+    for b in pos_tr:
+        all_q.append((int((b.date - PURCHASE_DATE_ORIGIN).days), str(b.customer), 1, np.asarray(b.target, dtype=bool), b.allowed))
+    for b in neg_tr:
+        all_q.append((int((b.date - PURCHASE_DATE_ORIGIN).days), str(b.customer), 0, np.asarray(b.target, dtype=bool), b.allowed))
+    all_q.sort(key=lambda t: t[0])
+
+    rolling = _ExpandingPriors(
+        _category_by_bn(catalogue, {pid: pair[0] for pid, pair in pid_map.items()}), priors["min_observations"]
+    )
+
+    cust_cols: Dict[str, List[float]] = {
+        k: []
+        for k in (
+            "customer_age",
+            "customer_overdue_ratio_OLD",
+            "cust_due_delta_norm_PREV",
+            "cust_due_z_norm_NEW",
+            "cust_cycle_peak_NEW",
+            "cust_gap_trend_NEW",
+            "cust_cadence_conf_NEW",
+            "cust_gap_cv_INFO",
+        )
+    }
+    cust_y: List[int] = []
+    cust_groups: List[str] = []
+
+    item_cols: Dict[str, List[float]] = {
+        k: []
+        for k in (
+            "days_since_last_item_norm",
+            "base_sku_urgency_OLD",
+            "item_due_delta_norm_PREV",
+            "item_due_z_norm_NEW",
+            "item_cycle_peak_NEW",
+            "item_qty_due_z_norm_NEW",
+            "item_last_vs_avg_vol_norm_NEW",
+            "item_order_count_norm",
+        )
+    }
+    item_y: List[int] = []
+    item_groups: List[str] = []
+
+    c_hist: Dict[str, List[int]] = defaultdict(list)
+    i_hist: Dict[str, Dict[int, List[Any]]] = defaultdict(dict)
+    ev_ptr = 0
+    for q_day, cid, is_pos_day, target_bn, allowed_bn in all_q:
+        while ev_ptr < len(ev_days) and ev_days[ev_ptr] < q_day:
+            ed = ev_days[ev_ptr]
+            rolling.cache.clear()
+            for ce in cust_day_ev.get(ed, ()):
+                if c_hist[ce]:
+                    rolling.customers[ed - c_hist[ce][-1]] += 1
+                c_hist[ce].append(ed)
+            for ce, bi, cv in bn_day_ev.get(ed, ()):
+                st = i_hist[ce].get(bi)
+                if st is None:
+                    i_hist[ce][bi] = [[ed], float(cv), float(cv)]
+                else:
+                    rolling.add_item(bi, ed - st[0][-1])
+                    st[0].append(ed)
+                    st[1] += float(cv)
+                    st[2] = float(cv)
+            ev_ptr += 1
+
+        cd = c_hist.get(cid)
+        if not cd:
+            continue
+        days_c = float(q_day - cd[-1])
+        timing, c_med, c_sig = _customer_timing(cd, q_day, rolling.customer_prior())
+        age, old_over = customer_recency_features(days_c, c_med if len(cd) >= 2 else 30.0)
+        cust_cols["customer_age"].append(age)
+        cust_cols["customer_overdue_ratio_OLD"].append(old_over)
+        cust_cols["cust_due_delta_norm_PREV"].append(math.tanh((days_c - c_med) / max(c_med, 7.0)))
+        for name, value in zip(CUST_TIMING_4_NAMES, timing, strict=True):
+            cust_cols[name + "_NEW"].append(float(np.float32(value)))
+        cust_cols["cust_gap_cv_INFO"].append(min(3.0, c_sig / c_med))
+        cust_y.append(is_pos_day)
+        cust_groups.append(cid)
+
+        for bi, st in i_hist.get(cid, {}).items():
+            if not allowed_bn[bi]:
+                continue
+            id_list = st[0]
+            days_i = q_day - id_list[-1]
+            timing, i_med, z_i, vr = _item_timing(st, q_day, rolling.item_prior(bi))
+            old_urg = min(1.0, days_i / i_med / 5.0) if len(id_list) >= 2 else 0.0
+            item_cols["days_since_last_item_norm"].append(float(np.float16(item_recency_feature(days_i))))
+            item_cols["base_sku_urgency_OLD"].append(old_urg)
+            item_cols["item_due_delta_norm_PREV"].append(math.tanh((days_i - i_med) / max(i_med, 7.0)))
+            item_cols["item_due_z_norm_NEW"].append(math.tanh(z_i / 2.0))
+            item_cols["item_cycle_peak_NEW"].append(float(np.float16(timing[1])))
+            item_cols["item_qty_due_z_norm_NEW"].append(float(np.float16(timing[0])))
+            item_cols["item_last_vs_avg_vol_norm_NEW"].append(math.tanh(math.log(vr)))
+            item_cols["item_order_count_norm"].append(min(1.0, math.log1p(len(id_list)) / math.log1p(50.0)))
+            item_y.append(int(bool(target_bn[bi])) if bi < len(target_bn) else 0)
+            item_groups.append(cid)
+
+    cust_audit = audit_feature_matrix_correlations(
+        {k: np.asarray(v, dtype=np.float64) for k, v in cust_cols.items()},
+        np.asarray(cust_y, dtype=np.int32),
+        groups=cust_groups,
+        feature_sets={
+            "old_age_plus_overdue": ["customer_age", "customer_overdue_ratio_OLD"],
+            "prev_age_plus_due_delta": ["customer_age", "cust_due_delta_norm_PREV"],
+            "new_timing4_only_no_age": [
+                "cust_due_z_norm_NEW",
+                "cust_cycle_peak_NEW",
+                "cust_gap_trend_NEW",
+                "cust_cadence_conf_NEW",
+            ],
+            "new_age_plus_timing4": [
+                "customer_age",
+                "cust_due_z_norm_NEW",
+                "cust_cycle_peak_NEW",
+                "cust_gap_trend_NEW",
+                "cust_cadence_conf_NEW",
+            ],
+        },
+    )
+    item_audit = audit_feature_matrix_correlations(
+        {k: np.asarray(v, dtype=np.float64) for k, v in item_cols.items()},
+        np.asarray(item_y, dtype=np.int32),
+        groups=item_groups,
+        feature_sets={
+            "old_days_plus_urgency": ["days_since_last_item_norm", "base_sku_urgency_OLD", "item_order_count_norm"],
+            "prev_days_plus_due_delta": [
+                "days_since_last_item_norm",
+                "item_due_delta_norm_PREV",
+                "item_order_count_norm",
+            ],
+            "final_timing_without_days": [
+                "item_cycle_peak_NEW",
+                "item_qty_due_z_norm_NEW",
+                "item_order_count_norm",
+            ],
+            "final_timing_with_days": [
+                "days_since_last_item_norm",
+                "item_cycle_peak_NEW",
+                "item_qty_due_z_norm_NEW",
+                "item_order_count_norm",
+            ],
+        },
+    )
+    return {
+        "timing_version": REPLENISHMENT_TIMING_CACHE_VERSION,
+        "scope": f"strictly_train_only (< {train_cutoff_ts.date()})",
+        "neg_order_share": float(neg_order_share),
+        "max_gap_fraction_after_prev": float(max_gap_fraction_after_prev),
+        "sampling_stats": sample_stats["train"],
+        "priors_summary": {
+            "global_cust_median_gap_days": priors["global_cust_median_gap_days"],
+            "global_cust_std_gap_days": priors["global_cust_std_gap_days"],
+            "global_item_median_gap_days": priors["global_item_median_gap_days"],
+            "global_item_std_gap_days": priors["global_item_std_gap_days"],
+        },
+        "customer_buy_vs_nobuy": cust_audit,
+        "repeat_item_buy_vs_nobuy": item_audit,
+    }

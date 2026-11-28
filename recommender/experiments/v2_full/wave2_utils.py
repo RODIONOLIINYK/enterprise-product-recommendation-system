@@ -159,6 +159,30 @@ SEQUENCE_PAYLOAD_KEYS: Tuple[str, ...] = (
 )
 
 
+def noisy_or_date_loss(logits, candidate_mask, is_negative_date, sample_weight=None):
+    """Weighted basket NLL on the routed logits, including underflow-scale positive dates."""
+    dtype = torch.float64 if logits.device.type in ("cpu", "cuda") and not is_tpu_device(logits.device) else torch.float32
+    z = torch.where(candidate_mask, logits, 0.0).to(dtype)
+    nonempty = candidate_mask.any(dim=1)
+    s = F.softplus(z).masked_fill(~candidate_mask, 0).sum(dim=1)
+    # At tiny S, log(1-exp(-S)) = log(S) to machine precision. Work in
+    # log space so even logits below the exp underflow limit retain a gradient.
+    tiny = torch.finfo(dtype).eps
+    log_sp = torch.where(z < -36, z, F.softplus(z.clamp_min(-36)).log())
+    log_sp = log_sp.masked_fill(~candidate_mask, -torch.inf)
+    log_s = torch.logsumexp(torch.where(nonempty[:, None], log_sp, 0.0), dim=1)
+    log_two = 0.6931471805599453
+    low = -torch.log(-torch.expm1(-s.clamp(min=tiny, max=log_two)))
+    high = -torch.log1p(-torch.exp(-s.clamp_min(log_two)))
+    positive = torch.where(s < tiny, -log_s, torch.where(s <= log_two, low, high))
+    losses = torch.where(is_negative_date, s, positive)
+    weights = nonempty.to(dtype)
+    if sample_weight is not None:
+        weights = weights * sample_weight.to(device=z.device, dtype=dtype)
+    denom = weights.sum()
+    return ((losses * weights).sum() / torch.where(denom > 0, denom, 1.0)).to(logits.dtype)
+
+
 class WeightedRankerLoss(nn.Module):
     """Per-basket weighted Multi-Label BCE + Listwise Softmax Cross-Entropy Loss.
 
@@ -167,13 +191,45 @@ class WeightedRankerLoss(nn.Module):
             sum_b w_b * sum_{c in valid(b)} bce_{b,c} / sum_b (w_b * |valid(b)|)
       - Weighted Listwise CE averages over rows with >= 1 valid positive weighted by `w_b`:
             sum_{b : has_pos(b)} w_b * lw_b / sum_{b : has_pos(b)} w_b
-      - When `sample_weight` is `None` or all-ones, both terms match `RankerLoss` identically.
+      - Optional confident false-positive focal penalty (`confident_fp_weight > 0`):
+            p^gamma * (-log(1 - p)) on negative valid entries (`y == 0`), sharply penalizing
+            high-confidence wrong predictions while leaving low-probability negatives near zero.
+      - Optional date-level Noisy-OR loss (`noisy_or_date_weight > 0`):
+            exact NLL on P(buy any item today) = 1 - prod_{c in valid}(1 - p_c).
+            On all-negative dates (0 purchases), this equals sum_c softplus(z_c), preventing
+            1/C catalogue dilution when the model is confidently wrong on even a single item.
+      - Optional `neg_date_bce_multiplier != 1.0`: scales BCE weight specifically on all-negative
+            rows (`~row_has_pos`).
+      - When `sample_weight` is `None` or all-ones and optional confident-FP terms are at defaults
+        (`confident_fp_weight=0.0`, `noisy_or_date_weight=0.0`, `neg_date_bce_multiplier=1.0`),
+        all terms match `RankerLoss` identically.
     """
 
-    def __init__(self, pos_weight: float = 10.0, listwise_weight: float = 1.0):
+    def __init__(
+        self,
+        pos_weight: float = 10.0,
+        listwise_weight: float = 1.0,
+        *,
+        confident_fp_weight: float = 0.0,
+        confident_fp_gamma: float = 2.0,
+        noisy_or_date_weight: float = 0.0,
+        neg_date_bce_multiplier: float = 1.0,
+    ):
         super().__init__()
+        if float(confident_fp_weight) < 0.0:
+            raise ValueError(f"confident_fp_weight must be >= 0, got {confident_fp_weight}")
+        if float(confident_fp_gamma) < 0.0:
+            raise ValueError(f"confident_fp_gamma must be >= 0, got {confident_fp_gamma}")
+        if float(noisy_or_date_weight) < 0.0:
+            raise ValueError(f"noisy_or_date_weight must be >= 0, got {noisy_or_date_weight}")
+        if float(neg_date_bce_multiplier) < 0.0:
+            raise ValueError(f"neg_date_bce_multiplier must be >= 0, got {neg_date_bce_multiplier}")
         self.pos_weight = float(pos_weight)
         self.listwise_weight = float(listwise_weight)
+        self.confident_fp_weight = float(confident_fp_weight)
+        self.confident_fp_gamma = float(confident_fp_gamma)
+        self.noisy_or_date_weight = float(noisy_or_date_weight)
+        self.neg_date_bce_multiplier = float(neg_date_bce_multiplier)
 
     def forward(
         self,
@@ -182,6 +238,8 @@ class WeightedRankerLoss(nn.Module):
         candidate_mask: Optional[torch.Tensor] = None,
         sample_weight: Optional[torch.Tensor] = None,
         strict_checks: Optional[bool] = None,
+        is_negative_date: Optional[torch.Tensor] = None,
+        include_date_loss: bool = True,
     ) -> Dict[str, torch.Tensor]:
         if logits.ndim != 2 or targets.shape != logits.shape:
             raise ValueError("logits and targets must have matching (B, C) shapes.")
@@ -225,31 +283,39 @@ class WeightedRankerLoss(nn.Module):
         safe_targets = torch.where(cmask, targets, torch.zeros_like(targets))
 
         # Use float64 accumulation on CPU/CUDA (overflow-proof); float32 on TPU (no native fp64).
-        acc_dtype = torch.float32 if on_tpu else torch.float64
+        acc_dtype = torch.float32 if on_tpu or logits.device.type == "mps" else torch.float64
+        pos_mask = (safe_targets > 0.5) & cmask
+        row_has_pos = pos_mask.any(dim=-1)
+        row_has_valid_1d = cmask.any(dim=-1)
+
         pw = logits.new_tensor([self.pos_weight])
         bce_terms = F.binary_cross_entropy_with_logits(
             safe_logits, safe_targets, pos_weight=pw, reduction="none"
         )
         bce_valid = torch.where(cmask, bce_terms, torch.zeros_like(bce_terms))
         w_acc = w.to(acc_dtype)
+        empty_date = ~row_has_pos if is_negative_date is None else is_negative_date.bool()
+        w_bce = (
+            torch.where(empty_date, w_acc * self.neg_date_bce_multiplier, w_acc)
+            if self.neg_date_bce_multiplier != 1.0
+            else w_acc
+        )
         row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
-        bce_denom = (w_acc * row_valid_count).sum()
+        bce_denom = (w_bce * row_valid_count).sum()
         has_bce = bce_denom > 0.0
         safe_bce_denom = torch.where(has_bce, bce_denom, torch.ones_like(bce_denom))
-        bce_num = (w_acc * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
+        bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
         loss_bce = torch.where(has_bce, bce_num / safe_bce_denom, torch.zeros_like(bce_num)).to(logits.dtype)
 
         # Listwise Softmax Cross-Entropy (never feeds all -inf into softmax or 0 * -inf; branchless for XLA)
-        row_has_valid = cmask.any(dim=-1, keepdim=True)
+        row_has_valid = row_has_valid_1d.unsqueeze(-1)
         softmax_logits = safe_logits.masked_fill(~cmask, -torch.inf)
         softmax_logits = torch.where(row_has_valid, softmax_logits, torch.zeros_like(softmax_logits))
         log_probs = F.log_softmax(softmax_logits, dim=-1)
         log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
 
-        pos_mask = (safe_targets > 0.5) & cmask
         pos_counts = pos_mask.sum(dim=-1, keepdim=True).clamp_min(1)
         per_row = -((safe_targets / pos_counts) * log_probs).to(acc_dtype).sum(dim=-1)
-        row_has_pos = pos_mask.any(dim=-1)
         lw_weights = torch.where(row_has_pos, w_acc, torch.zeros_like(w_acc))
         lw_denom = lw_weights.sum()
         has_lw = lw_denom > 0.0
@@ -257,10 +323,41 @@ class WeightedRankerLoss(nn.Module):
         lw_num = (lw_weights * per_row).sum()
         loss_lw = torch.where(has_lw, lw_num / safe_lw_denom, torch.zeros_like(lw_num)).to(logits.dtype)
 
+        total_loss = loss_bce + self.listwise_weight * loss_lw
+
+        # Optional asymmetric focal penalty on confident false positives: p^gamma * softplus(z) on y == 0.
+        loss_cfp = logits.new_zeros(())
+        if self.confident_fp_weight > 0.0:
+            neg_mask = cmask & (~pos_mask)
+            neg_nll = F.softplus(safe_logits)  # == -log(1 - sigmoid(z)), numerically stable for all z
+            focal_mod = torch.exp(self.confident_fp_gamma * F.logsigmoid(safe_logits))
+            cfp_terms = torch.where(neg_mask, focal_mod * neg_nll, torch.zeros_like(neg_nll))
+            # Sum per basket (not divided by catalogue size C) so a single confident FP is never diluted!
+            cfp_row_sum = cfp_terms.to(acc_dtype).sum(dim=-1)
+            cfp_weights = torch.where(neg_mask.any(dim=-1), w_acc, torch.zeros_like(w_acc))
+            cfp_denom = cfp_weights.sum()
+            has_cfp = cfp_denom > 0.0
+            safe_cfp_denom = torch.where(has_cfp, cfp_denom, torch.ones_like(cfp_denom))
+            loss_cfp = torch.where(
+                has_cfp, (cfp_weights * cfp_row_sum).sum() / safe_cfp_denom, torch.zeros_like(cfp_denom)
+            ).to(logits.dtype)
+            total_loss = total_loss + self.confident_fp_weight * loss_cfp
+
+        # Optional exact date-level Noisy-OR BCE on P(buy any) = 1 - prod_c (1 - p_c).
+        # Let S_b = sum_{c in valid(b)} softplus(z_{b,c}) = -log(prod_c (1 - p_c)) >= 0.
+        #   - Negative date (y_date = 0): -log(1 - P_any) = S_b.
+        #   - Positive date (y_date = 1): -log(P_any) = -log(1 - exp(-S_b)) = -log(-expm1(-S_b)).
+        loss_noisy_or = logits.new_zeros(())
+        if include_date_loss and self.noisy_or_date_weight > 0.0:
+            loss_noisy_or = noisy_or_date_loss(logits, cmask, empty_date, w)
+            total_loss = total_loss + self.noisy_or_date_weight * loss_noisy_or
+
         return {
-            "loss": loss_bce + self.listwise_weight * loss_lw,
+            "loss": total_loss,
             "bce_loss": loss_bce,
             "list_loss": loss_lw,
+            "cfp_loss": loss_cfp,
+            "noisy_or_loss": loss_noisy_or,
         }
 
 

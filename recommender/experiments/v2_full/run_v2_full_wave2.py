@@ -132,6 +132,7 @@ from .train_v2_full_baseline import (
 )
 from .wave2_utils import (
     WeightedRankerLoss,
+    noisy_or_date_loss,
     compute_recency_sample_weights,
     ensure_v2_sequences_for_length,
     is_tpu_device,
@@ -403,15 +404,22 @@ def compute_wave2_weighted_separated_losses(
     syn_unseen_bn: Optional[torch.Tensor] = None,
     syn_target_bn: Optional[torch.Tensor] = None,
     syn_valid_batch_mask: Optional[torch.Tensor] = None,
+    is_negative_date: Optional[torch.Tensor] = None,
+    include_all_negative_in_unseen: bool = False,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Compute per-basket weighted Main + Option A losses (conflict-free separated when enabled).
 
     When `separated_main_targets=True` (default, matching promoted `w2c_exp1_clean_sep_w10`):
-      - Main Head: returning baskets only (`~first_observed`), `main_mask = allowed & ~(target & unseen)`,
-        `y_main = target & ~unseen` (0-repeat returning baskets still receive BCE as all-zero negatives).
+      - Main Head: returning baskets only (`~first_observed`), plus any all-negative date rows
+        when `is_negative_date` is supplied; `main_mask = allowed & ~(target & unseen)`,
+        `y_main = target & ~unseen` (0-repeat returning baskets and all-negative dates receive
+        all-zero supervision so confident false positives are directly penalized).
         Same conflict-free mask for `0.3 * L_aux60d`.
       - Option A Head: `unseen_m = allowed & unseen`, real unseen positives only
         (`L_unseen_next + 0.3 * L_unseen_60d`), weighted by `unseen_head_weight`.
+        When `include_all_negative_in_unseen=True`, all-negative date rows (where `target_bn` is
+        all zero, or `is_negative_date` is True) ALSO supervise `Option A` with all-zero targets
+        so `Option A` is directly penalized for confident wrong predictions on empty dates.
       - When `sample_weight` is provided (`w2_recency_hl365`), the exact per-basket weight slice is
         passed into every `WeightedRankerLoss` call.
       - When `static_shapes=True` (automatic on TPU/XLA), avoids all dynamic boolean row slicing
@@ -424,14 +432,33 @@ def compute_wave2_weighted_separated_losses(
     unseen = unseen_bn.bool()
     aux_all = full_window.bool()
     returning = ~first_observed.bool()
+    neg_date_mask = (
+        is_negative_date.to(device=dev, dtype=torch.bool)
+        if is_negative_date is not None
+        else torch.zeros(main_logits.size(0), dtype=torch.bool, device=dev)
+    )
 
     if valid_batch_mask is not None:
         vbm = valid_batch_mask.bool()
         allowed = allowed & vbm[:, None]
         returning = returning & vbm
         aux_all = aux_all & vbm
+        neg_date_mask = neg_date_mask & vbm
     target = target_bn.bool() & allowed
     aux60 = aux_60d_bn.bool() & allowed
+    main_active = returning | neg_date_mask
+
+    def date_kwargs(flags):
+        if is_negative_date is None:
+            return {}
+        return {"is_negative_date": flags, "include_date_loss": False}
+
+    routed_date_loss = None
+    if is_negative_date is not None and main_loss_fn.noisy_or_date_weight:
+        routed = main_logits if gen_unseen_logits is None else torch.where(unseen, gen_unseen_logits, main_logits)
+        routed_date_loss = main_loss_fn.noisy_or_date_weight * noisy_or_date_loss(
+            routed.float(), allowed, neg_date_mask, sample_weight
+        )
 
     if use_static:
         b_size = main_logits.size(0)
@@ -445,11 +472,11 @@ def compute_wave2_weighted_separated_losses(
         zeros_w = torch.zeros_like(base_w)
 
         if separated_main_targets:
-            main_mask = allowed & (~(target & unseen)) & returning[:, None]
+            main_mask = allowed & (~(target & unseen)) & main_active[:, None]
             y_main = (target & (~unseen)).float() * main_mask.float()
-            w_main = torch.where(returning, base_w, zeros_w)
+            w_main = torch.where(main_active, base_w, zeros_w)
             l_main = main_loss_fn(
-                main_logits.float(), y_main, candidate_mask=main_mask, sample_weight=w_main
+                main_logits.float(), y_main, candidate_mask=main_mask, sample_weight=w_main, **date_kwargs(neg_date_mask)
             )["loss"]
             total_loss = l_main
 
@@ -466,7 +493,7 @@ def compute_wave2_weighted_separated_losses(
         else:
             y = target.float() * allowed.float()
             l_main = main_loss_fn(
-                main_logits.float(), y, candidate_mask=allowed, sample_weight=base_w
+                main_logits.float(), y, candidate_mask=allowed, sample_weight=base_w, **date_kwargs(neg_date_mask)
             )["loss"]
             total_loss = l_main
             l_aux = None
@@ -486,12 +513,16 @@ def compute_wave2_weighted_separated_losses(
             unseen_m = unseen & allowed
             y_u_next = (target & unseen_m).float()
             valid_un = y_u_next.sum(dim=-1) > 0
+            if include_all_negative_in_unseen:
+                all_neg_row = neg_date_mask if is_negative_date is not None else ~target.any(dim=-1)
+                valid_un = valid_un | (all_neg_row & unseen_m.any(dim=-1))
             u_next_mask = unseen_m & valid_un[:, None]
             w_un = torch.where(valid_un, base_w, zeros_w)
             u_lg_in = gen_unseen_logits.float()
             u_y_in = y_u_next * u_next_mask.float()
             u_m_in = u_next_mask
             u_w_in = w_un
+            u_dates = neg_date_mask
             if syn_unseen_logits is not None:
                 assert syn_allowed_bn is not None and syn_unseen_bn is not None and syn_target_bn is not None
                 s_alw = syn_allowed_bn.bool()
@@ -507,9 +538,10 @@ def compute_wave2_weighted_separated_losses(
                 u_lg_in = torch.cat([u_lg_in, syn_unseen_logits.float()], dim=0)
                 u_y_in = torch.cat([u_y_in, s_y * s_mask_in.float()], dim=0)
                 u_m_in = torch.cat([u_m_in, s_mask_in], dim=0)
+                u_dates = torch.cat([u_dates, torch.zeros_like(s_valid)])
                 u_w_in = torch.cat([u_w_in, s_w_in], dim=0)
             l_u_next = unseen_next_loss_fn(
-                u_lg_in, u_y_in, candidate_mask=u_m_in, sample_weight=u_w_in
+                u_lg_in, u_y_in, candidate_mask=u_m_in, sample_weight=u_w_in, **date_kwargs(u_dates)
             )["loss"]
             l_opt_a = l_u_next
 
@@ -529,7 +561,8 @@ def compute_wave2_weighted_separated_losses(
             total_loss = total_loss + float(unseen_head_weight) * l_opt_a
 
         return {
-            "loss": total_loss,
+            "loss": total_loss if routed_date_loss is None else total_loss + routed_date_loss,
+            "date_loss": routed_date_loss,
             "main_loss": l_main,
             "aux_60d_loss": l_aux,
             "option_a_loss": l_opt_a,
@@ -542,15 +575,15 @@ def compute_wave2_weighted_separated_losses(
     total_loss: Optional[torch.Tensor] = None
 
     if separated_main_targets:
-        if bool(returning.any()):
-            a_ret = allowed[returning]
-            u_ret = unseen[returning]
-            t_ret = target[returning]
+        if bool(main_active.any()):
+            a_ret = allowed[main_active]
+            u_ret = unseen[main_active]
+            t_ret = target[main_active]
             main_mask = a_ret & (~(t_ret & u_ret))
             y_main = (t_ret & (~u_ret)).float() * main_mask.float()
-            main_lg = main_logits[returning].float().masked_fill(~main_mask, -torch.inf)
-            w_ret = sample_weight[returning] if sample_weight is not None else None
-            l_main = main_loss_fn(main_lg, y_main, candidate_mask=main_mask, sample_weight=w_ret)["loss"]
+            main_lg = main_logits[main_active].float().masked_fill(~main_mask, -torch.inf)
+            w_ret = sample_weight[main_active] if sample_weight is not None else None
+            l_main = main_loss_fn(main_lg, y_main, candidate_mask=main_mask, sample_weight=w_ret, **date_kwargs(neg_date_mask[main_active]))["loss"]
             total_loss = l_main
 
         aux_ret = aux_all & returning
@@ -571,7 +604,7 @@ def compute_wave2_weighted_separated_losses(
             if (valid_batch_mask is not None and sample_weight is not None)
             else (valid_batch_mask.float() if valid_batch_mask is not None else sample_weight)
         )
-        l_main = main_loss_fn(main_logits.float(), y, candidate_mask=allowed, sample_weight=w_eff)["loss"]
+        l_main = main_loss_fn(main_logits.float(), y, candidate_mask=allowed, sample_weight=w_eff, **date_kwargs(neg_date_mask))["loss"]
         total_loss = l_main
         if bool(aux_all.any()) and main_aux_60d_logits is not None:
             y_aux = aux60[aux_all].float() * allowed[aux_all].float()
@@ -589,10 +622,14 @@ def compute_wave2_weighted_separated_losses(
         unseen_m = unseen & allowed
         y_u_next = (target & unseen_m).float()
         valid_un = y_u_next.sum(dim=-1) > 0
+        if include_all_negative_in_unseen:
+            all_neg_row = neg_date_mask if is_negative_date is not None else ~target.any(dim=-1)
+            valid_un = valid_un | (all_neg_row & unseen_m.any(dim=-1))
         u_lg_parts: List[torch.Tensor] = []
         u_y_parts: List[torch.Tensor] = []
         u_m_parts: List[torch.Tensor] = []
         u_w_parts: List[torch.Tensor] = []
+        u_dates = neg_date_mask[valid_un]
         if bool(valid_un.any()):
             u_lg_parts.append(gen_unseen_logits[valid_un].float().masked_fill(~unseen_m[valid_un], -torch.inf))
             u_y_parts.append(y_u_next[valid_un])
@@ -614,6 +651,7 @@ def compute_wave2_weighted_separated_losses(
                 u_lg_parts.append(syn_unseen_logits[s_valid].float().masked_fill(~s_m[s_valid], -torch.inf))
                 u_y_parts.append(s_y[s_valid])
                 u_m_parts.append(s_m[s_valid])
+                u_dates = torch.cat([u_dates, torch.zeros_like(s_valid[s_valid])])
                 u_w_parts.append(torch.ones((int(s_valid.sum().item()),), dtype=torch.float32, device=dev))
 
         if u_lg_parts:
@@ -623,6 +661,7 @@ def compute_wave2_weighted_separated_losses(
                 torch.cat(u_y_parts, dim=0),
                 candidate_mask=torch.cat(u_m_parts, dim=0),
                 sample_weight=comb_w,
+                **date_kwargs(u_dates),
             )["loss"]
             l_opt_a = l_u_next
 
@@ -645,7 +684,8 @@ def compute_wave2_weighted_separated_losses(
         total_loss = torch.zeros((), dtype=torch.float32, device=dev, requires_grad=True)
 
     return {
-        "loss": total_loss,
+        "loss": total_loss if routed_date_loss is None else total_loss + routed_date_loss,
+            "date_loss": routed_date_loss,
         "main_loss": l_main,
         "aux_60d_loss": l_aux,
         "option_a_loss": l_opt_a,

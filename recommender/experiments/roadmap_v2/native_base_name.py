@@ -457,6 +457,14 @@ def build_base_name_static_representations(
     return payload
 
 
+def customer_recency_features(age, median_gap):
+    return min(age / 365.0, 1.0), min(age / max(median_gap, 1.0) / 4.0, 1.0)
+
+
+def item_recency_feature(days):
+    return min(1.0, math.log1p(days) / math.log1p(365.0))
+
+
 class NativeBaseNameFeatureEngine:
     """Computes all 53 strictly-causal (< as_of_date) features natively over the 585 canonical base_names.
 
@@ -948,7 +956,6 @@ class NativeBaseNameFeatureEngine:
                 if vidx > 0:
                     tot_vol = float(self._cust_vol_cumsum[cid][vidx - 1])
             log50 = math.log1p(50.0)
-            log365 = math.log1p(365.0)
             for bid, info in st["bns"].items():
                 i0 = bid - 1
                 cnt = info["order_count"]
@@ -956,7 +963,7 @@ class NativeBaseNameFeatureEngine:
                 out[i0, 0] = 1.0
                 out[i0, 1] = min(1.0, math.log1p(cnt) / log50)
                 out[i0, 2] = min(1.0, info["volume"] / tot_vol) if tot_vol > 0 else 0.0
-                out[i0, 3] = min(1.0, math.log1p(delta_days) / log365)
+                out[i0, 3] = item_recency_feature(delta_days)
                 if cnt >= 2:
                     out[i0, 4] = min(1.0, (delta_days / max(1.0, float(info["median_gap"]))) / 5.0)
 
@@ -1013,8 +1020,7 @@ class NativeBaseNameFeatureEngine:
             start = date_ts + pd.Timedelta(days=int(self.frozen_v5_replay))
             d30 = start - pd.Timedelta(days=30)
             d90 = start - pd.Timedelta(days=90)
-            out[:, 13] = min(age / 365.0, 1.0)
-            out[:, 14] = min(age / max(med_gap, 1.0) / 4.0, 1.0)
+            out[:, 13], out[:, 14] = customer_recency_features(age, med_gap)
             out[:, 15] = float(log_count(sum(d >= d30 for d in bdates)))
             out[:, 16] = float(log_count(sum(d >= d90 for d in bdates)))
 

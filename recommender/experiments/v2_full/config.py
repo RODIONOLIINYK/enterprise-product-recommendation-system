@@ -50,10 +50,12 @@ STAGE2_ETA_MIN = 1e-5
 STAGE2_GRAD_CLIP_NORM = 1.0
 
 
-def load_v2_development_purchases():
+def load_v2_development_purchases(*, before=TEST_START_V2):
     # Existing local datasets and Colab bundles use the original CSV filename.
     path = DEV_PURCHASES_PATH if DEV_PURCHASES_PATH.is_file() else CLEANED_PURCHASES_PATH
-    return load_development_purchases(path, test_start=TEST_START_V2)
+    if pd.Timestamp(before) > TEST_START_V2:
+        raise ValueError("Purchase reader cannot extend beyond development")
+    return load_development_purchases(path, test_start=before)
 
 
 def resolve_v2_full_reference_predictions(

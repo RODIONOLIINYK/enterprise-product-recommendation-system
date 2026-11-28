@@ -1,0 +1,1780 @@
+"""Colab-ready training & evaluation runner for `v2_full` with all-negative dates & confident-FP penalties.
+
+Trains `Wave2BE2ERanker` on mixed positive purchase baskets AND completely negative (zero-purchase)
+dates strictly after each customer's first order and far from real purchases, with signed due-delta
+replenishment timing features (`cust_due_delta_norm` + `item_due_delta_norm`, negative when
+`days_from_last_order < median_days_between_orders`), punishing confident wrong predictions via:
+  1. Calibrated multi-label BCE across positive and all-negative dates (`pos_weight`, default `1.0`).
+  2. Asymmetric focal confident-FP penalty (`p^gamma * softplus(z)` on `y == 0`, un-diluted by `C`).
+  3. Exact date-level Noisy-OR NLL on `P(buy any) = 1 - prod_c(1 - p_c)` (equals `sum_c softplus(z_c)`
+     on zero-purchase dates, preventing 1/C dilution of single-item false alarms).
+  4. All-negative date supervision on BOTH Main Head and Option A Unseen Head.
+
+Evaluates every epoch on combined positive + all-negative validation dates (strictly `< TEST_START_V2`,
+zero held-out Test access), reporting:
+  - Positive-date ranking metrics (`Recall@5/10/25/50`, `NDCG@10`, `New@10`), uncorrupted by empty rows.
+  - Confident wrong-prediction metrics (`bce_all`, `bce_neg_dates`, `brier_all`, `brier_neg_dates`,
+    `noisy_or_date_nll_neg_dates`, `confident_fp_count@{0.5,0.7,0.8,0.9}`,
+    `neg_date_false_alarm_rate@{0.5,0.7,0.8,0.9}`, `neg_date_max_prob_{mean,p95}`, `ece_15`,
+    `overconfidence_error_15`, `item_pr_auc`, `date_buy_roc_auc_{max_prob,any_buy}`).
+  - Both raw-logit probabilities AND customer-grouped OOF NLL-calibrated probability blends.
+
+Also supports:
+  - `--prepare-only`: prepare positive + negative-date caches without launching training.
+  - `--eval-checkpoint PATH`: evaluate any saved `Wave2BE2ERanker` checkpoint on combined positive
+    + negative validation dates (auto-detecting 42D/7D legacy vs 43D/8D due-delta models!).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+
+from recommender.artifacts import atomic_json, file_digest
+from recommender.experiments.roadmap_v2.dated_baskets import validate_dated_split
+from recommender.experiments.roadmap_v2.stage5_base_entity import evaluate_base_name_predictions
+from recommender.shared_data import atomic_torch_save
+
+from .confident_metrics import (
+    DEFAULT_CONFIDENCE_THRESHOLDS,
+    evaluate_combined_pos_neg_predictions,
+    evaluate_confident_predictions,
+    fit_oof_probability_blend,
+)
+from .config import (
+    ARTIFACT_ROOT,
+    EVIDENCE_ROOT,
+    PREPARED_ROOT,
+    SEED,
+    STAGE2_BATCH_SIZE,
+    STAGE2_EPOCHS,
+    STAGE2_ETA_MIN,
+    STAGE2_GRAD_CLIP_NORM,
+    STAGE2_WEIGHT_DECAY,
+    TEST_START_V2,
+    TRAIN_CUTOFF_V2,
+    V2_FULL_REFERENCE_PATH,
+)
+from .extra_features import (
+    NUM_CAND_42_FEATURES,
+    NUM_CUST_7_FEATURES,
+    SEQ_5_ACTIVE_INDICES,
+    assemble_cand_42,
+    build_or_load_extra_cand_5,
+    prune_cust_7,
+)
+from .negative_dates import (
+    NUM_CAND_43_FEATURES,
+    NUM_CUST_8_FEATURES,
+    append_item_due_delta_feature,
+    build_cust_8_with_due_delta,
+    build_mixed_wave2_batch,
+    build_or_load_negative_date_cache,
+    compute_cust_due_delta_norm,
+    iter_mixed_pos_neg_indices,
+    load_negative_date_cache,
+    load_returning_calendar_cache,
+    slice_split_meta,
+)
+from .replenishment_timing import (
+    NUM_CAND_43_TIMING_FEATURES,
+    NUM_CUST_11_TIMING_FEATURES,
+    assemble_cand_43_timing,
+    build_cust_11_timing_features,
+    build_or_load_positive_timing_cache,
+    fallback_cust_timing_4_from_sequence,
+    fallback_item_timing_2_from_cand42,
+    load_positive_timing_cache,
+    run_train_only_replenishment_correlation_audit,
+)
+from .prepare_v2_full import load_prepared_metadata, prepare_v2_full_dataset
+from .run_v2_full_experiments import _to_dev_prod_inputs
+from .run_v2_full_wave2 import (
+    _pad_batch_for_static_tpu,
+    compute_wave2_weighted_separated_losses,
+)
+from .train_v2_full_baseline import rank_eligible_formulations, sync_outputs_to_dir
+from .wave2_utils import (
+    WeightedRankerLoss,
+    compute_recency_sample_weights,
+    is_tpu_device,
+    resolve_wave2_device,
+    supports_native_bf16,
+    tpu_mark_step,
+    tpu_optimizer_step,
+    wave2_autocast_context,
+)
+from .wave2b_models import (
+    Wave2BE2ERanker,
+    evaluate_pure_unseen_predictions,
+    fit_oof_affine_unseen_blend,
+    strip_wave2b_training_aux,
+    _customer_fold_assignment,
+)
+
+
+DEFAULT_NEG_DATES_MODEL_CFG: Dict[str, Any] = {
+    "d_model": 128,
+    "num_heads": 8,
+    "memory_layers": 2,
+    "memory_ffn_dim": 384,
+    "mlp_widths": (384, 192, 96),
+    "attr_emb_dim": 16,
+    "dropout": 0.12,
+    "seq_len": 32,
+    "pure_v_query": True,
+    "include_due_delta_features": True,
+    "use_replenishment_timing_43": True,
+    "num_candidate_features": NUM_CAND_43_TIMING_FEATURES,
+    "num_customer_features": NUM_CUST_11_TIMING_FEATURES,
+    "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES,
+    "option_a_unseen_head": True,
+    "unseen_dropout_cold_prob": 0.0,
+    "separated_main_targets": True,
+    "unseen_head_weight": 1.0,
+}
+
+
+SUPPORTED_OPTIMIZERS = ("adamw", "sgdm")
+
+
+def build_optimizer(
+    params: Any,
+    *,
+    optimizer_name: str = "adamw",
+    lr: Optional[float] = None,
+    momentum: float = 0.9,
+    weight_decay: Optional[float] = None,
+    nesterov: bool = False,
+) -> Tuple[torch.optim.Optimizer, Dict[str, Any]]:
+    """Construct AdamW or SGDM (`torch.optim.SGD` with momentum) with clean per-optimizer defaults."""
+    name = str(optimizer_name).strip().lower()
+    if name not in SUPPORTED_OPTIMIZERS:
+        raise ValueError(f"Unsupported optimizer {optimizer_name!r}. Expected one of {SUPPORTED_OPTIMIZERS}.")
+    if name == "adamw":
+        eff_lr = 1e-3 if lr is None else float(lr)
+        eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
+        opt: torch.optim.Optimizer = torch.optim.AdamW(params, lr=eff_lr, weight_decay=eff_wd)
+        cfg = {"optimizer": "adamw", "lr": eff_lr, "weight_decay": eff_wd}
+        return opt, cfg
+
+    eff_lr = 1e-2 if lr is None else float(lr)
+    eff_wd = 1e-4 if weight_decay is None else float(weight_decay)
+    eff_mom = float(momentum)
+    if not (0.0 <= eff_mom < 1.0):
+        raise ValueError(f"SGDM momentum must be in [0, 1), got {eff_mom}")
+    opt = torch.optim.SGD(
+        params,
+        lr=eff_lr,
+        momentum=eff_mom,
+        weight_decay=eff_wd,
+        nesterov=bool(nesterov),
+    )
+    cfg = {
+        "optimizer": "sgdm",
+        "lr": eff_lr,
+        "momentum": eff_mom,
+        "weight_decay": eff_wd,
+        "nesterov": bool(nesterov),
+    }
+    return opt, cfg
+
+
+def _cohort_ranking_metrics(
+    ranked_bn: np.ndarray,
+    target_bn: torch.Tensor,
+    new_target_bn: torch.Tensor,
+    customer_ids: Sequence[str],
+    first_observed: torch.Tensor,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute returning vs. first-observed cohort ranking metrics strictly on real positive dates."""
+    fo_np = first_observed.bool().cpu().numpy()
+    out: Dict[str, Dict[str, Any]] = {}
+    for cohort_name, mask in (("returning", ~fo_np), ("first_observed", fo_np)):
+        idxs = np.where(mask)[0]
+        if len(idxs) == 0:
+            out[cohort_name] = {"queries": 0}
+            continue
+        idx_t = torch.from_numpy(idxs)
+        cids_sub = [customer_ids[int(i)] for i in idxs.tolist()]
+        out[cohort_name] = evaluate_base_name_predictions(
+            ranked_bn[idxs],
+            target_bn[idx_t],
+            new_target_bn[idx_t],
+            cids_sub,
+        )
+    return out
+
+
+def _delta_vs_v2_full_reference(
+    bn_metrics: Mapping[str, Any],
+    cohorts: Mapping[str, Mapping[str, Any]],
+    pure_unseen: Mapping[str, Mapping[str, Any]],
+    *,
+    reference_path: Path = V2_FULL_REFERENCE_PATH,
+) -> Optional[Dict[str, Any]]:
+    """Compute exact positive-only regression/gain deltas vs. `experiments/v2_full/v2_full_reference.json`."""
+    if not reference_path.is_file():
+        return None
+    ref = json.loads(reference_path.read_text(encoding="utf-8"))
+    ret = cohorts.get("returning", {})
+    fo = cohorts.get("first_observed", {})
+    pu_ov = pure_unseen.get("overall", {})
+    current_flat = {
+        "bn_recall@5": float(bn_metrics["bn_recall@5"]),
+        "bn_recall@10": float(bn_metrics["bn_recall@10"]),
+        "bn_recall@25": float(bn_metrics["bn_recall@25"]),
+        "bn_recall@50": float(bn_metrics["bn_recall@50"]),
+        "bn_ndcg@10": float(bn_metrics["bn_ndcg@10"]),
+        "true_new_bn_hits@10": int(bn_metrics["true_new_bn_hits@10"]),
+        "true_new_bn_recall@10": float(bn_metrics["true_new_bn_recall@10"]),
+        "true_new_bn_hits@25": int(bn_metrics["true_new_bn_hits@25"]),
+        "returning_bn_recall@10": float(ret.get("bn_recall@10", 0.0)),
+        "returning_bn_ndcg@10": float(ret.get("bn_ndcg@10", 0.0)),
+        "returning_true_new_bn_hits@10": int(ret.get("true_new_bn_hits@10", 0)),
+        "first_observed_bn_recall@10": float(fo.get("bn_recall@10", 0.0)),
+        "first_observed_bn_ndcg@10": float(fo.get("bn_ndcg@10", 0.0)),
+        "first_observed_true_new_bn_hits@10": int(fo.get("true_new_bn_hits@10", 0)),
+        "pure_unseen_hits@10": int(pu_ov.get("pure_unseen_hits@10", 0)),
+        "pure_unseen_hits@25": int(pu_ov.get("pure_unseen_hits@25", 0)),
+        "pure_unseen_ndcg@10_new_baskets": float(pu_ov.get("pure_unseen_ndcg@10_new_baskets", 0.0)),
+    }
+    deltas: Dict[str, Any] = {"reference_id": ref.get("reference_id")}
+    for ref_key, label in (
+        ("validation_metrics_primary_cal_discovery", "vs_primary_cal_discovery"),
+        ("validation_metrics_companion_cal_ndcg", "vs_companion_cal_ndcg"),
+    ):
+        ref_block = ref.get(ref_key)
+        if not isinstance(ref_block, Mapping):
+            continue
+        deltas[label] = {
+            k: (
+                int(current_flat[k] - ref_block[k])
+                if isinstance(current_flat[k], int)
+                else float(current_flat[k] - float(ref_block[k]))
+            )
+            for k in current_flat
+            if k in ref_block
+        }
+    return deltas
+
+
+def evaluate_positive_only_benchmark(
+    pos_main_logits: torch.Tensor,
+    pos_unseen_logits: Optional[torch.Tensor],
+    *,
+    va_pos_meta: Mapping[str, Any],
+    compute_item_auc: bool = True,
+    reference_path: Path = V2_FULL_REFERENCE_PATH,
+) -> Dict[str, Any]:
+    """Apples-to-apples evaluation strictly on real positive validation baskets (ZERO generated negatives).
+
+    Directly measures how much positive-basket ranking & discovery changed compared to the previous
+    positive-only `v2_full_reference.json` model.
+    """
+    allowed = va_pos_meta["allowed_bn"].bool()
+    unseen = va_pos_meta["unseen_bn"].bool()
+    target = va_pos_meta["target_bn"].bool()
+    new_target = va_pos_meta["new_target_bn"].bool()
+    first_obs = va_pos_meta["first_observed"].bool()
+    cids = list(va_pos_meta["customer_ids"])
+    all_pos_flag = torch.zeros(len(cids), dtype=torch.bool)
+
+    ranked_main = rank_eligible_formulations(pos_main_logits, allowed)
+    main_bn = evaluate_base_name_predictions(ranked_main, target, new_target, cids)
+    main_cohorts = _cohort_ranking_metrics(ranked_main, target, new_target, cids, first_obs)
+    pure_main = evaluate_pure_unseen_predictions(
+        pos_main_logits,
+        allowed_bn=allowed,
+        unseen_bn=unseen,
+        new_target_bn=new_target,
+        first_observed=first_obs,
+    )
+    main_prob = evaluate_confident_predictions(
+        pos_main_logits,
+        target,
+        allowed,
+        is_negative_date=all_pos_flag,
+        thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+        compute_item_auc=compute_item_auc,
+    )
+
+    out: Dict[str, Any] = {
+        "queries": len(cids),
+        "generated_negative_dates_included": 0,
+        "main_only": {
+            "bn_metrics": main_bn,
+            "cohorts": main_cohorts,
+            "pure_unseen": pure_main,
+            "probabilistic_metrics": main_prob,
+        },
+    }
+
+    if pos_unseen_logits is not None:
+        pure_unseen = evaluate_pure_unseen_predictions(
+            pos_unseen_logits,
+            allowed_bn=allowed,
+            unseen_bn=unseen,
+            new_target_bn=new_target,
+            first_observed=first_obs,
+        )
+        oof_scores, oof_meta = fit_oof_affine_unseen_blend(
+            pos_main_logits,
+            pos_unseen_logits,
+            allowed_bn=allowed,
+            unseen_bn=unseen,
+            target_bn=target,
+            new_target_bn=new_target,
+            customer_ids=cids,
+            n_folds=2,
+        )
+        ranked_oof = rank_eligible_formulations(oof_scores, allowed)
+        oof_bn = evaluate_base_name_predictions(ranked_oof, target, new_target, cids)
+        oof_cohorts = _cohort_ranking_metrics(ranked_oof, target, new_target, cids, first_obs)
+        oof_prob = evaluate_confident_predictions(
+            oof_scores,
+            target,
+            allowed,
+            is_negative_date=all_pos_flag,
+            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+            compute_item_auc=compute_item_auc,
+        )
+        out["oof_ranking_affine"] = {
+            "bn_metrics": oof_bn,
+            "cohorts": oof_cohorts,
+            "pure_unseen": pure_unseen,
+            "affine_oof_calibration": oof_meta,
+            "probabilistic_metrics": oof_prob,
+            "delta_vs_v2_full_reference": _delta_vs_v2_full_reference(
+                oof_bn, oof_cohorts, pure_unseen, reference_path=reference_path
+            ),
+        }
+    else:
+        out["main_only"]["delta_vs_v2_full_reference"] = _delta_vs_v2_full_reference(
+            main_bn, main_cohorts, pure_main, reference_path=reference_path
+        )
+
+    return out
+
+
+def _make_wave2_model(
+    shared_meta: Mapping[str, Any],
+    model_cfg: Mapping[str, Any],
+    *,
+    training_aux: bool,
+    seed: int,
+    dev: torch.device,
+) -> Wave2BE2ERanker:
+    vocabs = shared_meta["vocabs"]
+    enrichment = shared_meta["enrichment"]
+    n_demand = int(shared_meta["prod_inputs"]["demand_features"].shape[1])
+    use_due = bool(model_cfg.get("include_due_delta_features", True))
+    n_cand = int(
+        model_cfg.get("num_candidate_features", NUM_CAND_43_FEATURES if use_due else NUM_CAND_42_FEATURES)
+    )
+    n_cust = int(
+        model_cfg.get("num_customer_features", NUM_CUST_8_FEATURES if use_due else NUM_CUST_7_FEATURES)
+    )
+    n_bias = int(model_cfg.get("num_pairwise_bias_features", n_cand))
+    return Wave2BE2ERanker(
+        product_attr_vocab_sizes={k: len(v) for k, v in enrichment["product_vocabs"].items()},
+        num_cities=len(vocabs["city_vocab"]) + 1,
+        num_regions=len(vocabs["region_vocab"]) + 1,
+        num_industries=len(vocabs["industry_vocab"]) + 1,
+        num_demand_features=n_demand,
+        num_candidate_features=n_cand,
+        num_customer_features=n_cust,
+        num_pairwise_bias_features=n_bias,
+        active_seq_stat_indices=SEQ_5_ACTIVE_INDICES,
+        pure_v_query=bool(model_cfg.get("pure_v_query", True)),
+        option_a_unseen_head=bool(model_cfg.get("option_a_unseen_head", True)),
+        unseen_dropout_cold_prob=float(model_cfg.get("unseen_dropout_cold_prob", 0.0)),
+        unseen_attn_aux_enabled=False,
+        d_model=int(model_cfg["d_model"]),
+        num_heads=int(model_cfg["num_heads"]),
+        memory_ffn_dim=int(model_cfg["memory_ffn_dim"]),
+        memory_layers=int(model_cfg["memory_layers"]),
+        max_seq_len=int(model_cfg["seq_len"]),
+        mlp_widths=tuple(int(w) for w in model_cfg["mlp_widths"]),
+        attr_emb_dim=int(model_cfg.get("attr_emb_dim", 16)),
+        dropout=float(model_cfg.get("dropout", 0.12)),
+        aux_60d_enabled=training_aux,
+        seed=seed,
+    ).to(dev)
+
+
+@torch.no_grad()
+def _score_split_with_due_delta(
+    model: Wave2BE2ERanker,
+    *,
+    split_meta: Mapping[str, Any],
+    cand38_mm: np.ndarray,
+    extra5_mm: np.ndarray,
+    prod_inputs_dev: Mapping[str, Any],
+    dev: torch.device,
+    batch_size: int = 128,
+    item_timing2_mm: Optional[np.ndarray] = None,
+    cust_timing4: Optional[torch.Tensor] = None,
+    include_due_delta_features: bool = True,
+    use_replenishment_timing_43: bool = True,
+    product_prior_median_gap_days: Optional[np.ndarray] = None,
+    product_prior_std_gap_days: Optional[np.ndarray] = None,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
+    """Score one split using `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or legacy `cand_42 + CUST_7`."""
+    model.eval()
+    on_tpu = is_tpu_device(dev)
+    v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    if on_tpu:
+        tpu_mark_step(dev)
+
+    n_rows = len(split_meta["customer_ids"])
+    n_bn = int(split_meta["allowed_bn"].shape[1])
+    med_gap_all = split_meta.get("cust_median_gap_days")
+    eff_cu4_all = cust_timing4 if cust_timing4 is not None else split_meta.get("cust_timing_4")
+    main_chunks: List[torch.Tensor] = []
+    unseen_chunks: List[torch.Tensor] = []
+    item_dd_all = np.empty((n_rows, n_bn), dtype=np.float16)
+    has_unseen = False
+    for s0 in range(0, n_rows, 2048):
+        s1 = min(n_rows, s0 + 2048)
+        buf_cand42 = assemble_cand_42(cand38_mm[s0:s1], extra5_mm[s0:s1])
+        mg_np = med_gap_all[s0:s1].cpu().numpy() if med_gap_all is not None else None
+        if item_timing2_mm is not None:
+            buf_it2 = np.asarray(item_timing2_mm[s0:s1], dtype=np.float32)
+        else:
+            buf_it2 = fallback_item_timing_2_from_cand42(
+                buf_cand42,
+                product_prior_median_gap_days=product_prior_median_gap_days,
+                product_prior_std_gap_days=product_prior_std_gap_days,
+                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+            )
+        item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
+        if include_due_delta_features and use_replenishment_timing_43:
+            buf_cand = assemble_cand_43_timing(buf_cand42, buf_it2)
+        elif include_due_delta_features:
+            buf_cand = append_item_due_delta_feature(
+                buf_cand42,
+                mg_np,
+                product_prior_median_gap_days=product_prior_median_gap_days,
+                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+            )
+        else:
+            buf_cand = buf_cand42
+        dev_main_buf: List[Tuple[torch.Tensor, int]] = []
+        dev_unseen_buf: List[Tuple[torch.Tensor, int]] = []
+        for off in range(0, s1 - s0, batch_size):
+            rows = torch.arange(s0 + off, min(s1, s0 + off + batch_size), dtype=torch.long)
+            cand_slice = buf_cand[off : off + len(rows)]
+            real_b = int(len(rows))
+            if on_tpu and real_b < int(batch_size):
+                rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, int(batch_size))
+            if include_due_delta_features and use_replenishment_timing_43:
+                if eff_cu4_all is not None:
+                    cu4_slice = eff_cu4_all[rows]
+                else:
+                    cu4_slice = fallback_cust_timing_4_from_sequence(
+                        split_meta["prediction_days"][rows],
+                        split_meta["seq_purchase_dates"][rows],
+                        split_meta["attention_mask"][rows],
+                        med_gap_all[rows] if med_gap_all is not None else None,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                    )
+                cust_f = build_cust_11_timing_features(split_meta["tabular_features"][rows], cu4_slice)
+            elif include_due_delta_features:
+                cust_f = build_cust_8_with_due_delta(
+                    split_meta["tabular_features"][rows],
+                    split_meta["prediction_days"][rows],
+                    split_meta["seq_purchase_dates"][rows],
+                    split_meta["attention_mask"][rows],
+                    med_gap_all[rows] if med_gap_all is not None else None,
+                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                )
+            else:
+                raw_cu = split_meta["tabular_features"][rows]
+                cust_f = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
+            inp = {
+                "company_text_embedding": split_meta["text_embedding"][rows].to(dev, dtype=torch.float32),
+                "city_id": split_meta["city_id"][rows].to(dev),
+                "region_id": split_meta["region_id"][rows].to(dev),
+                "industry_id": split_meta["industry_id"][rows].to(dev),
+                "customer_features": cust_f.to(dev, dtype=torch.float32),
+                "sequence": split_meta["sequence"][rows].to(dev),
+                "attention_mask": split_meta["attention_mask"][rows].to(dev),
+                "seq_product_ids": split_meta["seq_product_ids"][rows].to(dev),
+                "seq_purchase_dates": split_meta["seq_purchase_dates"][rows].to(dev),
+                "prediction_day": split_meta["prediction_days"][rows].to(dev),
+                "candidate_features": torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=np.float32)).to(dev),
+                "candidate_mask": split_meta["allowed_bn"][rows].to(dev),
+            }
+            res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+            if on_tpu:
+                dev_main_buf.append((res["output"].logits, real_b))
+                if res["unseen_logits"] is not None:
+                    has_unseen = True
+                    dev_unseen_buf.append((res["unseen_logits"], real_b))
+            else:
+                main_chunks.append(res["output"].logits[:real_b].cpu())
+                if res["unseen_logits"] is not None:
+                    has_unseen = True
+                    unseen_chunks.append(res["unseen_logits"][:real_b].cpu())
+        if on_tpu:
+            tpu_mark_step(dev)
+            for lg, rb in dev_main_buf:
+                main_chunks.append(lg[:rb].cpu())
+            for lg, rb in dev_unseen_buf:
+                unseen_chunks.append(lg[:rb].cpu())
+        del buf_cand42, buf_it2, buf_cand
+    main_all = torch.cat(main_chunks, dim=0)
+    unseen_all = torch.cat(unseen_chunks, dim=0) if has_unseen else None
+    return main_all, unseen_all, v_bn.cpu(), item_dd_all
+
+
+@torch.no_grad()
+def score_combined_pos_neg_validation(
+    model: Wave2BE2ERanker,
+    *,
+    va_pos_meta: Mapping[str, Any],
+    va_neg_meta: Mapping[str, Any],
+    va_pos_cand38_mm: np.ndarray,
+    va_pos_extra5_mm: np.ndarray,
+    va_neg_cand38_mm: np.ndarray,
+    va_neg_extra5_mm: np.ndarray,
+    prod_inputs_dev: Mapping[str, Any],
+    dev: torch.device,
+    batch_size: int = 128,
+    va_pos_item_timing2_mm: Optional[np.ndarray] = None,
+    va_neg_item_timing2_mm: Optional[np.ndarray] = None,
+    va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    va_neg_cust_timing4: Optional[torch.Tensor] = None,
+    include_due_delta_features: Optional[bool] = None,
+    use_replenishment_timing_43: Optional[bool] = None,
+    product_prior_median_gap_days: Optional[np.ndarray] = None,
+    product_prior_std_gap_days: Optional[np.ndarray] = None,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> Dict[str, Any]:
+    """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
+    use_t43 = (
+        (
+            model.num_candidate_features == NUM_CAND_43_TIMING_FEATURES
+            and model.num_customer_features == NUM_CUST_11_TIMING_FEATURES
+        )
+        if use_replenishment_timing_43 is None
+        else bool(use_replenishment_timing_43)
+    )
+    use_due = (
+        (model.num_candidate_features == NUM_CAND_43_FEATURES)
+        if include_due_delta_features is None
+        else bool(include_due_delta_features)
+    )
+    pos_main, pos_unseen, v_bn, pos_item_dd = _score_split_with_due_delta(
+        model,
+        split_meta=va_pos_meta,
+        cand38_mm=va_pos_cand38_mm,
+        extra5_mm=va_pos_extra5_mm,
+        prod_inputs_dev=prod_inputs_dev,
+        dev=dev,
+        batch_size=batch_size,
+        item_timing2_mm=va_pos_item_timing2_mm,
+        cust_timing4=va_pos_cust_timing4,
+        include_due_delta_features=use_due,
+        use_replenishment_timing_43=use_t43,
+        product_prior_median_gap_days=product_prior_median_gap_days,
+        product_prior_std_gap_days=product_prior_std_gap_days,
+        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+    )
+    neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
+        model,
+        split_meta=va_neg_meta,
+        cand38_mm=va_neg_cand38_mm,
+        extra5_mm=va_neg_extra5_mm,
+        prod_inputs_dev=prod_inputs_dev,
+        dev=dev,
+        batch_size=batch_size,
+        item_timing2_mm=va_neg_item_timing2_mm,
+        cust_timing4=va_neg_cust_timing4,
+        include_due_delta_features=use_due,
+        use_replenishment_timing_43=use_t43,
+        product_prior_median_gap_days=product_prior_median_gap_days,
+        product_prior_std_gap_days=product_prior_std_gap_days,
+        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+    )
+    n_pos = len(va_pos_meta["customer_ids"])
+    n_neg = len(va_neg_meta["customer_ids"])
+    is_neg = torch.cat(
+        [torch.zeros(n_pos, dtype=torch.bool), torch.ones(n_neg, dtype=torch.bool)], dim=0
+    )
+    pos_cu4 = va_pos_cust_timing4 if va_pos_cust_timing4 is not None else va_pos_meta.get("cust_timing_4")
+    neg_cu4 = va_neg_cust_timing4 if va_neg_cust_timing4 is not None else va_neg_meta.get("cust_timing_4")
+    pos_cust_dd = (
+        pos_cu4[:, 0].float()
+        if pos_cu4 is not None
+        else compute_cust_due_delta_norm(
+            va_pos_meta["prediction_days"],
+            va_pos_meta["seq_purchase_dates"],
+            va_pos_meta["attention_mask"],
+            va_pos_meta.get("cust_median_gap_days"),
+            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        )
+    )
+    neg_cust_dd = (
+        neg_cu4[:, 0].float()
+        if neg_cu4 is not None
+        else compute_cust_due_delta_norm(
+            va_neg_meta["prediction_days"],
+            va_neg_meta["seq_purchase_dates"],
+            va_neg_meta["attention_mask"],
+            va_neg_meta.get("cust_median_gap_days"),
+            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        )
+    )
+    return {
+        "main_logits": torch.cat([pos_main, neg_main], dim=0),
+        "unseen_logits": (
+            torch.cat([pos_unseen, neg_unseen], dim=0)
+            if (pos_unseen is not None and neg_unseen is not None)
+            else None
+        ),
+        "pos_main_logits": pos_main,
+        "pos_unseen_logits": pos_unseen,
+        "target_bn": torch.cat([va_pos_meta["target_bn"].bool(), va_neg_meta["target_bn"].bool()], dim=0),
+        "new_target_bn": torch.cat([va_pos_meta["new_target_bn"].bool(), va_neg_meta["new_target_bn"].bool()], dim=0),
+        "allowed_bn": torch.cat([va_pos_meta["allowed_bn"].bool(), va_neg_meta["allowed_bn"].bool()], dim=0),
+        "unseen_bn": torch.cat([va_pos_meta["unseen_bn"].bool(), va_neg_meta["unseen_bn"].bool()], dim=0),
+        "customer_ids": list(va_pos_meta["customer_ids"]) + list(va_neg_meta["customer_ids"]),
+        "prediction_days": torch.cat(
+            [va_pos_meta["prediction_days"], va_neg_meta["prediction_days"]], dim=0
+        ),
+        "cust_due_delta_norm": torch.cat([pos_cust_dd, neg_cust_dd], dim=0),
+        "item_due_delta_norm": np.concatenate([pos_item_dd, neg_item_dd], axis=0),
+        "is_negative_date": is_neg,
+        "v_bn": v_bn,
+    }
+
+
+def evaluate_pos_neg_scored(
+    scored: Mapping[str, Any],
+    *,
+    va_pos_meta: Mapping[str, Any],
+    compute_item_auc: bool = True,
+    save_prefix: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Evaluate raw logits, OOF NLL-calibrated probability blend, and OOF ranking affine blend."""
+    main_lg = scored["main_logits"]
+    unseen_lg = scored["unseen_logits"]
+    target_bn = scored["target_bn"]
+    new_target_bn = scored["new_target_bn"]
+    allowed_bn = scored["allowed_bn"]
+    unseen_bn = scored["unseen_bn"]
+    customer_ids = scored["customer_ids"]
+    is_neg = scored["is_negative_date"]
+    cust_dd = scored.get("cust_due_delta_norm")
+    item_dd = scored.get("item_due_delta_norm")
+    pred_days = scored["prediction_days"].int().tolist()
+
+    raw_combined = (
+        torch.where(unseen_bn, unseen_lg, main_lg).masked_fill(~allowed_bn, -torch.inf)
+        if unseen_lg is not None
+        else main_lg
+    )
+    raw_eval = evaluate_combined_pos_neg_predictions(
+        raw_combined,
+        target_bn=target_bn,
+        new_target_bn=new_target_bn,
+        allowed_bn=allowed_bn,
+        customer_ids=customer_ids,
+        is_negative_date=is_neg,
+        cust_due_delta_norm=cust_dd,
+        item_due_delta_norm=item_dd,
+        thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+        compute_item_auc=compute_item_auc,
+        save_pos_ranking_npz=(save_prefix.with_name(save_prefix.name + "_raw_pos.npz") if save_prefix else None),
+        prediction_days=pred_days,
+    )
+    raw_main_only = evaluate_confident_predictions(
+        main_lg,
+        target_bn,
+        allowed_bn,
+        is_negative_date=is_neg,
+        cust_due_delta_norm=cust_dd,
+        item_due_delta_norm=item_dd,
+        thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+        compute_item_auc=compute_item_auc,
+    )
+
+    out: Dict[str, Any] = {
+        "positive_only_benchmark": evaluate_positive_only_benchmark(
+            scored["pos_main_logits"],
+            scored["pos_unseen_logits"],
+            va_pos_meta=va_pos_meta,
+            compute_item_auc=compute_item_auc,
+        ),
+        "raw_combined": raw_eval,
+        "raw_main_confident_metrics": raw_main_only,
+    }
+
+    out["pure_unseen_positive_dates"] = evaluate_pure_unseen_predictions(
+        scored["pos_unseen_logits"] if scored["pos_unseen_logits"] is not None else scored["pos_main_logits"],
+        allowed_bn=va_pos_meta["allowed_bn"],
+        unseen_bn=va_pos_meta["unseen_bn"],
+        new_target_bn=va_pos_meta["new_target_bn"],
+        first_observed=va_pos_meta["first_observed"],
+    )
+
+    if unseen_lg is not None:
+        cal_logits, cal_meta = fit_oof_probability_blend(
+            main_lg,
+            unseen_lg,
+            allowed_bn=allowed_bn,
+            unseen_bn=unseen_bn,
+            target_bn=target_bn,
+            customer_ids=customer_ids,
+            n_folds=2,
+        )
+        cal_eval = evaluate_combined_pos_neg_predictions(
+            cal_logits,
+            target_bn=target_bn,
+            new_target_bn=new_target_bn,
+            allowed_bn=allowed_bn,
+            customer_ids=customer_ids,
+            is_negative_date=is_neg,
+            cust_due_delta_norm=cust_dd,
+            item_due_delta_norm=item_dd,
+            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+            compute_item_auc=compute_item_auc,
+            save_pos_ranking_npz=(
+                save_prefix.with_name(save_prefix.name + "_prob_cal_pos.npz") if save_prefix else None
+            ),
+            prediction_days=pred_days,
+        )
+        cal_eval["platt_oof_calibration"] = cal_meta
+        out["oof_prob_calibrated"] = cal_eval
+
+        pos_oof_meta = out["positive_only_benchmark"]["oof_ranking_affine"]["affine_oof_calibration"]
+        pos_ids = va_pos_meta["customer_ids"]
+        assignments = _customer_fold_assignment(pos_ids, n_folds=2)
+        customer_folds = dict(zip(pos_ids, assignments.tolist(), strict=True))
+        folds = pos_oof_meta["folds"]
+        # Customers without a positive validation basket were absent from both fits.
+        row_folds = [customer_folds.get(cid, 0) for cid in customer_ids]
+        slopes = torch.tensor([folds[f]["a"] for f in row_folds], dtype=torch.float64)[:, None]
+        offsets = torch.tensor([folds[f]["b"] for f in row_folds], dtype=torch.float64)[:, None]
+        aff_all = torch.where(unseen_bn, slopes * unseen_lg + offsets, main_lg).masked_fill(~allowed_bn, -torch.inf)
+        aff_eval = evaluate_combined_pos_neg_predictions(
+            aff_all,
+            target_bn=target_bn,
+            new_target_bn=new_target_bn,
+            allowed_bn=allowed_bn,
+            customer_ids=customer_ids,
+            is_negative_date=is_neg,
+            cust_due_delta_norm=cust_dd,
+            item_due_delta_norm=item_dd,
+            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+            compute_item_auc=compute_item_auc,
+            save_pos_ranking_npz=(
+                save_prefix.with_name(save_prefix.name + "_ranking_oof_pos.npz") if save_prefix else None
+            ),
+            prediction_days=pred_days,
+        )
+        aff_eval["affine_oof_calibration"] = pos_oof_meta
+        out["oof_ranking_affine"] = aff_eval
+
+    return out
+
+
+@torch.no_grad()
+def evaluate_on_returning_calendar(
+    model: Wave2BE2ERanker,
+    *,
+    pos_scored: Mapping[str, Any],
+    va_pos_meta: Mapping[str, Any],
+    calendar_bundle: Mapping[str, Any],
+    prod_inputs_dev: Mapping[str, Any],
+    dev: torch.device,
+    batch_size: int = 128,
+    include_due_delta_features: bool = True,
+    use_replenishment_timing_43: bool = True,
+    product_prior_median_gap_days: Optional[np.ndarray] = None,
+    product_prior_std_gap_days: Optional[np.ndarray] = None,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> Dict[str, Any]:
+    """Evaluate deployment probability calibration on a representative returning customer-by-trading-day sample."""
+    cal_neg_meta = calendar_bundle["neg_va_meta"]
+    cal_pos_rows = [int(i) for i in calendar_bundle["pos_row_indices"]]
+    cal_manifest = calendar_bundle.get("manifest") or {}
+    validate_dated_split(cal_neg_meta, "val", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+
+    neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
+        model,
+        split_meta=cal_neg_meta,
+        cand38_mm=calendar_bundle["neg_va_cand38_mm"],
+        extra5_mm=calendar_bundle["neg_va_extra5_mm"],
+        prod_inputs_dev=prod_inputs_dev,
+        dev=dev,
+        batch_size=batch_size,
+        item_timing2_mm=calendar_bundle.get("neg_va_item_timing2_mm"),
+        include_due_delta_features=include_due_delta_features,
+        use_replenishment_timing_43=use_replenishment_timing_43,
+        product_prior_median_gap_days=product_prior_median_gap_days,
+        product_prior_std_gap_days=product_prior_std_gap_days,
+        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+    )
+    pos_sub_meta = slice_split_meta(va_pos_meta, cal_pos_rows)
+    idx_t = torch.tensor(cal_pos_rows, dtype=torch.long)
+    pos_main = pos_scored["pos_main_logits"][idx_t]
+    pos_unseen = pos_scored["pos_unseen_logits"][idx_t] if pos_scored["pos_unseen_logits"] is not None else None
+    n_pos_full = len(va_pos_meta["customer_ids"])
+    pos_cust_dd = pos_scored["cust_due_delta_norm"][:n_pos_full][idx_t]
+    pos_item_dd = pos_scored["item_due_delta_norm"][:n_pos_full][cal_pos_rows]
+
+    neg_cu4 = cal_neg_meta.get("cust_timing_4")
+    neg_cust_dd = (
+        neg_cu4[:, 0].float()
+        if neg_cu4 is not None
+        else compute_cust_due_delta_norm(
+            cal_neg_meta["prediction_days"],
+            cal_neg_meta["seq_purchase_dates"],
+            cal_neg_meta["attention_mask"],
+            cal_neg_meta.get("cust_median_gap_days"),
+            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+        )
+    )
+    n_pos_sub = len(cal_pos_rows)
+    n_neg_sub = len(cal_neg_meta["customer_ids"])
+    cal_scored = {
+        "main_logits": torch.cat([pos_main, neg_main], dim=0),
+        "unseen_logits": (
+            torch.cat([pos_unseen, neg_unseen], dim=0)
+            if (pos_unseen is not None and neg_unseen is not None)
+            else None
+        ),
+        "pos_main_logits": pos_main,
+        "pos_unseen_logits": pos_unseen,
+        "target_bn": torch.cat([pos_sub_meta["target_bn"].bool(), cal_neg_meta["target_bn"].bool()], dim=0),
+        "new_target_bn": torch.cat([pos_sub_meta["new_target_bn"].bool(), cal_neg_meta["new_target_bn"].bool()], dim=0),
+        "allowed_bn": torch.cat([pos_sub_meta["allowed_bn"].bool(), cal_neg_meta["allowed_bn"].bool()], dim=0),
+        "unseen_bn": torch.cat([pos_sub_meta["unseen_bn"].bool(), cal_neg_meta["unseen_bn"].bool()], dim=0),
+        "customer_ids": list(pos_sub_meta["customer_ids"]) + list(cal_neg_meta["customer_ids"]),
+        "prediction_days": torch.cat([pos_sub_meta["prediction_days"], cal_neg_meta["prediction_days"]], dim=0),
+        "cust_due_delta_norm": torch.cat([pos_cust_dd, neg_cust_dd], dim=0),
+        "item_due_delta_norm": np.concatenate([pos_item_dd, neg_item_dd], axis=0),
+        "is_negative_date": torch.cat(
+            [torch.zeros(n_pos_sub, dtype=torch.bool), torch.ones(n_neg_sub, dtype=torch.bool)], dim=0
+        ),
+    }
+    cal_ev = evaluate_pos_neg_scored(cal_scored, va_pos_meta=pos_sub_meta, compute_item_auc=True)
+    val_stats = (cal_manifest.get("sampling_stats") or {}).get("val") or {}
+    return {
+        "calendar_cache_identity": cal_manifest.get("identity"),
+        "population_pairs": val_stats.get("population_pairs"),
+        "sample_pairs": int(n_pos_sub + n_neg_sub),
+        "positive_dates": n_pos_sub,
+        "negative_dates": n_neg_sub,
+        "true_buy_day_rate": float(n_pos_sub / max(n_pos_sub + n_neg_sub, 1)),
+        "raw_combined": cal_ev["raw_combined"],
+        "oof_prob_calibrated": cal_ev.get("oof_prob_calibrated"),
+    }
+
+
+def _pad_global_indices_for_tpu(
+    global_indices: np.ndarray,
+    batch_size: int,
+) -> Tuple[np.ndarray, int]:
+    real_b = int(len(global_indices))
+    if real_b >= int(batch_size):
+        return global_indices, real_b
+    pad_n = int(batch_size) - real_b
+    return np.concatenate([global_indices, np.repeat(global_indices[:1], pad_n)]), real_b
+
+
+def train_and_eval_negative_dates(
+    *,
+    run_name: str = "w2_2mem_neg_dates_cfp",
+    shared_meta: Mapping[str, Any],
+    tr_pos_meta: Mapping[str, Any],
+    va_pos_meta: Mapping[str, Any],
+    neg_tr_meta: Mapping[str, Any],
+    neg_va_meta: Mapping[str, Any],
+    tr_pos_cand38_mm: np.ndarray,
+    va_pos_cand38_mm: np.ndarray,
+    tr_pos_extra5_mm: np.ndarray,
+    va_pos_extra5_mm: np.ndarray,
+    neg_tr_cand38_mm: np.ndarray,
+    neg_va_cand38_mm: np.ndarray,
+    neg_tr_extra5_mm: np.ndarray,
+    neg_va_extra5_mm: np.ndarray,
+    tr_pos_item_timing2_mm: Optional[np.ndarray] = None,
+    va_pos_item_timing2_mm: Optional[np.ndarray] = None,
+    neg_tr_item_timing2_mm: Optional[np.ndarray] = None,
+    neg_va_item_timing2_mm: Optional[np.ndarray] = None,
+    tr_pos_cust_timing4: Optional[torch.Tensor] = None,
+    va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    calendar_bundle: Optional[Mapping[str, Any]] = None,
+    model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
+    gap_priors: Optional[Mapping[str, Any]] = None,
+    out_dir: Path,
+    seed: int = SEED,
+    epochs: int = STAGE2_EPOCHS,
+    batch_size: int = STAGE2_BATCH_SIZE,
+    optimizer_name: str = "adamw",
+    lr: Optional[float] = None,
+    momentum: float = 0.9,
+    weight_decay: Optional[float] = None,
+    nesterov: bool = False,
+    pos_weight: float = 1.0,
+    listwise_weight: float = 1.0,
+    confident_fp_weight: float = 1.0,
+    confident_fp_gamma: float = 2.0,
+    noisy_or_date_weight: float = 0.5,
+    neg_date_bce_multiplier: float = 1.0,
+    recency_half_life_days: Optional[float] = 365.0,
+    recency_min_weight: float = 0.1,
+    dev: torch.device,
+    amp: bool = False,
+    sync_dir: Optional[Path] = None,
+    compute_item_auc_per_epoch: bool = False,
+) -> Dict[str, Any]:
+    """Train `Wave2BE2ERanker` with positive + all-negative dates and confident-FP penalties."""
+    validate_dated_split(tr_pos_meta, "train", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+    validate_dated_split(va_pos_meta, "val", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+    validate_dated_split(neg_tr_meta, "train", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+    validate_dated_split(neg_va_meta, "val", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    on_tpu = is_tpu_device(dev)
+    use_bf16 = bool(amp and supports_native_bf16(dev))
+    use_due = bool(model_cfg.get("include_due_delta_features", True))
+    use_t43 = bool(
+        model_cfg.get(
+            "use_replenishment_timing_43",
+            model_cfg.get("num_customer_features") == NUM_CUST_11_TIMING_FEATURES,
+        )
+    )
+    prod_gap_prior = (
+        np.asarray(gap_priors["product_median_gap_days"], dtype=np.float32)
+        if (gap_priors is not None and "product_median_gap_days" in gap_priors)
+        else None
+    )
+    prod_std_prior = (
+        np.asarray(gap_priors["product_std_gap_days"], dtype=np.float32)
+        if (gap_priors is not None and "product_std_gap_days" in gap_priors)
+        else None
+    )
+    fallback_cust_gap = (
+        float(gap_priors["global_cust_median_gap_days"])
+        if (gap_priors is not None and "global_cust_median_gap_days" in gap_priors)
+        else 30.0
+    )
+    fallback_cust_std = (
+        float(gap_priors["global_cust_std_gap_days"])
+        if (gap_priors is not None and "global_cust_std_gap_days" in gap_priors)
+        else 15.0
+    )
+    prod_inputs_dev = _to_dev_prod_inputs(shared_meta["prod_inputs"], dev)
+    n_train_bn = int(shared_meta["universe"]["trained_base_names"])
+
+    torch.manual_seed(int(seed))
+    np.random.seed(int(seed))
+    model = _make_wave2_model(shared_meta, model_cfg, training_aux=True, seed=seed, dev=dev)
+    opt, optimizer_cfg = build_optimizer(
+        [p for p in model.parameters() if p.requires_grad],
+        optimizer_name=optimizer_name,
+        lr=lr,
+        momentum=momentum,
+        weight_decay=weight_decay,
+        nesterov=nesterov,
+    )
+    eff_eta_min = min(float(STAGE2_ETA_MIN), float(optimizer_cfg["lr"]) * 0.01)
+    sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
+
+    main_loss_fn = WeightedRankerLoss(
+        pos_weight=pos_weight,
+        listwise_weight=listwise_weight,
+        confident_fp_weight=confident_fp_weight,
+        confident_fp_gamma=confident_fp_gamma,
+        noisy_or_date_weight=noisy_or_date_weight,
+        neg_date_bce_multiplier=neg_date_bce_multiplier,
+    ).to(dev)
+    aux_loss_fn = WeightedRankerLoss(
+        pos_weight=max(1.0, min(5.0, pos_weight)),
+        listwise_weight=listwise_weight,
+    ).to(dev)
+    unseen_next_loss_fn = WeightedRankerLoss(
+        pos_weight=pos_weight,
+        listwise_weight=listwise_weight,
+        confident_fp_weight=confident_fp_weight,
+        confident_fp_gamma=confident_fp_gamma,
+        noisy_or_date_weight=noisy_or_date_weight,
+        neg_date_bce_multiplier=neg_date_bce_multiplier,
+    ).to(dev)
+    unseen_60d_loss_fn = WeightedRankerLoss(
+        pos_weight=max(1.0, min(5.0, pos_weight)),
+        listwise_weight=listwise_weight,
+    ).to(dev)
+
+    pos_sample_weights: Optional[torch.Tensor] = None
+    neg_sample_weights: Optional[torch.Tensor] = None
+    if recency_half_life_days is not None:
+        all_tr_days = torch.cat([tr_pos_meta["prediction_days"], neg_tr_meta["prediction_days"]], dim=0)
+        all_w = compute_recency_sample_weights(
+            all_tr_days,
+            train_cutoff=TRAIN_CUTOFF_V2,
+            half_life_days=float(recency_half_life_days),
+            min_weight=float(recency_min_weight),
+        )
+        n_p = len(tr_pos_meta["customer_ids"])
+        pos_sample_weights = all_w[:n_p]
+        neg_sample_weights = all_w[n_p:]
+
+    n_pos = len(tr_pos_meta["customer_ids"])
+    n_neg = len(neg_tr_meta["customer_ids"])
+    option_a = bool(model_cfg.get("option_a_unseen_head", True))
+    separated_main = bool(model_cfg.get("separated_main_targets", True))
+    unseen_head_weight = float(model_cfg.get("unseen_head_weight", 1.0))
+    gen = torch.Generator().manual_seed(int(seed))
+
+    print(
+        f"\n[v2-neg-train] {run_name}: opt={optimizer_cfg} | train_pos={n_pos:,} + train_neg={n_neg:,} | "
+        f"val_pos={len(va_pos_meta['customer_ids']):,} + val_neg={len(neg_va_meta['customer_ids']):,} | "
+        f"due_delta_feats={use_due} (cand={model.num_candidate_features}, cust={model.num_customer_features}) | "
+        f"pw={pos_weight}, lw={listwise_weight}, cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
+        f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
+        f"recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
+        flush=True,
+    )
+
+    best_cal_key = (float("inf"), float("inf"), float("-inf"))
+    best_ndcg_key = (-1.0, -1, -1.0)
+    best_disc_key = (-1, -1.0, -1.0)
+    epoch_history: List[Dict[str, Any]] = []
+    t_train = time.perf_counter()
+
+    for ep in range(1, int(epochs) + 1):
+        ep_t0 = time.perf_counter()
+        model.train()
+        losses, main_losses, opt_a_losses = [], [], []
+        tpu_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
+        tpu_steps = 0
+
+        for global_idx in iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen):
+            opt.zero_grad(set_to_none=True)
+            valid_batch_mask: Optional[torch.Tensor] = None
+            if on_tpu and len(global_idx) < int(batch_size):
+                global_idx, real_b = _pad_global_indices_for_tpu(global_idx, int(batch_size))
+                valid_batch_mask = torch.cat(
+                    [
+                        torch.ones(real_b, dtype=torch.bool),
+                        torch.zeros(int(batch_size) - real_b, dtype=torch.bool),
+                    ]
+                ).to(dev)
+
+            inp, meta_b = build_mixed_wave2_batch(
+                global_indices=global_idx,
+                pos_meta=tr_pos_meta,
+                neg_meta=neg_tr_meta,
+                pos_cand38_mm=tr_pos_cand38_mm,
+                pos_extra5_mm=tr_pos_extra5_mm,
+                neg_cand38_mm=neg_tr_cand38_mm,
+                neg_extra5_mm=neg_tr_extra5_mm,
+                dev=dev,
+                pos_item_timing2_mm=tr_pos_item_timing2_mm,
+                neg_item_timing2_mm=neg_tr_item_timing2_mm,
+                pos_cust_timing4=tr_pos_cust_timing4,
+                include_due_delta_features=use_due,
+                use_replenishment_timing_43=use_t43,
+                product_prior_median_gap_days=prod_gap_prior,
+                product_prior_std_gap_days=prod_std_prior,
+                fallback_cust_median_gap_days=fallback_cust_gap,
+                fallback_cust_std_gap_days=fallback_cust_std,
+                pos_sample_weights=pos_sample_weights,
+                neg_sample_weights=neg_sample_weights,
+            )
+            with wave2_autocast_context(dev, use_bf16):
+                res = model(**inp, prod_inputs=prod_inputs_dev, train_bn_limit=n_train_bn, return_aux=True)
+
+            loss_dict = compute_wave2_weighted_separated_losses(
+                main_logits=res["output"].logits,
+                main_aux_60d_logits=res["aux_60d_logits"] if meta_b["aux_60d_bn"] is not None else None,
+                gen_unseen_logits=res["unseen_logits"] if option_a else None,
+                gen_unseen_aux_60d_logits=(
+                    res["unseen_aux_60d_logits"] if (option_a and meta_b["aux_60d_bn"] is not None) else None
+                ),
+                allowed_bn=meta_b["allowed_bn"],
+                unseen_bn=meta_b["unseen_bn"],
+                target_bn=meta_b["target_bn"],
+                aux_60d_bn=(
+                    meta_b["aux_60d_bn"]
+                    if meta_b["aux_60d_bn"] is not None
+                    else torch.zeros_like(meta_b["target_bn"])
+                ),
+                full_window=(
+                    meta_b["full_window"]
+                    if meta_b["full_window"] is not None
+                    else torch.zeros_like(meta_b["first_observed"])
+                ),
+                first_observed=meta_b["first_observed"],
+                main_loss_fn=main_loss_fn,
+                main_aux_loss_fn=aux_loss_fn,
+                unseen_next_loss_fn=unseen_next_loss_fn,
+                unseen_60d_loss_fn=unseen_60d_loss_fn,
+                unseen_head_weight=unseen_head_weight,
+                separated_main_targets=separated_main,
+                sample_weight=meta_b["sample_weight"],
+                static_shapes=on_tpu,
+                valid_batch_mask=valid_batch_mask,
+                is_negative_date=meta_b["is_negative_date"],
+                include_all_negative_in_unseen=True,
+            )
+            loss = loss_dict["loss"]
+            assert loss is not None
+
+            if on_tpu:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in model.parameters() if p.requires_grad], STAGE2_GRAD_CLIP_NORM
+                )
+                tpu_optimizer_step(opt, dev)
+                assert tpu_loss_sum is not None
+                tpu_loss_sum = tpu_loss_sum + loss.detach()
+                tpu_steps += 1
+            else:
+                if not bool(torch.isfinite(loss)):
+                    raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
+                loss.backward()
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    [p for p in model.parameters() if p.requires_grad], STAGE2_GRAD_CLIP_NORM
+                )
+                if not bool(torch.isfinite(grad_norm)):
+                    raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}: {grad_norm}")
+                opt.step()
+                losses.append(float(loss.detach().cpu()))
+                if loss_dict["main_loss"] is not None:
+                    main_losses.append(float(loss_dict["main_loss"].detach().cpu()))
+                if loss_dict["option_a_loss"] is not None:
+                    opt_a_losses.append(float(loss_dict["option_a_loss"].detach().cpu()))
+
+        if on_tpu and tpu_steps > 0:
+            assert tpu_loss_sum is not None
+            tpu_mark_step(dev)
+            losses = [float(tpu_loss_sum.cpu().item()) / tpu_steps]
+        sch.step()
+
+        scored = score_combined_pos_neg_validation(
+            model,
+            va_pos_meta=va_pos_meta,
+            va_neg_meta=neg_va_meta,
+            va_pos_cand38_mm=va_pos_cand38_mm,
+            va_pos_extra5_mm=va_pos_extra5_mm,
+            va_neg_cand38_mm=neg_va_cand38_mm,
+            va_neg_extra5_mm=neg_va_extra5_mm,
+            prod_inputs_dev=prod_inputs_dev,
+            dev=dev,
+            batch_size=batch_size,
+            va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+            va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+            va_pos_cust_timing4=va_pos_cust_timing4,
+            include_due_delta_features=use_due,
+            use_replenishment_timing_43=use_t43,
+            product_prior_median_gap_days=prod_gap_prior,
+            product_prior_std_gap_days=prod_std_prior,
+            fallback_cust_median_gap_days=fallback_cust_gap,
+            fallback_cust_std_gap_days=fallback_cust_std,
+        )
+        ev = evaluate_pos_neg_scored(
+            scored,
+            va_pos_meta=va_pos_meta,
+            compute_item_auc=compute_item_auc_per_epoch,
+        )
+
+        raw_cm = ev["raw_combined"]["confident_prediction_metrics"]
+        sel_block = ev.get("oof_prob_calibrated", ev["raw_combined"])
+        sel_cm = sel_block["confident_prediction_metrics"]
+        pos_bench = ev["positive_only_benchmark"]
+        pos_rank_block = pos_bench.get("oof_ranking_affine", pos_bench["main_only"])
+        sel_rank = pos_rank_block["bn_metrics"]
+
+        inf_state = {k: v.detach().cpu() for k, v in strip_wave2b_training_aux(model.state_dict()).items()}
+        ckpt_payload = {
+            "epoch": ep,
+            "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
+            "gap_priors": (
+                {
+                    "global_cust_median_gap_days": fallback_cust_gap,
+                    "global_cust_std_gap_days": fallback_cust_std,
+                    "product_median_gap_days": prod_gap_prior,
+                    "product_std_gap_days": prod_std_prior,
+                }
+                if prod_gap_prior is not None
+                else None
+            ),
+            "metrics": ev,
+            "model_state_dict": inf_state,
+        }
+
+        cal_key = (
+            float(sel_cm["bce_all"]),
+            float(sel_cm["noisy_or_date_nll_neg_dates"]),
+            -float(sel_rank["bn_ndcg@10"]),
+        )
+        nk = (float(sel_rank["bn_ndcg@10"]), int(sel_rank["true_new_bn_hits@10"]), float(sel_rank["bn_recall@10"]))
+        dk = (int(sel_rank["true_new_bn_hits@10"]), float(sel_rank["bn_ndcg@10"]), float(sel_rank["bn_recall@10"]))
+        if cal_key < best_cal_key:
+            best_cal_key = cal_key
+            atomic_torch_save(ckpt_payload, out_dir / "best_calibrated.pt")
+        if nk > best_ndcg_key:
+            best_ndcg_key = nk
+            atomic_torch_save(ckpt_payload, out_dir / "best_ndcg.pt")
+        if dk > best_disc_key:
+            best_disc_key = dk
+            atomic_torch_save(ckpt_payload, out_dir / "best_discovery.pt")
+
+        ep_rec = {
+            "epoch": ep,
+            "loss": float(np.mean(losses)) if losses else 0.0,
+            "main_loss": float(np.mean(main_losses)) if main_losses else 0.0,
+            "option_a_loss": float(np.mean(opt_a_losses)) if opt_a_losses else 0.0,
+            "pos_bn_recall@10": float(sel_rank["bn_recall@10"]),
+            "pos_bn_ndcg@10": float(sel_rank["bn_ndcg@10"]),
+            "pos_new_hits@10": int(sel_rank["true_new_bn_hits@10"]),
+            "raw_bce_all": float(raw_cm["bce_all"]),
+            "raw_bce_neg_dates": float(raw_cm["bce_neg_dates"]),
+            "raw_noisy_or_neg_dates": float(raw_cm["noisy_or_date_nll_neg_dates"]),
+            "raw_far@0.5": float(raw_cm["neg_date_false_alarm_rate@0.5"]),
+            "raw_far@0.8": float(raw_cm["neg_date_false_alarm_rate@0.8"]),
+            "raw_cfp_count@0.8": int(raw_cm["confident_fp_count@0.8"]),
+            "cal_bce_all": float(sel_cm["bce_all"]),
+            "cal_brier_all": float(sel_cm["brier_all"]),
+            "cal_noisy_or_neg_dates": float(sel_cm["noisy_or_date_nll_neg_dates"]),
+            "cal_far@0.5": float(sel_cm["neg_date_false_alarm_rate@0.5"]),
+            "cal_far@0.8": float(sel_cm["neg_date_false_alarm_rate@0.8"]),
+            "cal_ece_15": float(sel_cm["ece_15"]),
+            "cal_oce_15": float(sel_cm["overconfidence_error_15"]),
+            "cal_date_roc_auc_any_buy": sel_cm["date_buy_roc_auc_any_buy"],
+        }
+        epoch_history.append(ep_rec)
+        print(
+            f"[v2-neg:{run_name}] ep={ep:02d}/{epochs} loss={ep_rec['loss']:.4f} "
+            f"PosR@10={ep_rec['pos_bn_recall@10']:.4f} PosNDCG={ep_rec['pos_bn_ndcg@10']:.4f} "
+            f"RawNegBCE={ep_rec['raw_bce_neg_dates']:.5f} RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
+            f"RawFAR@0.5={ep_rec['raw_far@0.5']:.3f} RawFAR@0.8={ep_rec['raw_far@0.8']:.3f} "
+            f"CalBCE={ep_rec['cal_bce_all']:.5f} DateAUC={ep_rec['cal_date_roc_auc_any_buy'] or 0.0:.4f} "
+            f"({time.perf_counter() - ep_t0:.1f}s)",
+            flush=True,
+        )
+
+    final_evals: Dict[str, Any] = {}
+    for sel_name, fname in (
+        ("calibrated", "best_calibrated.pt"),
+        ("ndcg", "best_ndcg.pt"),
+        ("discovery", "best_discovery.pt"),
+    ):
+        ck = torch.load(out_dir / fname, map_location="cpu", weights_only=False)
+        eval_m = _make_wave2_model(shared_meta, model_cfg, training_aux=False, seed=seed, dev=dev)
+        eval_m.load_state_dict(ck["model_state_dict"], strict=True)
+        scored = score_combined_pos_neg_validation(
+            eval_m,
+            va_pos_meta=va_pos_meta,
+            va_neg_meta=neg_va_meta,
+            va_pos_cand38_mm=va_pos_cand38_mm,
+            va_pos_extra5_mm=va_pos_extra5_mm,
+            va_neg_cand38_mm=neg_va_cand38_mm,
+            va_neg_extra5_mm=neg_va_extra5_mm,
+            prod_inputs_dev=prod_inputs_dev,
+            dev=dev,
+            batch_size=batch_size,
+            va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+            va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+            va_pos_cust_timing4=va_pos_cust_timing4,
+            include_due_delta_features=use_due,
+            use_replenishment_timing_43=use_t43,
+            product_prior_median_gap_days=prod_gap_prior,
+            product_prior_std_gap_days=prod_std_prior,
+            fallback_cust_median_gap_days=fallback_cust_gap,
+            fallback_cust_std_gap_days=fallback_cust_std,
+        )
+        ev_full = evaluate_pos_neg_scored(
+            scored,
+            va_pos_meta=va_pos_meta,
+            compute_item_auc=True,
+            save_prefix=out_dir / f"predictions_{sel_name}",
+        )
+        if calendar_bundle is not None:
+            ev_full["returning_calendar_eval"] = evaluate_on_returning_calendar(
+                eval_m,
+                pos_scored=scored,
+                va_pos_meta=va_pos_meta,
+                calendar_bundle=calendar_bundle,
+                prod_inputs_dev=prod_inputs_dev,
+                dev=dev,
+                batch_size=batch_size,
+                include_due_delta_features=use_due,
+                use_replenishment_timing_43=use_t43,
+                product_prior_median_gap_days=prod_gap_prior,
+                product_prior_std_gap_days=prod_std_prior,
+                fallback_cust_median_gap_days=fallback_cust_gap,
+                fallback_cust_std_gap_days=fallback_cust_std,
+            )
+        ev_full["epoch"] = int(ck["epoch"])
+        final_evals[sel_name] = ev_full
+
+    summary = {
+        "run_name": run_name,
+        "dataset": "v2_full_with_negative_dates",
+        "train_cutoff": str(TRAIN_CUTOFF_V2),
+        "test_start": str(TEST_START_V2),
+        "heldout_access": False,
+        "seed": int(seed),
+        "epochs": int(epochs),
+        "batch_size": int(batch_size),
+        "optimizer_config": optimizer_cfg,
+        "gap_priors_summary": (
+            {
+                "global_cust_median_gap_days": fallback_cust_gap,
+                "global_item_median_gap_days": gap_priors.get("global_item_median_gap_days"),
+                "stats": gap_priors.get("stats"),
+            }
+            if gap_priors is not None
+            else {"global_cust_median_gap_days": fallback_cust_gap}
+        ),
+        "loss_config": {
+            "pos_weight": float(pos_weight),
+            "listwise_weight": float(listwise_weight),
+            "confident_fp_weight": float(confident_fp_weight),
+            "confident_fp_gamma": float(confident_fp_gamma),
+            "noisy_or_date_weight": float(noisy_or_date_weight),
+            "neg_date_bce_multiplier": float(neg_date_bce_multiplier),
+            "recency_half_life_days": recency_half_life_days,
+            "recency_min_weight": float(recency_min_weight),
+        },
+        "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
+        "split_counts": {
+            "train_pos": n_pos,
+            "train_neg": n_neg,
+            "val_pos": len(va_pos_meta["customer_ids"]),
+            "val_neg": len(neg_va_meta["customer_ids"]),
+        },
+        "training_seconds": float(time.perf_counter() - t_train),
+        "epoch_history": epoch_history,
+        "selections": final_evals,
+        "checkpoint_sha256": {
+            name: file_digest(out_dir / name)
+            for name in ("best_calibrated.pt", "best_ndcg.pt", "best_discovery.pt")
+        },
+    }
+    atomic_json(summary, out_dir / "result.json", overwrite=True)
+    sync_outputs_to_dir(sync_dir, (out_dir,))
+    del model, opt, sch
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "mps":
+        torch.mps.empty_cache()
+    return summary
+
+
+def _infer_wave2_cfg_from_state(
+    state: Mapping[str, torch.Tensor],
+    base_cfg: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Auto-detect legacy 42D/7D, 43D/8D, or 43D/11D feature dims, heads, memory depth, seq_len, & unseen head."""
+    eff_cfg = dict(base_cfg)
+    if "statistics_attention_weights" in state:
+        w_shape = state["statistics_attention_weights"].shape
+        inferred_heads = int(w_shape[0])
+        inferred_cand = int(w_shape[1]) - 1
+        inferred_cust = int(w_shape[2]) - len(SEQ_5_ACTIVE_INDICES)
+        eff_cfg["num_heads"] = inferred_heads
+        eff_cfg["num_candidate_features"] = inferred_cand
+        eff_cfg["num_pairwise_bias_features"] = inferred_cand
+        eff_cfg["num_customer_features"] = inferred_cust
+        eff_cfg["include_due_delta_features"] = inferred_cand == NUM_CAND_43_FEATURES
+        eff_cfg["use_replenishment_timing_43"] = (
+            inferred_cand == NUM_CAND_43_TIMING_FEATURES and inferred_cust == NUM_CUST_11_TIMING_FEATURES
+        )
+    if "type_embedding.weight" in state:
+        eff_cfg["d_model"] = int(state["type_embedding.weight"].shape[1])
+    if "pos_embedding" in state:
+        eff_cfg["seq_len"] = int(state["pos_embedding"].shape[1])
+    mem_layer_ids = {
+        int(k.split(".")[2])
+        for k in state
+        if k.startswith("memory_encoder.layers.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
+    }
+    if mem_layer_ids:
+        eff_cfg["memory_layers"] = max(mem_layer_ids) + 1
+    if "memory_encoder.layers.0.linear1.weight" in state:
+        eff_cfg["memory_ffn_dim"] = int(state["memory_encoder.layers.0.linear1.weight"].shape[0])
+    eff_cfg["option_a_unseen_head"] = any(
+        k.startswith("option_a_head.") or k.startswith("unseen_head.") for k in state
+    )
+    return eff_cfg
+
+
+def evaluate_existing_checkpoint_on_neg_dates(
+    checkpoint_path: Path,
+    *,
+    shared_meta: Mapping[str, Any],
+    va_pos_meta: Mapping[str, Any],
+    neg_va_meta: Mapping[str, Any],
+    va_pos_cand38_mm: np.ndarray,
+    va_pos_extra5_mm: np.ndarray,
+    neg_va_cand38_mm: np.ndarray,
+    neg_va_extra5_mm: np.ndarray,
+    va_pos_item_timing2_mm: Optional[np.ndarray] = None,
+    neg_va_item_timing2_mm: Optional[np.ndarray] = None,
+    va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    calendar_bundle: Optional[Mapping[str, Any]] = None,
+    model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
+    gap_priors: Optional[Mapping[str, Any]] = None,
+    neg_manifest: Optional[Mapping[str, Any]] = None,
+    dev: torch.device,
+    batch_size: int = 128,
+    out_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Evaluate any saved `Wave2BE2ERanker` checkpoint (42D/7D legacy, 43D/8D, or 43D/11D) on pos + neg dates."""
+    for split in (va_pos_meta, neg_va_meta):
+        validate_dated_split(split, "val", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+    ck = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state = ck["model_state_dict"] if isinstance(ck, Mapping) and "model_state_dict" in ck else ck
+    base_cfg = dict(ck.get("model_cfg", model_cfg)) if isinstance(ck, Mapping) else dict(model_cfg)
+    eff_cfg = _infer_wave2_cfg_from_state(state, base_cfg)
+    eff_priors = (ck.get("gap_priors") if isinstance(ck, Mapping) else None) or gap_priors
+    prod_gap_prior = (
+        np.asarray(eff_priors["product_median_gap_days"], dtype=np.float32)
+        if (eff_priors is not None and "product_median_gap_days" in eff_priors and eff_priors["product_median_gap_days"] is not None)
+        else None
+    )
+    prod_std_prior = (
+        np.asarray(eff_priors["product_std_gap_days"], dtype=np.float32)
+        if (eff_priors is not None and "product_std_gap_days" in eff_priors and eff_priors["product_std_gap_days"] is not None)
+        else None
+    )
+    fallback_cust_gap = (
+        float(eff_priors["global_cust_median_gap_days"])
+        if (eff_priors is not None and "global_cust_median_gap_days" in eff_priors)
+        else 30.0
+    )
+    fallback_cust_std = (
+        float(eff_priors["global_cust_std_gap_days"])
+        if (eff_priors is not None and "global_cust_std_gap_days" in eff_priors)
+        else 15.0
+    )
+
+    model = _make_wave2_model(shared_meta, eff_cfg, training_aux=False, seed=SEED, dev=dev)
+    model.load_state_dict(strip_wave2b_training_aux(state), strict=True)
+    prod_inputs_dev = _to_dev_prod_inputs(shared_meta["prod_inputs"], dev)
+
+    scored = score_combined_pos_neg_validation(
+        model,
+        va_pos_meta=va_pos_meta,
+        va_neg_meta=neg_va_meta,
+        va_pos_cand38_mm=va_pos_cand38_mm,
+        va_pos_extra5_mm=va_pos_extra5_mm,
+        va_neg_cand38_mm=neg_va_cand38_mm,
+        va_neg_extra5_mm=neg_va_extra5_mm,
+        prod_inputs_dev=prod_inputs_dev,
+        dev=dev,
+        batch_size=batch_size,
+        va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+        va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+        va_pos_cust_timing4=va_pos_cust_timing4,
+        include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
+        use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+        product_prior_median_gap_days=prod_gap_prior,
+        product_prior_std_gap_days=prod_std_prior,
+        fallback_cust_median_gap_days=fallback_cust_gap,
+        fallback_cust_std_gap_days=fallback_cust_std,
+    )
+    ev = evaluate_pos_neg_scored(scored, va_pos_meta=va_pos_meta, compute_item_auc=True)
+    if calendar_bundle is not None:
+        ev["returning_calendar_eval"] = evaluate_on_returning_calendar(
+            model,
+            pos_scored=scored,
+            va_pos_meta=va_pos_meta,
+            calendar_bundle=calendar_bundle,
+            prod_inputs_dev=prod_inputs_dev,
+            dev=dev,
+            batch_size=batch_size,
+            include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
+            use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+            product_prior_median_gap_days=prod_gap_prior,
+            product_prior_std_gap_days=prod_std_prior,
+            fallback_cust_median_gap_days=fallback_cust_gap,
+            fallback_cust_std_gap_days=fallback_cust_std,
+        )
+    n_pos = len(va_pos_meta["customer_ids"])
+    n_neg = len(neg_va_meta["customer_ids"])
+    val_stats = ((neg_manifest or {}).get("sampling_stats") or {}).get("val") or {}
+    realized_val_share = float(val_stats.get("actual_neg_share", n_neg / max(n_pos + n_neg, 1)))
+    report: Dict[str, Any] = {
+        "checkpoint_path": str(checkpoint_path),
+        "checkpoint_sha256": file_digest(checkpoint_path),
+        "epoch": ck.get("epoch") if isinstance(ck, Mapping) else None,
+        "neg_order_share": realized_val_share,
+        "split_counts": {"val_pos": n_pos, "val_neg": n_neg},
+        "inferred_feature_dims": {
+            "num_candidate_features": model.num_candidate_features,
+            "num_customer_features": model.num_customer_features,
+            "d_model": int(eff_cfg.get("d_model", 128)),
+            "memory_layers": int(eff_cfg.get("memory_layers", 2)),
+            "seq_len": int(eff_cfg.get("seq_len", 32)),
+            "option_a_unseen_head": bool(eff_cfg.get("option_a_unseen_head", True)),
+        },
+        "evaluation": ev,
+    }
+    if neg_manifest is not None:
+        report["negative_date_cache_manifest"] = neg_manifest
+    if out_path is not None:
+        atomic_json(report, out_path, overwrite=True)
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-name", type=str, default="w2_2mem_neg_dates_cfp")
+    parser.add_argument("--prepare-only", action="store_true", help="Prepare positive + negative caches and exit.")
+    parser.add_argument(
+        "--check-feature-correlations",
+        action="store_true",
+        help="Run strictly train-only (< TRAIN_CUTOFF_V2) univariate ROC-AUC & feature correlation audit and exit.",
+    )
+    parser.add_argument("--eval-checkpoint", type=Path, default=None, help="Evaluate an existing checkpoint and exit.")
+    parser.add_argument("--eval-out", type=Path, default=None, help="JSON path for --eval-checkpoint report.")
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--epochs", type=int, default=STAGE2_EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=STAGE2_BATCH_SIZE)
+    parser.add_argument("--optimizer", choices=SUPPORTED_OPTIMIZERS, default="adamw")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw, 1e-2 sgdm).")
+    parser.add_argument("--momentum", type=float, default=0.9, help="Momentum for SGDM.")
+    parser.add_argument("--weight-decay", type=float, default=None, help="Weight decay (default: 1e-2 adamw, 1e-4 sgdm).")
+    parser.add_argument("--nesterov", action="store_true", help="Enable Nesterov momentum for SGDM.")
+    parser.add_argument(
+        "--neg-share",
+        type=float,
+        default=0.5,
+        help="Target share of generated empty orders in each split (e.g. 0.50 or 0.30).",
+    )
+    parser.add_argument(
+        "--neg-to-pos-ratio",
+        type=float,
+        default=None,
+        help="Optional explicit N_neg/N_pos override (overrides --neg-share).",
+    )
+    parser.add_argument("--pre-due-negative-fraction", type=float, default=0.5)
+    parser.add_argument("--min-days-after-prev-purchase", type=int, default=1)
+    parser.add_argument("--min-days-before-next-purchase", type=int, default=3)
+    parser.add_argument("--min-gap-fraction-before-next", type=float, default=0.2)
+    parser.add_argument("--max-gap-fraction-after-prev", type=float, default=0.8)
+    parser.add_argument("--max-buffer-days", type=int, default=14)
+    parser.add_argument(
+        "--calendar-sample-size",
+        type=int,
+        default=25000,
+        help="Representative returning customer-by-trading-day validation sample size for deployment calibration (0 disables).",
+    )
+    parser.add_argument("--no-due-delta-features", action="store_true")
+    parser.add_argument("--pos-weight", type=float, default=1.0)
+    parser.add_argument("--listwise-weight", type=float, default=1.0)
+    parser.add_argument("--confident-fp-weight", type=float, default=1.0)
+    parser.add_argument("--confident-fp-gamma", type=float, default=2.0)
+    parser.add_argument("--noisy-or-date-weight", type=float, default=0.5)
+    parser.add_argument("--neg-date-bce-multiplier", type=float, default=1.0)
+    parser.add_argument("--recency-half-life", type=float, default=365.0)
+    parser.add_argument("--no-recency", action="store_true")
+    parser.add_argument("--memory-layers", type=int, default=2)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--in-memory", action="store_true")
+    parser.add_argument("--sync-dir", type=Path, default=None)
+    args = parser.parse_args()
+
+    if args.check_feature_correlations:
+        audit = run_train_only_replenishment_correlation_audit(
+            neg_order_share=args.neg_share,
+            max_gap_fraction_after_prev=args.max_gap_fraction_after_prev,
+            seed=args.seed,
+        )
+        out_p = args.eval_out or (EVIDENCE_ROOT / "train_feature_correlation_audit.json")
+        atomic_json(audit, out_p, overwrite=True)
+        sync_outputs_to_dir(args.sync_dir, (out_p,))
+        print(f"[v2-neg] Saved train-only feature correlation audit -> {out_p}", flush=True)
+        print(json.dumps(audit, indent=2), flush=True)
+        return
+
+    prepare_v2_full_dataset(force_features=False)
+    tr_e5_p, va_e5_p, _ = build_or_load_extra_cand_5()
+    pos_timing_dir, _ = build_or_load_positive_timing_cache()
+    neg_cache_dir, neg_manifest = build_or_load_negative_date_cache(
+        neg_order_share=args.neg_share,
+        neg_to_pos_ratio=args.neg_to_pos_ratio,
+        pre_due_negative_fraction=args.pre_due_negative_fraction,
+        min_days_after_prev_purchase=args.min_days_after_prev_purchase,
+        min_days_before_next_purchase=args.min_days_before_next_purchase,
+        min_gap_fraction_before_next=args.min_gap_fraction_before_next,
+        max_gap_fraction_after_prev=args.max_gap_fraction_after_prev,
+        max_buffer_days=args.max_buffer_days,
+        seed=args.seed,
+    )
+    cal_cache_dir: Optional[Path] = None
+    cal_manifest: Optional[Dict[str, Any]] = None
+    if int(args.calendar_sample_size) > 0:
+        cal_cache_dir, cal_manifest = build_or_load_negative_date_cache(
+            calendar_sample_size=int(args.calendar_sample_size),
+            seed=args.seed,
+        )
+    if args.prepare_only:
+        print(
+            f"[v2-neg] Preparation complete. Timing cache: {pos_timing_dir} | "
+            f"Negative-date cache: {neg_cache_dir} | Calendar cache: {cal_cache_dir}",
+            flush=True,
+        )
+        return
+
+    dev = resolve_wave2_device(args.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+
+    shared_meta, tr_meta, va_meta = load_prepared_metadata(PREPARED_ROOT)
+    mmap_mode = None if args.in_memory else "r"
+    tr_c38 = np.load(tr_meta["cand_38_path"], mmap_mode=mmap_mode)
+    va_c38 = np.load(va_meta["cand_38_path"], mmap_mode=mmap_mode)
+    tr_e5 = np.load(tr_e5_p, mmap_mode=mmap_mode)
+    va_e5 = np.load(va_e5_p, mmap_mode=mmap_mode)
+    pos_tr_cu4, pos_va_cu4, pos_tr_it2, pos_va_it2, gap_priors = load_positive_timing_cache(
+        pos_timing_dir, in_memory=args.in_memory
+    )
+
+    neg_tr_meta, neg_va_meta, neg_tr_c38, neg_va_c38, neg_tr_e5, neg_va_e5, neg_tr_it2, neg_va_it2, _ = (
+        load_negative_date_cache(neg_cache_dir, in_memory=args.in_memory)
+    )
+    calendar_bundle: Optional[Dict[str, Any]] = None
+    if cal_cache_dir is not None:
+        cal_neg_meta, cal_neg_c38, cal_neg_e5, cal_neg_it2, cal_pos_rows, cal_man = load_returning_calendar_cache(
+            cal_cache_dir, in_memory=args.in_memory
+        )
+        calendar_bundle = {
+            "neg_va_meta": cal_neg_meta,
+            "neg_va_cand38_mm": cal_neg_c38,
+            "neg_va_extra5_mm": cal_neg_e5,
+            "neg_va_item_timing2_mm": cal_neg_it2,
+            "pos_row_indices": cal_pos_rows,
+            "manifest": cal_man,
+        }
+
+    print(
+        f"[v2-neg] Train-only replenishment priors (< {TRAIN_CUTOFF_V2.date()}): "
+        f"cust_med={gap_priors['global_cust_median_gap_days']:.1f}d (std={gap_priors['global_cust_std_gap_days']:.1f}d), "
+        f"item_med={gap_priors['global_item_median_gap_days']:.1f}d (std={gap_priors['global_item_std_gap_days']:.1f}d), "
+        f"coverage={gap_priors['stats']}",
+        flush=True,
+    )
+
+    use_due = not bool(args.no_due_delta_features)
+    model_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "memory_layers": int(args.memory_layers),
+        "include_due_delta_features": use_due,
+        "use_replenishment_timing_43": use_due,
+        "num_candidate_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
+        "num_customer_features": NUM_CUST_11_TIMING_FEATURES if use_due else NUM_CUST_7_FEATURES,
+        "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
+    }
+
+    if args.eval_checkpoint is not None:
+        out_p = args.eval_out or (EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}.json")
+        report = evaluate_existing_checkpoint_on_neg_dates(
+            args.eval_checkpoint,
+            shared_meta=shared_meta,
+            va_pos_meta=va_meta,
+            neg_va_meta=neg_va_meta,
+            va_pos_cand38_mm=va_c38,
+            va_pos_extra5_mm=va_e5,
+            neg_va_cand38_mm=neg_va_c38,
+            neg_va_extra5_mm=neg_va_e5,
+            va_pos_item_timing2_mm=pos_va_it2,
+            neg_va_item_timing2_mm=neg_va_it2,
+            va_pos_cust_timing4=pos_va_cu4,
+            calendar_bundle=calendar_bundle,
+            model_cfg=model_cfg,
+            gap_priors=gap_priors,
+            neg_manifest=neg_manifest,
+            dev=dev,
+            batch_size=args.batch_size,
+            out_path=out_p,
+        )
+        sync_outputs_to_dir(args.sync_dir, (out_p,))
+        print(f"[v2-neg] Saved checkpoint evaluation -> {out_p}", flush=True)
+        print(json.dumps(report["evaluation"]["raw_combined"]["confident_prediction_metrics"], indent=2), flush=True)
+        return
+
+    out_dir = ARTIFACT_ROOT / f"neg_dates_{args.run_name}-seed{args.seed}"
+    summary = train_and_eval_negative_dates(
+        run_name=args.run_name,
+        shared_meta=shared_meta,
+        tr_pos_meta=tr_meta,
+        va_pos_meta=va_meta,
+        neg_tr_meta=neg_tr_meta,
+        neg_va_meta=neg_va_meta,
+        tr_pos_cand38_mm=tr_c38,
+        va_pos_cand38_mm=va_c38,
+        tr_pos_extra5_mm=tr_e5,
+        va_pos_extra5_mm=va_e5,
+        neg_tr_cand38_mm=neg_tr_c38,
+        neg_va_cand38_mm=neg_va_c38,
+        neg_tr_extra5_mm=neg_tr_e5,
+        neg_va_extra5_mm=neg_va_e5,
+        tr_pos_item_timing2_mm=pos_tr_it2,
+        va_pos_item_timing2_mm=pos_va_it2,
+        neg_tr_item_timing2_mm=neg_tr_it2,
+        neg_va_item_timing2_mm=neg_va_it2,
+        tr_pos_cust_timing4=pos_tr_cu4,
+        va_pos_cust_timing4=pos_va_cu4,
+        calendar_bundle=calendar_bundle,
+        model_cfg=model_cfg,
+        gap_priors=gap_priors,
+        out_dir=out_dir,
+        seed=args.seed,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        optimizer_name=args.optimizer,
+        lr=args.lr,
+        momentum=args.momentum,
+        weight_decay=args.weight_decay,
+        nesterov=args.nesterov,
+        pos_weight=args.pos_weight,
+        listwise_weight=args.listwise_weight,
+        confident_fp_weight=args.confident_fp_weight,
+        confident_fp_gamma=args.confident_fp_gamma,
+        noisy_or_date_weight=args.noisy_or_date_weight,
+        neg_date_bce_multiplier=args.neg_date_bce_multiplier,
+        recency_half_life_days=None if args.no_recency else float(args.recency_half_life),
+        dev=dev,
+        amp=args.amp,
+        sync_dir=args.sync_dir,
+    )
+    summary["negative_date_cache_manifest"] = neg_manifest
+    if cal_manifest is not None:
+        summary["returning_calendar_manifest"] = cal_manifest
+    evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
+    atomic_json(summary, evidence_path, overwrite=True)
+    sync_outputs_to_dir(args.sync_dir, (evidence_path,))
+    print(f"[v2-neg] Saved experiment summary -> {evidence_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
