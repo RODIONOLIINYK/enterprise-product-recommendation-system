@@ -53,13 +53,100 @@ from .extra_features import (
     assemble_cand_42,
     prune_cust_7,
 )
-from .wave2b_models import Wave2BE2ERanker, _customer_fold_assignment
+from .multi_horizon import ITEM_FUTURE_HORIZON_NAMES
+from .replenishment_timing import (
+    CAND_43_TIMING_FEATURE_NAMES,
+    NUM_CAND_43_TIMING_FEATURES,
+    NUM_CUST_11_TIMING_FEATURES,
+    _build_pid_to_bn_and_pack_vol,
+    _customer_timing,
+    _item_timing,
+    compute_train_only_replenishment_priors,
+)
+from .run_v2_full_neg_dates import _infer_wave2_cfg_from_state
+from .wave2b_models import Wave2BE2ERanker, _customer_fold_assignment, strip_wave2b_training_aux
 
 
 C42_IDX: Dict[str, int] = {name: i for i, name in enumerate(CAND_42_FEATURE_NAMES)}
+C43_IDX: Dict[str, int] = {name: i for i, name in enumerate(CAND_43_TIMING_FEATURE_NAMES)}
 U11_IDX: Dict[str, int] = {name: i for i, name in enumerate(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)}
 
-SUPPORTED_RANKING_MODES: Tuple[str, ...] = ("blended", "pure_unseen", "main_only")
+SUPPORTED_RANKING_MODES: Tuple[str, ...] = ("blended", "pure_unseen", "main_only", "repeat_only")
+HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
+
+
+def _sigmoid_scalar(logit: float) -> float:
+    return float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(logit))))))
+
+
+def _wait_indicator(
+    *,
+    as_of_date: pd.Timestamp,
+    last_date: Optional[pd.Timestamp],
+    expected_cycle_days: Optional[float],
+    is_new_entity: bool = False,
+) -> Dict[str, Any]:
+    """Compute explicit replenishment wait-time indicator (`prev_date + expected_cycle`)."""
+    if last_date is None or expected_cycle_days is None or expected_cycle_days <= 0:
+        return {
+            "last_date": str(last_date.date()) if last_date is not None else None,
+            "days_since_last": int((as_of_date - last_date).days) if last_date is not None else None,
+            "expected_cycle_days": round(float(expected_cycle_days), 1) if expected_cycle_days else None,
+            "expected_next_date": None,
+            "days_until_due": None,
+            "status": "new" if is_new_entity else "insufficient_history",
+            "label": "New" if is_new_entity else "No cycle",
+        }
+    days_since = int((as_of_date - last_date).days)
+    cycle_rounded = max(1, int(round(float(expected_cycle_days))))
+    expected_next = last_date + pd.Timedelta(days=cycle_rounded)
+    days_until = int((expected_next - as_of_date).days)
+    if days_until < -3:
+        status = "overdue"
+        label = f"Overdue {abs(days_until)}d"
+    elif days_until <= 3:
+        status = "due"
+        label = "Due today" if days_until == 0 else (f"Due in {days_until}d" if days_until > 0 else f"Overdue {abs(days_until)}d")
+    elif days_until <= max(7, int(round(0.25 * cycle_rounded))):
+        status = "approaching"
+        label = f"Due in {days_until}d"
+    else:
+        status = "early"
+        label = f"In {days_until}d"
+    return {
+        "last_date": str(last_date.date()),
+        "days_since_last": days_since,
+        "expected_cycle_days": round(float(expected_cycle_days), 1),
+        "expected_next_date": str(expected_next.date()),
+        "days_until_due": days_until,
+        "status": status,
+        "label": label,
+    }
+
+
+def _cumulative_from_disjoint(disjoint: Mapping[str, Optional[float]]) -> Dict[str, Optional[float]]:
+    """Compute exact cumulative 'within H days' probabilities from disjoint span probabilities."""
+    p1 = disjoint.get("1d")
+    if p1 is None:
+        return {"1d": None, "7d": None, "16d": None, "30d": None, "60d": None}
+    out: Dict[str, Optional[float]] = {"1d": round(float(p1), 4)}
+    surv = 1.0 - float(p1)
+    for h_key, cum_key in (("1_7d", "7d"), ("8_16d", "16d"), ("17_30d", "30d"), ("31_60d", "60d")):
+        ph = disjoint.get(h_key)
+        if ph is None:
+            out[cum_key] = None
+        else:
+            surv *= 1.0 - max(0.0, min(1.0, float(ph)))
+            out[cum_key] = round(1.0 - surv, 4)
+    return out
+
+
+def _noisy_or_any_buy(probs: np.ndarray, mask: np.ndarray) -> float:
+    valid = np.clip(probs[mask].astype(np.float64), 0.0, 1.0 - 1e-7)
+    if valid.size == 0:
+        return 0.0
+    log_not = float(np.log1p(-valid).sum())
+    return float(1.0 - math.exp(max(-50.0, log_not)))
 
 
 def _verify_v2_checkpoint(entry: Mapping[str, Any], label: str) -> Path:
@@ -291,12 +378,39 @@ class V2FullLiveDemoEngine:
             float(dep_fit.get("b", 0.0)),
         )
 
-        # Load Wave2BE2ERanker & precompute cached v_bn (1,141 x 128)
+        # Load Wave2BE2ERanker (auto-detecting 42D/7D, 43D/11D, 7 cust MLP timing, and 4 future horizon heads)
         print("[demo-v2] Loading Wave2BE2ERanker + OptionAUnseenHead & caching 1,141 v_bn vectors...", flush=True)
-        arch = dict(self.reference["active_architecture"])
-        self.active_variant = str(arch.get("arm", "w2_2mem_recency_hl365"))
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        raw_state = ck["model_state_dict"] if isinstance(ck, Mapping) and "model_state_dict" in ck else ck
+        base_arch = dict(ck.get("model_cfg", self.reference["active_architecture"])) if isinstance(ck, Mapping) else dict(self.reference["active_architecture"])
+        eff_arch = _infer_wave2_cfg_from_state(raw_state, base_arch)
+        self.active_variant = str(
+            (ck.get("run_name") if isinstance(ck, Mapping) else None)
+            or (ckpt_path.parent.name if checkpoint_override is not None else eff_arch.get("arm", "w2_2mem_recency_hl365"))
+        )
         self.active_ckpt_path = str(ckpt_path)
         n_demand = int(self.shared_meta["prod_inputs"]["demand_features"].shape[1])
+
+        self.use_timing_43 = bool(eff_arch.get("use_replenishment_timing_43", False))
+        self.num_candidate_features = int(eff_arch.get("num_candidate_features", NUM_CAND_42_FEATURES))
+        self.num_customer_features = int(eff_arch.get("num_customer_features", NUM_CUST_7_FEATURES))
+        self.num_item_future_horizons = int(eff_arch.get("num_item_future_horizons", 0))
+        self.has_multi_horizon = self.num_item_future_horizons > 0
+        self.cust_mlp_feature_indices = tuple(int(i) for i in eff_arch.get("cust_mlp_feature_indices", ()))
+
+        # Train-only replenishment priors (< TRAIN_CUTOFF_V2) for live timing features & wait-time indicators
+        ck_priors = ck.get("gap_priors") if isinstance(ck, Mapping) else None
+        self.gap_priors: Dict[str, Any] = (
+            dict(ck_priors)
+            if isinstance(ck_priors, Mapping) and "product_median_gap_days" in ck_priors
+            else compute_train_only_replenishment_priors(
+                self.dev_purchases, self.universe, self.catalogue, train_cutoff=TRAIN_CUTOFF_V2
+            )
+        )
+        self._prod_med_prior = np.asarray(self.gap_priors["product_median_gap_days"], dtype=np.float32)
+        self._prod_std_prior = np.asarray(self.gap_priors["product_std_gap_days"], dtype=np.float32)
+        self._fb_cust_med = float(self.gap_priors.get("global_cust_median_gap_days", 30.0))
+        self._fb_cust_std = float(self.gap_priors.get("global_cust_std_gap_days", 15.0))
 
         self.ranker = Wave2BE2ERanker(
             product_attr_vocab_sizes={k: len(v) for k, v in self.enrichment["product_vocabs"].items()},
@@ -304,28 +418,31 @@ class V2FullLiveDemoEngine:
             num_regions=len(self.vocabs["region_vocab"]) + 1,
             num_industries=len(self.vocabs["industry_vocab"]) + 1,
             num_demand_features=n_demand,
-            num_candidate_features=int(arch.get("num_candidate_features", NUM_CAND_42_FEATURES)),
-            num_customer_features=int(arch.get("num_customer_features", NUM_CUST_7_FEATURES)),
-            num_pairwise_bias_features=int(arch.get("num_pairwise_bias_features", NUM_CAND_42_FEATURES)),
-            active_seq_stat_indices=tuple(arch.get("active_seq_stat_indices", SEQ_5_ACTIVE_INDICES)),
-            pure_v_query=bool(arch.get("pure_v_query", True)),
-            option_a_unseen_head=bool(arch.get("option_a_unseen_head", True)),
+            num_candidate_features=self.num_candidate_features,
+            num_customer_features=self.num_customer_features,
+            num_pairwise_bias_features=int(eff_arch.get("num_pairwise_bias_features", self.num_candidate_features)),
+            active_seq_stat_indices=tuple(eff_arch.get("active_seq_stat_indices", SEQ_5_ACTIVE_INDICES)),
+            pure_v_query=bool(eff_arch.get("pure_v_query", True)),
+            option_a_unseen_head=bool(eff_arch.get("option_a_unseen_head", True)),
             unseen_dropout_cold_prob=0.0,
             unseen_attn_aux_enabled=False,
-            d_model=int(arch["d_model"]),
-            num_heads=int(arch["num_heads"]),
-            memory_ffn_dim=int(arch["memory_ffn_dim"]),
-            memory_layers=int(arch.get("memory_layers", 1)),
-            mlp_widths=tuple(int(w) for w in arch["mlp_widths"]),
-            dropout=float(arch.get("dropout", 0.12)),
+            d_model=int(eff_arch.get("d_model", 128)),
+            num_heads=int(eff_arch.get("num_heads", 8)),
+            memory_ffn_dim=int(eff_arch.get("memory_ffn_dim", 384)),
+            memory_layers=int(eff_arch.get("memory_layers", 2)),
+            max_seq_len=int(eff_arch.get("seq_len", 32)),
+            mlp_widths=tuple(int(w) for w in eff_arch.get("mlp_widths", (384, 192, 96))),
+            dropout=float(eff_arch.get("dropout", 0.12)),
             aux_60d_enabled=False,
+            num_item_future_horizons=self.num_item_future_horizons,
+            num_cust_cycle_horizons=0,
+            cust_mlp_feature_indices=self.cust_mlp_feature_indices,
         ).to(self.dev)
 
-        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        self.ranker.load_state_dict(ck["model_state_dict"], strict=True)
+        self.ranker.load_state_dict(strip_wave2b_training_aux(raw_state), strict=True)
         self.ranker.eval()
 
-        self.active_epoch = int(ck.get("epoch", ref_val_metrics.get("epoch", 0)))
+        self.active_epoch = int(ck.get("epoch", ref_val_metrics.get("epoch", 0))) if isinstance(ck, Mapping) else 0
         self.active_val_metrics = {
             "bn_recall@10": float(ref_val_metrics.get("bn_recall@10", 0.0)),
             "bn_ndcg@10": float(ref_val_metrics.get("bn_ndcg@10", 0.0)),
@@ -336,12 +453,9 @@ class V2FullLiveDemoEngine:
             "sku_recall@10": float(ref_val_metrics.get("sku_recall@10", 0.0)),
             "sku_ndcg@10": float(ref_val_metrics.get("sku_ndcg@10", 0.0)),
         }
-        self.trainable_params = int(arch.get("inference_params", sum(p.numel() for p in self.ranker.parameters())))
-        self.per_request_params = int(
-            arch.get(
-                "per_request_params",
-                sum(p.numel() for k, p in self.ranker.named_parameters() if not k.startswith("product_tower.")),
-            )
+        self.trainable_params = sum(p.numel() for p in self.ranker.parameters())
+        self.per_request_params = sum(
+            p.numel() for k, p in self.ranker.named_parameters() if not k.startswith("product_tower.")
         )
 
         prod_inputs_dev = {
@@ -352,12 +466,16 @@ class V2FullLiveDemoEngine:
         with torch.no_grad():
             self.v_bn = self.ranker.precompute_product_vectors(prod_inputs_dev).detach()
 
+        # Pre-index per-customer timelines & searchable company directory for live as-of-now inference
+        self._init_live_inference_indices()
+
         # Warmup once so live timings reflect steady-state serving latency
         self.evaluate_case(0)
         print(
             f"[demo-v2] Ready in {time.perf_counter() - t0:.1f}s | {self.n_cases:,} v2_full validation baskets "
             f"({self.pred_dates[0].date()}..{self.pred_dates[-1].date()}, held-out >= {TEST_START_V2.date()} untouched) | "
-            f"model={self.active_variant} (ep {self.active_epoch}, {self.per_request_params:,} per-req params, dev={self.dev})",
+            f"model={self.active_variant} (ep {self.active_epoch}, cand={self.num_candidate_features}, "
+            f"cust={self.num_customer_features}, mh={self.num_item_future_horizons}, dev={self.dev})",
             flush=True,
         )
 
@@ -431,23 +549,590 @@ class V2FullLiveDemoEngine:
             )
         return out
 
+    def _init_live_inference_indices(self) -> None:
+        """Pre-index per-customer canonical-volume timelines & searchable company directory (< 2026-07-01)."""
+        pid_to_bn_vol = _build_pid_to_bn_and_pack_vol(self.catalogue, self.universe)
+        df = self.dev_purchases[["customer_id", "purchase_date", "product_id", "quantity"]].copy()
+        df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(1.0).clip(lower=0.0)
+        df["day_i"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
+        df["bn_i"] = df["product_id"].map(lambda p: pid_to_bn_vol.get(str(p).strip(), (-1, 1.0))[0]).astype(np.int64)
+        df["cvol"] = df["quantity"] * df["product_id"].map(lambda p: pid_to_bn_vol.get(str(p).strip(), (-1, 1.0))[1])
+
+        # Per-customer distinct order days & per-(customer, bn) daily canonical volumes + raw quantities
+        self._cust_order_days: Dict[str, np.ndarray] = {}
+        self._cust_bn_daily: Dict[str, Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
+        self._cust_seq_events: Dict[str, Tuple[np.ndarray, List[Tuple[int, int, float]]]] = {}
+
+        valid_df = df.loc[df["bn_i"] >= 0].sort_values(["customer_id", "day_i", "bn_i"], kind="stable")
+        agg = valid_df.groupby(["customer_id", "day_i", "bn_i"], as_index=False, sort=False)[["quantity", "cvol"]].sum()
+        for cid, grp in agg.groupby("customer_id", sort=False):
+            cid_s = str(cid)
+            days_arr = grp["day_i"].to_numpy(dtype=np.int64)
+            bns_arr = grp["bn_i"].to_numpy(dtype=np.int64)
+            qty_arr = grp["quantity"].to_numpy(dtype=np.float64)
+            cvol_arr = grp["cvol"].to_numpy(dtype=np.float64)
+            self._cust_order_days[cid_s] = np.unique(days_arr)
+            self._cust_seq_events[cid_s] = (
+                days_arr,
+                [(int(d), int(b), float(q)) for d, b, q in zip(days_arr, bns_arr, qty_arr)],
+            )
+            per_bn: Dict[int, List[Tuple[int, float, float]]] = {}
+            for d, b, q, v in zip(days_arr.tolist(), bns_arr.tolist(), qty_arr.tolist(), cvol_arr.tolist()):
+                per_bn.setdefault(b, []).append((d, q, v))
+            self._cust_bn_daily[cid_s] = {
+                b: (
+                    np.asarray([x[0] for x in rows], dtype=np.int64),
+                    np.asarray([x[1] for x in rows], dtype=np.float64),
+                    np.asarray([x[2] for x in rows], dtype=np.float64),
+                )
+                for b, rows in per_bn.items()
+            }
+
+        # Latest validation case index per customer (for BGE-M3 text embedding, rolling market/CF base, financial ratios)
+        self._cust_latest_val_idx: Dict[str, int] = {}
+        for i, cid in enumerate(self.customer_ids):
+            self._cust_latest_val_idx[cid] = i
+        self._latest_val_idx = max(0, self.n_cases - 1)
+        self._max_dev_date = pd.Timestamp(self.dev_purchases["purchase_date"].max()).normalize()
+
+        # Searchable company directory across ALL known companies
+        all_cids = sorted(set(self.company_map.keys()) | set(self._cust_order_days.keys()) | set(self._cust_latest_val_idx.keys()))
+        directory: List[Dict[str, Any]] = []
+        for cid in all_cids:
+            comp = self.company_map.get(cid, {})
+            odays = self._cust_order_days.get(cid)
+            n_ord = int(len(odays)) if odays is not None else 0
+            last_dt = (
+                str((PURCHASE_DATE_ORIGIN + pd.Timedelta(days=int(odays[-1]))).date())
+                if (odays is not None and len(odays) > 0)
+                else None
+            )
+            nm = str(comp.get("company_name", cid)) if pd.notna(comp.get("company_name", "")) else cid
+            ct = str(comp.get("city", "—")) if pd.notna(comp.get("city", "")) else "—"
+            rg = str(comp.get("region_code", "—")) if pd.notna(comp.get("region_code", "")) else "—"
+            ind = str(comp.get("industry_branch", "—")) if pd.notna(comp.get("industry_branch", "")) else "—"
+            directory.append(
+                {
+                    "customer_id": cid,
+                    "company_name": nm,
+                    "city": ct,
+                    "region": rg,
+                    "industry": ind,
+                    "order_days": n_ord,
+                    "last_order_date": last_dt,
+                    "in_validation": cid in self._cust_latest_val_idx,
+                    "_blob": f"{cid} {nm} {ct} {rg} {ind}".lower(),
+                }
+            )
+        directory.sort(key=lambda r: (-int(r["order_days"]), r["company_name"].lower()))
+        self._company_directory = directory
+
+    def _compute_live_timing_for_query(
+        self, cid: str, query_day: int, as_of_date: pd.Timestamp
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
+        """Compute exact `cust_timing_4`, `item_timing_2`, customer wait indicator, and per-item wait map strictly < query_day."""
+        odays_all = self._cust_order_days.get(cid)
+        if odays_all is not None:
+            stop = int(odays_all.searchsorted(query_day, side="left"))
+            prior_odays = odays_all[:stop].tolist()
+        else:
+            prior_odays = []
+
+        cust_t4_tuple, _ = _customer_timing(prior_odays, query_day, (self._fb_cust_med, self._fb_cust_std))
+        cust_t4 = np.asarray(cust_t4_tuple, dtype=np.float32)
+
+        if len(prior_odays) >= 2:
+            c_med = float(np.clip(np.median(np.diff(prior_odays)), 1.0, 365.0))
+        elif len(prior_odays) == 1:
+            c_med = float(self._fb_cust_med)
+        else:
+            c_med = None
+        last_ord_ts = (PURCHASE_DATE_ORIGIN + pd.Timedelta(days=int(prior_odays[-1]))) if prior_odays else None
+        cust_wait = _wait_indicator(
+            as_of_date=as_of_date,
+            last_date=last_ord_ts,
+            expected_cycle_days=c_med,
+            is_new_entity=(len(prior_odays) == 0),
+        )
+
+        item_t2 = np.zeros((self.n_bn, 2), dtype=np.float32)
+        item_waits: Dict[int, Dict[str, Any]] = {}
+        bn_map = self._cust_bn_daily.get(cid, {})
+        for bn_i, (d_arr, _q_arr, v_arr) in bn_map.items():
+            stop = int(d_arr.searchsorted(query_day, side="left"))
+            if stop <= 0:
+                continue
+            p_days = d_arr[:stop].tolist()
+            p_vols = v_arr[:stop]
+            sum_v = float(p_vols.sum())
+            last_v = float(p_vols[-1])
+            prior = (self._prod_med_prior[bn_i], self._prod_std_prior[bn_i])
+            it_pair, _ = _item_timing([p_days, sum_v, last_v], query_day, prior)
+            item_t2[bn_i, 0] = float(it_pair[0])
+            item_t2[bn_i, 1] = float(it_pair[1])
+
+            if len(p_days) >= 2:
+                i_med = float(np.clip(np.median(np.diff(p_days)), 1.0, 365.0))
+                avg_prev_v = max(1e-6, (sum_v - last_v) / (len(p_days) - 1))
+                vol_ratio = float(np.clip(last_v / avg_prev_v, 0.25, 4.0))
+                eff_cycle = float(np.clip(i_med * vol_ratio, 1.0, 365.0))
+            else:
+                eff_cycle = float(self._prod_med_prior[bn_i])
+            item_waits[bn_i] = _wait_indicator(
+                as_of_date=as_of_date,
+                last_date=PURCHASE_DATE_ORIGIN + pd.Timedelta(days=int(p_days[-1])),
+                expected_cycle_days=eff_cycle,
+                is_new_entity=False,
+            )
+        return cust_t4, item_t2, cust_wait, item_waits
+
+    def _assemble_model_inputs_for_timing(
+        self,
+        cand_42: np.ndarray,
+        cust_7: np.ndarray,
+        cust_t4: np.ndarray,
+        item_t2: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Assemble `(cand_in, cust_in)` matching loaded checkpoint dimensions (`42D/7D` or `43D/11D`)."""
+        if self.use_timing_43 and self.num_candidate_features == NUM_CAND_43_TIMING_FEATURES:
+            cand_in = np.empty((self.n_bn, NUM_CAND_43_TIMING_FEATURES), dtype=np.float32)
+            cand_in[:, :4] = cand_42[:, :4]
+            cand_in[:, 4] = item_t2[:, 0]
+            cand_in[:, 5:42] = cand_42[:, 5:42]
+            cand_in[:, 42] = item_t2[:, 1]
+        else:
+            cand_in = cand_42.astype(np.float32, copy=False)
+
+        if self.num_customer_features == NUM_CUST_11_TIMING_FEATURES:
+            cust_in = np.concatenate([cust_7, cust_t4], axis=-1).astype(np.float32)
+        elif self.num_customer_features == 8:
+            cust_in = np.concatenate([cust_7, cust_t4[:1]], axis=-1).astype(np.float32)
+        else:
+            cust_in = cust_7.astype(np.float32, copy=False)
+        return cand_in, cust_in
+
+    def search_companies(self, query: str = "", limit: int = 30) -> Dict[str, Any]:
+        q = (query or "").strip().lower()
+        lim = max(1, min(100, int(limit)))
+        if not q:
+            rows = self._company_directory[:lim]
+            total = len(self._company_directory)
+        else:
+            hits = [r for r in self._company_directory if q in r["_blob"]]
+            total = len(hits)
+            rows = hits[:lim]
+        return {
+            "total": total,
+            "companies": [{k: v for k, v in r.items() if k != "_blob"} for r in rows],
+        }
+
+    def _build_live_sequence(self, cid: str, query_day: int, seq_len: int = 32) -> Dict[str, torch.Tensor]:
+        """Build strictly causal 32-event sequence tensor as of `query_day`."""
+        sequence = np.zeros((1, seq_len, 9), dtype=np.float32)
+        attn_mask = np.zeros((1, seq_len), dtype=np.int64)
+        seq_bn_ids = np.zeros((1, seq_len), dtype=np.int64)
+        seq_dates = np.zeros((1, seq_len), dtype=np.float32)
+
+        entry = self._cust_seq_events.get(cid)
+        if entry is not None:
+            days_arr, evs = entry
+            stop = int(days_arr.searchsorted(query_day, side="left"))
+            if stop > 0:
+                prior = evs[:stop]
+                start_keep = max(0, stop - seq_len)
+                log60 = math.log1p(60.0)
+                log50 = math.log1p(50.0)
+                bn_cnt: Dict[int, int] = {}
+                bn_vol: Dict[int, float] = {}
+                cum_vol = 0.0
+                prev_day = prior[0][0]
+                last_day = prior[-1][0]
+                for i_e, (d_i, b_i, q_v) in enumerate(prior):
+                    prev_c = bn_cnt.get(b_i, 0)
+                    bn_cnt[b_i] = prev_c + 1
+                    bn_vol[b_i] = bn_vol.get(b_i, 0.0) + q_v
+                    cum_vol += q_v
+                    gap = max(0, d_i - prev_day) if i_e > 0 else 0
+                    prev_day = d_i
+                    if i_e >= start_keep:
+                        slot = i_e - start_keep
+                        attn_mask[0, slot] = 1
+                        seq_bn_ids[0, slot] = b_i + 1
+                        seq_dates[0, slot] = float(d_i) / 365.25
+                        age_rel = max(0, last_day - d_i)
+                        sequence[0, slot, 0] = min(1.0, math.log1p(q_v) / log60)
+                        sequence[0, slot, 1] = float(age_rel) / (float(age_rel) + 90.0)
+                        sequence[0, slot, 2] = min(1.0, float(gap) / 365.0)
+                        sequence[0, slot, 5] = min(1.0, math.log1p(prev_c) / log50)
+                        sequence[0, slot, 6] = min(1.0, bn_vol[b_i] / max(cum_vol, 1e-6))
+                        sequence[0, slot, 7] = 1.0 if prev_c > 0 else 0.0
+                        sequence[0, slot, 8] = 1.0
+        return {
+            "sequence": torch.from_numpy(sequence),
+            "attention_mask": torch.from_numpy(attn_mask),
+            "seq_product_ids": torch.from_numpy(seq_bn_ids),
+            "seq_purchase_dates": torch.from_numpy(seq_dates),
+        }
+
+    def live_infer(
+        self,
+        customer_id: str,
+        *,
+        as_of_date: Optional[str] = None,
+        mode: str = "blended",
+        sort_by: str = "1d",
+        top_k: int = 20,
+    ) -> Dict[str, Any]:
+        """Compute live statistical state for any company as of `as_of_date` and score all 1,141 products across 1d..60d."""
+        cid = str(customer_id).strip()
+        mode_clean = str(mode or "blended").strip().lower()
+        if mode_clean not in SUPPORTED_RANKING_MODES:
+            mode_clean = "blended"
+        sort_clean = str(sort_by or "1d").strip().lower()
+        if sort_clean not in HORIZON_KEYS:
+            sort_clean = "1d"
+        k_lim = max(5, min(60, int(top_k)))
+
+        if as_of_date:
+            as_of_ts = pd.Timestamp(as_of_date).normalize()
+        else:
+            as_of_ts = pd.Timestamp.today().normalize()
+        query_day = int((as_of_ts - PURCHASE_DATE_ORIGIN).days)
+
+        with self.lock:
+            t_feat0 = time.perf_counter()
+            base_idx = self._cust_latest_val_idx.get(cid, self._latest_val_idx)
+            in_val = cid in self._cust_latest_val_idx
+
+            # Start from latest available market/CF baseline & refresh ALL customer-specific & timing features live as of `as_of_ts`
+            cand_42 = assemble_cand_42(self.val_cand38_mm[base_idx], self.val_extra5_mm[base_idx]).copy()
+            if not in_val:
+                # Preserve only global product-level columns for customers absent from val_meta
+                global_keep = {8, 18, 19, 20, 21, 22, 23}
+                for col_i in range(NUM_CAND_42_FEATURES):
+                    if col_i not in global_keep:
+                        cand_42[:, col_i] = 0.0
+            cand_42[:, 0:5] = 0.0
+            cand_42[:, 3] = 1.0  # default recency = 1.0 when never bought
+
+            allowed_row = self.allowed_np[self._latest_val_idx].copy()
+            sku_allowed_row = self.sku_allowed_np[self._latest_val_idx].copy()
+
+            # Recompute live repeat stats & replenishment timing strictly < query_day
+            cust_t4, item_t2, cust_wait, item_waits = self._compute_live_timing_for_query(cid, query_day, as_of_ts)
+            unseen_row = np.ones(self.n_bn, dtype=bool)
+            bn_map = self._cust_bn_daily.get(cid, {})
+            tot_qty = 0.0
+            bn_live: Dict[int, Tuple[int, float, int, float]] = {}
+            for bn_i, (d_arr, q_arr, _v_arr) in bn_map.items():
+                stop = int(d_arr.searchsorted(query_day, side="left"))
+                if stop <= 0:
+                    continue
+                cnt = stop
+                qty_s = float(q_arr[:stop].sum())
+                tot_qty += qty_s
+                delta_d = max(0, query_day - int(d_arr[stop - 1]))
+                med_g = float(np.median(np.diff(d_arr[:stop]))) if stop >= 2 else float(self._prod_med_prior[bn_i])
+                bn_live[bn_i] = (cnt, qty_s, delta_d, med_g)
+
+            log50 = math.log1p(50.0)
+            log365 = math.log1p(365.0)
+            for bn_i, (cnt, qty_s, delta_d, med_g) in bn_live.items():
+                unseen_row[bn_i] = False
+                cand_42[bn_i, 0] = 1.0
+                cand_42[bn_i, 1] = min(1.0, math.log1p(cnt) / log50)
+                cand_42[bn_i, 2] = min(1.0, qty_s / max(tot_qty, 1e-6))
+                cand_42[bn_i, 3] = min(1.0, math.log1p(float(delta_d)) / log365)
+                if cnt >= 2:
+                    cand_42[bn_i, 4] = min(1.0, (float(delta_d) / max(1.0, med_g)) / 5.0)
+
+            # Live CUST_7 (refreshing customer_age, 30d/90d activity as of query_day; keeping financial ratios from latest snapshot)
+            cust_11_base = self.val_meta["tabular_features"][base_idx].float().numpy().copy()
+            if not in_val:
+                cust_11_base[:] = 0.0
+            cust_7 = cust_11_base[[0, 2, 3, 4, 5, 6, 8]].astype(np.float32, copy=True)
+            odays_all = self._cust_order_days.get(cid)
+            if odays_all is not None:
+                stop_o = int(odays_all.searchsorted(query_day, side="left"))
+                prior_o = odays_all[:stop_o]
+            else:
+                prior_o = np.zeros(0, dtype=np.int64)
+            if len(prior_o) > 0:
+                age_d = max(0, query_day - int(prior_o[-1]))
+                n30 = int((prior_o >= (query_day - 30)).sum())
+                n90 = int((prior_o >= (query_day - 90)).sum())
+                cust_7[0] = min(float(age_d) / 365.0, 1.0)
+                cust_7[1] = min(1.0, math.log1p(n30) / math.log1p(1000.0))
+                cust_7[2] = min(1.0, math.log1p(n90) / math.log1p(1000.0))
+            else:
+                cust_7[0] = 1.0
+                cust_7[1] = 0.0
+                cust_7[2] = 0.0
+
+            cand_in, cust_in = self._assemble_model_inputs_for_timing(cand_42, cust_7, cust_t4, item_t2)
+            seq_d = self._build_live_sequence(cid, query_day, seq_len=self.ranker.max_seq_len)
+
+            comp = self.company_map.get(cid, {})
+            if in_val:
+                text_t = self.val_meta["text_embedding"][base_idx : base_idx + 1].float().to(self.dev)
+                city_t = self.val_meta["city_id"][base_idx : base_idx + 1].long().to(self.dev)
+                reg_t = self.val_meta["region_id"][base_idx : base_idx + 1].long().to(self.dev)
+                ind_t = self.val_meta["industry_id"][base_idx : base_idx + 1].long().to(self.dev)
+            else:
+                text_t = torch.zeros((1, 1024), dtype=torch.float32, device=self.dev)
+                city_t = torch.tensor([self.vocabs["city_vocab"].get(str(comp.get("city", "")), 0)], dtype=torch.long, device=self.dev)
+                reg_t = torch.tensor([self.vocabs["region_vocab"].get(str(comp.get("region_code", "")), 0)], dtype=torch.long, device=self.dev)
+                ind_t = torch.tensor([self.vocabs["industry_vocab"].get(str(comp.get("industry_branch", "")), 0)], dtype=torch.long, device=self.dev)
+            t_feat_ms = 1000.0 * (time.perf_counter() - t_feat0)
+
+            # Live PyTorch forward pass
+            t_inf0 = time.perf_counter()
+            allowed_t = torch.from_numpy(allowed_row).unsqueeze(0).to(self.dev)
+            with torch.no_grad():
+                res = self.ranker(
+                    company_text_embedding=text_t,
+                    city_id=city_t,
+                    region_id=reg_t,
+                    industry_id=ind_t,
+                    customer_features=torch.from_numpy(cust_in).unsqueeze(0).to(self.dev),
+                    sequence=seq_d["sequence"].to(self.dev),
+                    attention_mask=seq_d["attention_mask"].to(self.dev),
+                    seq_product_ids=seq_d["seq_product_ids"].to(self.dev),
+                    seq_purchase_dates=seq_d["seq_purchase_dates"].to(self.dev),
+                    prediction_day=torch.tensor([float(query_day)], dtype=torch.float32, device=self.dev),
+                    candidate_features=torch.from_numpy(cand_in).unsqueeze(0).to(self.dev),
+                    candidate_mask=allowed_t,
+                    precomputed_v_bn=self.v_bn,
+                    return_aux=False,
+                )
+                s_main_1d = res["output"].logits.squeeze(0).float().cpu().numpy()
+                s_unseen_1d = res["unseen_logits"].squeeze(0).float().cpu().numpy()
+                mh_main = res["item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["item_horizon_logits"] is not None else None
+                mh_unseen = res["unseen_item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["unseen_item_horizon_logits"] is not None else None
+                if self.dev.type == "mps":
+                    torch.mps.synchronize()
+            t_inf_ms = 1000.0 * (time.perf_counter() - t_inf0)
+
+            # Route 1d and future spans (for RCR/negative-date models, Main and Option A share the exact probability scale;
+            # for legacy 42D/7D reference checkpoints, apply full-fit affine calibration for blended 1d ranking).
+            use_legacy_affine = not self.use_timing_43
+            a_cal, b_cal = self.full_fit_ab if use_legacy_affine else (1.0, 0.0)
+            elig_unseen = allowed_row & unseen_row
+            elig_repeat = allowed_row & (~unseen_row)
+
+            def _route_1d(sm: np.ndarray, su: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+                if mode_clean == "pure_unseen":
+                    return np.where(elig_unseen, su, -np.inf), elig_unseen
+                if mode_clean == "repeat_only":
+                    return np.where(elig_repeat, sm, -np.inf), elig_repeat
+                if mode_clean == "main_only":
+                    return np.where(allowed_row, sm, -np.inf), allowed_row
+                su_s = np.where(elig_unseen, a_cal * su + b_cal, 0.0)
+                sm_s = np.where(allowed_row, sm, 0.0)
+                return np.where(allowed_row, np.where(unseen_row, su_s, sm_s), -np.inf), allowed_row
+
+            scores_1d, active_mask = _route_1d(s_main_1d, s_unseen_1d)
+            probs_by_h: Dict[str, Optional[np.ndarray]] = {
+                "1d": np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(scores_1d, -20.0, 20.0))), 0.0)
+            }
+            scores_by_h: Dict[str, Optional[np.ndarray]] = {"1d": scores_1d}
+            for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+                if mh_main is None:
+                    probs_by_h[h_name] = None
+                    scores_by_h[h_name] = None
+                else:
+                    sm_h = mh_main[:, h_i]
+                    su_h = mh_unseen[:, h_i] if mh_unseen is not None else sm_h
+                    if mode_clean == "pure_unseen":
+                        sc_h = np.where(elig_unseen, su_h, -np.inf)
+                    elif mode_clean == "repeat_only":
+                        sc_h = np.where(elig_repeat, sm_h, -np.inf)
+                    elif mode_clean == "main_only":
+                        sc_h = np.where(allowed_row, sm_h, -np.inf)
+                    else:
+                        sc_h = np.where(allowed_row, np.where(unseen_row, su_h, sm_h), -np.inf)
+                    scores_by_h[h_name] = sc_h
+                    probs_by_h[h_name] = np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(sc_h, -20.0, 20.0))), 0.0)
+
+            sort_key = sort_clean if scores_by_h.get(sort_clean) is not None else "1d"
+            sort_scores = scores_by_h[sort_key]
+            assert sort_scores is not None
+            order = torch.from_numpy(sort_scores.astype(np.float64)).argsort(descending=True, stable=True).numpy()
+            valid_count = int(active_mask.sum())
+            top_bns = order[: min(k_lim, valid_count)]
+
+            t_res0 = time.perf_counter()
+            resolved_sku_idx = self._fast_resolve_skus(top_bns, cid, as_of_ts, sku_allowed_row)
+            t_res_ms = 1000.0 * (time.perf_counter() - t_res0)
+
+            # Customer readiness across all horizons (smooth Noisy-OR probability, zero weekday cliffs)
+            readiness_disjoint: Dict[str, Optional[float]] = {
+                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed_row), 4) if probs_by_h[h] is not None else None)
+                for h in HORIZON_KEYS
+            }
+            readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
+
+            predictions = []
+            for r0, bn_i in enumerate(top_bns.tolist()):
+                meta = self.bn_meta[bn_i]
+                is_new = bool(unseen_row[bn_i])
+                p_disj: Dict[str, Optional[float]] = {
+                    h: (round(float(probs_by_h[h][bn_i]), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
+                p_cum = _cumulative_from_disjoint(p_disj)
+                r_pidx = int(resolved_sku_idx[r0])
+                sku_label = "—"
+                if r_pidx >= 0:
+                    r_pid = self.product_ids[r_pidx]
+                    if r_pid in self.cat_indexed.index:
+                        r_row = self.cat_indexed.loc[r_pid]
+                        cont = str(r_row.get("container_type", "")) if pd.notna(r_row.get("container_type", "")) else ""
+                        sku_label = f"{r_pid} ({cont})" if cont else r_pid
+                    else:
+                        sku_label = r_pid
+
+                wait_info = item_waits.get(
+                    bn_i,
+                    _wait_indicator(as_of_date=as_of_ts, last_date=None, expected_cycle_days=None, is_new_entity=is_new),
+                )
+                f_row = cand_42[bn_i]
+                drivers: List[str] = []
+                if bn_i in bn_live:
+                    cnt, _q, delta_d, _mg = bn_live[bn_i]
+                    drivers.append(f"Repeat {cnt}x · {delta_d}d ago")
+                else:
+                    cf_rec = float(f_row[C42_IDX["full_cf_recency_weighted"]])
+                    if cf_rec > 0.08:
+                        drivers.append(f"CF {cf_rec:.2f}")
+                if f_row[C42_IDX["mgr_base_name_share_30d"]] > 0.02:
+                    drivers.append(f"Mgr 30d {100 * f_row[C42_IDX['mgr_base_name_share_30d']]:.1f}%")
+                if f_row[C42_IDX["base_name_industry_affinity"]] > 0.03:
+                    drivers.append(f"Industry {100 * f_row[C42_IDX['base_name_industry_affinity']]:.1f}%")
+                if f_row[C42_IDX["app_matches_company_equipment"]] > 0.5:
+                    drivers.append("Equipment match")
+
+                predictions.append(
+                    {
+                        "rank": r0 + 1,
+                        "bn_idx": bn_i,
+                        "base_name": meta["base_name"],
+                        "brand": meta["brand"],
+                        "category": meta["category"],
+                        "resolved_sku": sku_label,
+                        "is_repeat_candidate": not is_new,
+                        "wait": wait_info,
+                        "probs_disjoint": p_disj,
+                        "probs_cumulative": p_cum,
+                        "drivers": drivers[:3],
+                    }
+                )
+
+            # Strictly-prior history rows (< as_of_ts)
+            hist_df = self.histories.get(cid)
+            prior_df = (
+                hist_df.loc[hist_df["purchase_date"] < as_of_ts].sort_values("purchase_date", ascending=False)
+                if hist_df is not None
+                else self.dev_purchases.iloc[:0]
+            )
+            all_pid_to_bn = self.universe["all_pid_to_bn"]
+            prior_history_rows = []
+            if not prior_df.empty:
+                p_view = prior_df.assign(bn=prior_df["product_id"].map(all_pid_to_bn).fillna(prior_df["product_id"]))
+                agg_h = (
+                    p_view.groupby(["purchase_date", "bn"], as_index=False)["quantity"]
+                    .sum()
+                    .sort_values(["purchase_date", "quantity"], ascending=[False, False])
+                )
+                by_bn = self.universe["bn_to_idx"]
+                for _, r in agg_h.head(18).iterrows():
+                    bn_s = str(r["bn"])
+                    meta = self.bn_meta[by_bn[bn_s]] if bn_s in by_bn else {"brand": "", "category": ""}
+                    prior_history_rows.append(
+                        {
+                            "date": str(pd.Timestamp(r["purchase_date"]).date()),
+                            "days_ago": int((as_of_ts - pd.Timestamp(r["purchase_date"])).days),
+                            "base_name": bn_s,
+                            "brand": meta["brand"],
+                            "category": meta["category"],
+                            "quantity": round(float(r["quantity"]), 2),
+                        }
+                    )
+
+            desc_str = str(comp.get("description", "")) if pd.notna(comp.get("description", "")) else ""
+            ind_str = str(comp.get("industry_branch", "")) if pd.notna(comp.get("industry_branch", "")) else ""
+            equip_domains = sorted(parse_company_equipment_domains(desc_str, ind_str, frozen_v5=False))
+            return {
+                "customer_id": cid,
+                "as_of_date": str(as_of_ts.date()),
+                "latest_data_date": str(self._max_dev_date.date()),
+                "ranking_mode": mode_clean,
+                "sort_by": sort_key,
+                "has_multi_horizon": self.has_multi_horizon,
+                "horizons": list(HORIZON_KEYS),
+                "eligible_formulations": valid_count,
+                "total_formulations": int(self.n_bn),
+                "timings_ms": {
+                    "features_and_sequence": round(t_feat_ms, 2),
+                    "fullpool_ups_canr": round(t_inf_ms, 2),
+                    "pack_resolution": round(t_res_ms, 2),
+                    "total": round(t_feat_ms + t_inf_ms + t_res_ms, 2),
+                },
+                "customer_readiness": {
+                    "wait": cust_wait,
+                    "probs_disjoint": readiness_disjoint,
+                    "probs_cumulative": readiness_cum,
+                    "smooth_no_weekday_cliffs": True,
+                },
+                "customer": {
+                    "customer_id": cid,
+                    "company_name": str(comp.get("company_name", cid)) if pd.notna(comp.get("company_name", "")) else cid,
+                    "city": str(comp.get("city", "—")) if pd.notna(comp.get("city", "")) else "—",
+                    "region": str(comp.get("region_code", "—")) if pd.notna(comp.get("region_code", "")) else "—",
+                    "industry": ind_str or "—",
+                    "sales_branch": str(comp.get("sales_branch", "—")) if pd.notna(comp.get("sales_branch", "")) else "—",
+                    "description_snippet": (desc_str[:220] + "...") if len(desc_str) > 220 else (desc_str or "No company description recorded."),
+                    "equipment_domains": equip_domains,
+                    "is_first_observed": len(prior_o) == 0,
+                    "prior_order_days": int(len(prior_o)),
+                    "prior_distinct_formulations": int(len(bn_live)),
+                    "median_order_gap_days": cust_wait["expected_cycle_days"],
+                    "days_since_last_order": cust_wait["days_since_last"],
+                    "financial": {
+                        "prepaid_or_cash_pct": round(100.0 * float(cust_11_base[U11_IDX["cust_prepaid_or_cash_ratio"]]), 1),
+                        "avg_deferral_days": round(90.0 * float(cust_11_base[U11_IDX["cust_avg_deferral_days_norm"]]), 1),
+                        "overdue_unpaid_pct": round(100.0 * float(cust_11_base[U11_IDX["cust_overdue_unpaid_ratio"]]), 1),
+                    },
+                },
+                "prior_history": prior_history_rows,
+                "predictions": predictions,
+            }
+
     def metadata_payload(self) -> Dict[str, Any]:
         return {
             "model_family": "v2_full",
-            "title": "v2_full Single-Stage E2E Wave2BE2ERanker + Option A — Live Demo",
+            "title": "B2B Product Demand & Replenishment Engine",
             "split_label": "Out-of-Time Validation",
-            "split_window_note": f"Validation {self.pred_dates[0].date()} → {self.pred_dates[-1].date()} (Held-out Test >= {TEST_START_V2.date()} strictly untouched)",
+            "split_window_note": f"Validation {self.pred_dates[0].date()} to {self.pred_dates[-1].date()} (Held-out Test >= {TEST_START_V2.date()} strictly untouched)",
             "pipeline_labels": {
-                "step2_title": "2. cand_42 + CUST_7 + SEQ_5",
-                "step2_desc": "42 cand (incl. CF, mgr 30d, region 90d) + 7 cust + 5 seq",
+                "step2_title": f"2. cand_{self.num_candidate_features} + CUST_{self.num_customer_features} + SEQ_5",
+                "step2_desc": f"{self.num_candidate_features} candidate + {self.num_customer_features} customer ({len(self.cust_mlp_feature_indices)} timing in MLP) + 5 sequence",
                 "step3_title": "3. E2E Wave2BE2ERanker + Option A",
-                "step3_desc": f"Pure-Q + Full-42 bias · Main & Option A · {self.n_bn:,} formulations",
+                "step3_desc": (
+                    f"{'5-horizon (1d..60d)' if self.has_multi_horizon else '1d head'} · {self.n_bn:,} formulations"
+                ),
             },
             "supports_ranking_modes": True,
+            "supports_live_inference": True,
+            "has_multi_horizon": self.has_multi_horizon,
+            "horizons": list(HORIZON_KEYS),
+            "default_as_of_date": str(self._max_dev_date.date()),
+            "total_companies": len(self._company_directory),
             "ranking_modes": [
-                {"value": "blended", "label": "Blended (Main + Option A OOF)"},
-                {"value": "pure_unseen", "label": "Pure Unseen Only (Option A Head)"},
-                {"value": "main_only", "label": "Main Repeat Head Only"},
+                {"value": "blended", "label": "All Products (Repeat + New)"},
+                {"value": "pure_unseen", "label": "New Products Only (Cross-Sell)"},
+                {"value": "repeat_only", "label": "Repeat Products Only"},
+                {"value": "main_only", "label": "Main Head Only"},
             ],
             "reference_id": self.reference["reference_id"],
             "active_variant": self.active_variant,
@@ -457,8 +1142,9 @@ class V2FullLiveDemoEngine:
             "per_request_params": self.per_request_params,
             "device": str(self.dev),
             "num_base_names": self.n_bn,
-            "num_features": NUM_CAND_42_FEATURES,
-            "num_customer_features": NUM_CUST_7_FEATURES,
+            "num_features": self.num_candidate_features,
+            "num_customer_features": self.num_customer_features,
+            "num_cust_mlp_features": len(self.cust_mlp_feature_indices),
             "test_baskets_total": self.n_cases,
             "test_date_range": [str(self.pred_dates[0].date()), str(self.pred_dates[-1].date())],
             "cohort_counts": self.cohort_counts,
@@ -484,12 +1170,15 @@ class V2FullLiveDemoEngine:
             sku_allowed_row = self.sku_allowed_np[idx]
             sku_target_row = self.sku_target_np[idx]
 
-            # 1. Assemble strictly causal cand_42 + CUST_7 + SEQ_5 (< date)
+            # 1. Assemble strictly causal cand_42/cand_43 + CUST_7/CUST_11 + SEQ_5 (< date) & wait indicators
             t_feat0 = time.perf_counter()
+            q_day = int(self.pred_days_np[idx])
             cand_42 = assemble_cand_42(self.val_cand38_mm[idx], self.val_extra5_mm[idx])
             cust_11_t = self.val_meta["tabular_features"][idx : idx + 1].float()
-            cust_7_t = prune_cust_7(cust_11_t)
+            cust_7_np = prune_cust_7(cust_11_t).squeeze(0).numpy()
             cust_11_np = cust_11_t.squeeze(0).numpy()
+            cust_t4, item_t2, cust_wait, item_waits = self._compute_live_timing_for_query(cid, q_day, date)
+            cand_in, cust_in = self._assemble_model_inputs_for_timing(cand_42, cust_7_np, cust_t4, item_t2)
             t_feat_ms = 1000.0 * (time.perf_counter() - t_feat0)
 
             # 2. Live single-stage E2E Wave2BE2ERanker forward pass over ALL 1,141 formulations
@@ -501,30 +1190,37 @@ class V2FullLiveDemoEngine:
                     city_id=self.val_meta["city_id"][idx : idx + 1].long().to(self.dev),
                     region_id=self.val_meta["region_id"][idx : idx + 1].long().to(self.dev),
                     industry_id=self.val_meta["industry_id"][idx : idx + 1].long().to(self.dev),
-                    customer_features=cust_7_t.to(self.dev),
+                    customer_features=torch.from_numpy(cust_in).unsqueeze(0).to(self.dev),
                     sequence=self.val_meta["sequence"][idx : idx + 1].float().to(self.dev),
                     attention_mask=self.val_meta["attention_mask"][idx : idx + 1].long().to(self.dev),
                     seq_product_ids=self.val_meta["seq_product_ids"][idx : idx + 1].long().to(self.dev),
                     seq_purchase_dates=self.val_meta["seq_purchase_dates"][idx : idx + 1].float().to(self.dev),
                     prediction_day=self.val_meta["prediction_days"][idx : idx + 1].float().to(self.dev),
-                    candidate_features=torch.from_numpy(cand_42).unsqueeze(0).to(self.dev),
+                    candidate_features=torch.from_numpy(cand_in).unsqueeze(0).to(self.dev),
                     candidate_mask=allowed_t,
                     precomputed_v_bn=self.v_bn,
                     return_aux=False,
                 )
                 s_main = res["output"].logits.squeeze(0).float().cpu().numpy()
                 s_unseen = res["unseen_logits"].squeeze(0).float().cpu().numpy()
+                mh_main = res["item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["item_horizon_logits"] is not None else None
+                mh_unseen = res["unseen_item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["unseen_item_horizon_logits"] is not None else None
                 if self.dev.type == "mps":
                     torch.mps.synchronize()
             t_inf_ms = 1000.0 * (time.perf_counter() - t_inf0)
 
             fold_id = int(self.oof_folds[idx])
-            a_cal, b_cal = self.fold_ab.get(fold_id, self.full_fit_ab)
+            use_legacy_affine = not self.use_timing_43
+            a_cal, b_cal = self.fold_ab.get(fold_id, self.full_fit_ab) if use_legacy_affine else (1.0, 0.0)
 
             elig_unseen = allowed_row & unseen_row
+            elig_repeat = allowed_row & (~unseen_row)
             if mode_clean == "pure_unseen":
                 active_mask = elig_unseen
                 scores = np.where(elig_unseen, s_unseen, -np.inf)
+            elif mode_clean == "repeat_only":
+                active_mask = elig_repeat
+                scores = np.where(elig_repeat, s_main, -np.inf)
             elif mode_clean == "main_only":
                 active_mask = allowed_row
                 scores = np.where(allowed_row, s_main, -np.inf)
@@ -534,6 +1230,18 @@ class V2FullLiveDemoEngine:
                 s_m_safe = np.where(allowed_row, s_main, 0.0)
                 scores = np.where(unseen_row, a_cal * s_u_safe + b_cal, s_m_safe)
                 scores = np.where(allowed_row, scores, -np.inf)
+
+            mh_probs_routed: Dict[str, Optional[np.ndarray]] = {
+                "1d": np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(scores, -20.0, 20.0))), 0.0)
+            }
+            for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+                if mh_main is None:
+                    mh_probs_routed[h_name] = None
+                else:
+                    sm_h = mh_main[:, h_i]
+                    su_h = mh_unseen[:, h_i] if mh_unseen is not None else sm_h
+                    sc_h = np.where(unseen_row, su_h, sm_h) if mode_clean == "blended" else (su_h if mode_clean == "pure_unseen" else sm_h)
+                    mh_probs_routed[h_name] = np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(sc_h, -20.0, 20.0))), 0.0)
 
             # Stable descending rank over active candidates (matching rank_eligible_formulations)
             scores_t = torch.from_numpy(scores.astype(np.float64))
@@ -697,6 +1405,15 @@ class V2FullLiveDemoEngine:
                 if f_row[C42_IDX["user_viscosity_order_share"]] > 0.0 and is_new_candidate:
                     drivers.append(f"Viscosity {100*f_row[C42_IDX['user_viscosity_order_share']]:.0f}%")
 
+                p_disj = {
+                    h: (round(float(mh_probs_routed[h][bn_i]), 4) if mh_probs_routed[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
+                p_cum = _cumulative_from_disjoint(p_disj)
+                wait_info = item_waits.get(
+                    bn_i,
+                    _wait_indicator(as_of_date=date, last_date=None, expected_cycle_days=None, is_new_entity=is_new_candidate),
+                )
                 predictions.append(
                     {
                         "rank": rank_0 + 1,
@@ -710,6 +1427,9 @@ class V2FullLiveDemoEngine:
                         "main_logit": round(float(s_main[bn_i]), 3) if np.isfinite(s_main[bn_i]) else None,
                         "unseen_logit": round(float(s_unseen[bn_i]), 3) if np.isfinite(s_unseen[bn_i]) else None,
                         "probability": round(prob_v, 4),
+                        "probs_disjoint": p_disj,
+                        "probs_cumulative": p_cum,
+                        "wait": wait_info,
                         "is_repeat_candidate": not is_new_candidate,
                         "is_hit": is_hit,
                         "is_new_hit": is_new_hit,
@@ -746,9 +1466,14 @@ class V2FullLiveDemoEngine:
             case_ndcg = dcg / idcg if (n_pos_all > 0 and idcg > 0) else 0.0
             case_r10 = (hits_10 / n_pos_all) if n_pos_all > 0 else 0.0
 
+            readiness_disjoint = {
+                h: (round(_noisy_or_any_buy(mh_probs_routed[h], allowed_row), 4) if mh_probs_routed[h] is not None else None)
+                for h in HORIZON_KEYS
+            }
             return {
                 "case_idx": idx,
                 "ranking_mode": mode_clean,
+                "has_multi_horizon": self.has_multi_horizon,
                 "affine_blend": {"fold": fold_id, "a": round(a_cal, 3), "b": round(b_cal, 3)},
                 "prediction_date": str(date.date()),
                 "eligible_formulations": int(active_mask.sum()),
@@ -757,6 +1482,12 @@ class V2FullLiveDemoEngine:
                     "features_and_sequence": round(t_feat_ms, 2),
                     "fullpool_ups_canr": round(t_inf_ms, 2),
                     "pack_resolution": round(t_res_ms, 2),
+                },
+                "customer_readiness": {
+                    "wait": cust_wait,
+                    "probs_disjoint": readiness_disjoint,
+                    "probs_cumulative": _cumulative_from_disjoint(readiness_disjoint),
+                    "smooth_no_weekday_cliffs": True,
                 },
                 "case_metrics": {
                     "hits_at_10": hits_10,

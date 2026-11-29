@@ -52,6 +52,195 @@ HISTORY_AGE_INDEX: int = 1
 PURCHASE_ORIGIN = dt_date(2020, 1, 1)
 CAND_42_NON_REPEAT_INDICES: Tuple[int, ...] = tuple(range(5, 42))
 UNSEEN_37_GLOBAL_LOCAL_INDICES: Tuple[int, ...] = (3, 13, 14, 15, 16, 17, 18)
+CUST_11_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10)
+ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
+HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
+_IQR_TO_STD: float = 1.3489795003921634
+_LOG1P_20: float = math.log1p(20.0)
+
+
+def _strip_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    return {
+        k: v
+        for k, v in state_dict.items()
+        if not k.startswith("aux_60d_head.")
+        and not k.startswith("unseen_attn_head.")
+        and not k.startswith("option_a_head.aux_60d_head.")
+        and not k.startswith("customer_cycle_head.")
+    }
+
+
+def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping[str, Any]) -> Dict[str, Any]:
+    eff = dict(base_arch)
+    if "statistics_attention_weights" in state:
+        ws = state["statistics_attention_weights"].shape
+        eff["num_heads"] = int(ws[0])
+        eff["num_candidate_features"] = int(ws[1]) - 1
+        eff["num_pairwise_bias_features"] = int(ws[1]) - 1
+        eff["num_customer_features"] = int(ws[2]) - len(eff.get("active_seq_stat_indices", (0, 1, 5, 6, 8)))
+    if "type_embedding.weight" in state:
+        eff["d_model"] = int(state["type_embedding.weight"].shape[1])
+    if "pos_embedding" in state:
+        eff["max_seq_len"] = int(state["pos_embedding"].shape[1])
+    mem_ids = {
+        int(k.split(".")[2])
+        for k in state
+        if k.startswith("memory_encoder.layers.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
+    }
+    if mem_ids:
+        eff["memory_layers"] = max(mem_ids) + 1
+    if "memory_encoder.layers.0.linear1.weight" in state:
+        eff["memory_ffn_dim"] = int(state["memory_encoder.layers.0.linear1.weight"].shape[0])
+    mlp_ids = sorted(
+        int(k.split(".")[1])
+        for k in state
+        if k.startswith("mlp_blocks.") and k.endswith(".0.weight") and len(k.split(".")) == 4 and k.split(".")[1].isdigit()
+    )
+    if mlp_ids:
+        eff["mlp_widths"] = tuple(int(state[f"mlp_blocks.{i}.0.weight"].shape[0]) for i in mlp_ids)
+    eff["num_item_future_horizons"] = (
+        int(state["item_horizon_head.weight"].shape[0]) if "item_horizon_head.weight" in state else 0
+    )
+    if "mlp_blocks.0.0.weight" in state:
+        mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
+        extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
+        if extra <= 0:
+            eff["cust_mlp_feature_indices"] = ()
+        elif extra == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff.get("num_customer_features", 7)) == 11:
+            eff["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
+        else:
+            eff["cust_mlp_feature_indices"] = tuple(int(i) for i in eff.get("cust_mlp_feature_indices", ()))
+    else:
+        eff["cust_mlp_feature_indices"] = ()
+    return eff
+
+
+def _robust_gap_std(gaps: np.ndarray, fallback_std: float = 15.0) -> float:
+    if gaps.size < 2:
+        return float(np.clip(fallback_std, 3.0, 180.0))
+    arr = np.clip(gaps.astype(np.float64), 1.0, 365.0)
+    if arr.size >= 4:
+        q25, q75 = np.percentile(arr, [25, 75])
+        iqr_std = float((q75 - q25) / _IQR_TO_STD)
+        if iqr_std > 1e-6:
+            return float(np.clip(iqr_std, 3.0, 180.0))
+    return float(np.clip(float(np.std(arr, ddof=1)), 3.0, 180.0))
+
+
+def _standalone_cust_timing(
+    prior_order_days: Sequence[int], query_day: int, fallback_med: float = 30.0, fallback_std: float = 15.0
+) -> Tuple[np.ndarray, Optional[float]]:
+    if not prior_order_days:
+        return np.zeros(4, dtype=np.float32), None
+    age = float(max(0, int(query_day) - int(prior_order_days[-1])))
+    n_gaps = max(0, len(prior_order_days) - 1)
+    if n_gaps == 0:
+        med = float(fallback_med)
+        std = float(fallback_std)
+        trend = 0.0
+    else:
+        gaps = np.clip(np.diff(np.asarray(prior_order_days, dtype=np.float64)), 1.0, 365.0)
+        med = float(np.clip(np.median(gaps), 1.0, 365.0))
+        std = _robust_gap_std(gaps, fallback_std=fallback_std)
+        trend = math.tanh((float(gaps[-1]) - med) / max(med, 7.0))
+    z = float(np.clip((age - med) / max(std, 3.0), -6.0, 6.0))
+    return (
+        np.asarray(
+            [
+                math.tanh(z / 2.0),
+                math.exp(-0.5 * z * z),
+                trend,
+                min(1.0, math.log1p(float(n_gaps)) / _LOG1P_20),
+            ],
+            dtype=np.float32,
+        ),
+        med,
+    )
+
+
+def _standalone_item_timing(
+    prior_days: Sequence[int], prior_qtys: np.ndarray, query_day: int, prior_med: float = 30.0, prior_std: float = 15.0
+) -> Tuple[float, float, float]:
+    age = float(max(0, int(query_day) - int(prior_days[-1])))
+    n_gaps = max(0, len(prior_days) - 1)
+    if n_gaps == 0:
+        med = float(prior_med)
+        std = float(prior_std)
+        eff_cycle = med
+    else:
+        gaps = np.clip(np.diff(np.asarray(prior_days, dtype=np.float64)), 1.0, 365.0)
+        med = float(np.clip(np.median(gaps), 1.0, 365.0))
+        std = _robust_gap_std(gaps, fallback_std=prior_std)
+        last_q = float(prior_qtys[-1])
+        avg_prev = max(1e-6, float(prior_qtys[:-1].mean()))
+        vol_ratio = float(np.clip(last_q / avg_prev, 0.25, 4.0))
+        eff_cycle = float(np.clip(med * vol_ratio, 1.0, 365.0))
+    z_qty = float(np.clip((age - eff_cycle) / max(std, 3.0), -6.0, 6.0))
+    z_time = float(np.clip((age - med) / max(std, 3.0), -6.0, 6.0))
+    return math.tanh(z_qty / 2.0), math.exp(-0.5 * z_time * z_time), eff_cycle
+
+
+def _wait_indicator_uk(
+    *, query_day: int, last_day: Optional[int], expected_cycle_days: Optional[float], is_new_entity: bool = False
+) -> Dict[str, Any]:
+    if last_day is None or expected_cycle_days is None or expected_cycle_days <= 0:
+        return {
+            "last_date": (PURCHASE_ORIGIN + timedelta(days=int(last_day))).isoformat() if last_day is not None else None,
+            "days_since_last": int(query_day - int(last_day)) if last_day is not None else None,
+            "expected_cycle_days": round(float(expected_cycle_days), 1) if expected_cycle_days else None,
+            "expected_next_date": None,
+            "days_until_due": None,
+            "status": "new" if is_new_entity else "insufficient_history",
+            "label": "Новий" if is_new_entity else "Без циклу",
+        }
+    days_since = int(query_day - int(last_day))
+    cyc = max(1, int(round(float(expected_cycle_days))))
+    next_day = int(last_day) + cyc
+    days_until = int(next_day - query_day)
+    if days_until < -3:
+        status = "overdue"
+        label = f"Прострочено {abs(days_until)}д"
+    elif days_until <= 3:
+        status = "due"
+        label = "Сьогодні" if days_until == 0 else (f"Через {days_until}д" if days_until > 0 else f"Прострочено {abs(days_until)}д")
+    elif days_until <= max(7, int(round(0.25 * cyc))):
+        status = "approaching"
+        label = f"Через {days_until}д"
+    else:
+        status = "early"
+        label = f"Через {days_until}д"
+    return {
+        "last_date": (PURCHASE_ORIGIN + timedelta(days=int(last_day))).isoformat(),
+        "days_since_last": days_since,
+        "expected_cycle_days": round(float(expected_cycle_days), 1),
+        "expected_next_date": (PURCHASE_ORIGIN + timedelta(days=next_day)).isoformat(),
+        "days_until_due": days_until,
+        "status": status,
+        "label": label,
+    }
+
+
+def _cumulative_from_disjoint(disjoint: Mapping[str, Optional[float]]) -> Dict[str, Optional[float]]:
+    p1 = disjoint.get("1d")
+    if p1 is None:
+        return {"1d": None, "7d": None, "16d": None, "30d": None, "60d": None}
+    out: Dict[str, Optional[float]] = {"1d": round(float(p1), 4)}
+    surv = 1.0 - float(p1)
+    for h_key, cum_key in (("1_7d", "7d"), ("8_16d", "16d"), ("17_30d", "30d"), ("31_60d", "60d")):
+        ph = disjoint.get(h_key)
+        if ph is None:
+            out[cum_key] = None
+        else:
+            surv *= 1.0 - max(0.0, min(1.0, float(ph)))
+            out[cum_key] = round(1.0 - surv, 4)
+    return out
+
+
+def _noisy_or_any_buy(probs: np.ndarray, mask: np.ndarray) -> float:
+    valid = np.clip(probs[mask].astype(np.float64), 0.0, 1.0 - 1e-7)
+    if valid.size == 0:
+        return 0.0
+    return float(1.0 - math.exp(max(-50.0, float(np.log1p(-valid).sum()))))
 
 DRIVER_IDX: Dict[str, int] = {
     "has_bought_base_sku": 0,
@@ -122,15 +311,19 @@ class OptionAUnseenHead(nn.Module):
         non_repeat_indices: Sequence[int] = CAND_42_NON_REPEAT_INDICES,
         global_local_indices: Sequence[int] = UNSEEN_37_GLOBAL_LOCAL_INDICES,
         mlp_widths: Sequence[int] = (384, 192, 96),
+        num_item_future_horizons: int = 0,
+        num_cust_mlp_features: int = 0,
     ):
         super().__init__()
         self.non_repeat_indices = tuple(int(i) for i in non_repeat_indices)
+        self.num_item_future_horizons = int(num_item_future_horizons)
+        self.num_cust_mlp_features = int(num_cust_mlp_features)
         global_mask = torch.zeros(len(self.non_repeat_indices), dtype=torch.float32)
         global_mask[list(global_local_indices)] = 1.0
         self.register_buffer("global_only_mask", global_mask, persistent=False)
 
         self.mlp_blocks = nn.ModuleList()
-        prev = d_model * 3 + len(self.non_repeat_indices)
+        prev = d_model * 3 + len(self.non_repeat_indices) + self.num_cust_mlp_features
         for idx, width in enumerate(mlp_widths):
             w = int(width)
             dp = 0.25 if idx == 0 else (0.1 if idx == len(mlp_widths) - 1 else 0.2)
@@ -139,17 +332,31 @@ class OptionAUnseenHead(nn.Module):
             )
             prev = w
         self.main_head = nn.Linear(prev, 1)
+        self.item_horizon_head: Optional[nn.Linear] = (
+            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+        )
 
-    def forward(self, v_exp: torch.Tensor, h_att: torch.Tensor, candidate_features: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        v_exp: torch.Tensor,
+        h_att: torch.Tensor,
+        candidate_features: torch.Tensor,
+        cust_mlp_feats: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         unseen_tab = candidate_features[..., list(self.non_repeat_indices)]
-        hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
+        if self.num_cust_mlp_features > 0 and cust_mlp_feats is not None:
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab, cust_mlp_feats], dim=-1)
+        else:
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
         for block in self.mlp_blocks:
             hidden = block(hidden)
-        return self.main_head(hidden).squeeze(-1)
+        logits = self.main_head(hidden).squeeze(-1)
+        mh_logits = self.item_horizon_head(hidden) if self.item_horizon_head is not None else None
+        return logits, mh_logits
 
 
 class StandaloneWave2BE2ERanker(nn.Module):
-    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible)."""
+    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible across 42D/7D and 43D/11D+MH)."""
 
     def __init__(self, arch: Mapping[str, Any]):
         super().__init__()
@@ -159,10 +366,13 @@ class StandaloneWave2BE2ERanker(nn.Module):
         self.max_seq_len = int(arch.get("max_seq_len", 32))
         self.num_candidate_features = int(arch.get("num_candidate_features", 42))
         self.num_customer_features = int(arch.get("num_customer_features", 7))
-        self.num_pairwise_bias_features = int(arch.get("num_pairwise_bias_features", 42))
+        self.num_pairwise_bias_features = int(arch.get("num_pairwise_bias_features", self.num_candidate_features))
         self.active_seq_stat_indices = tuple(int(i) for i in arch.get("active_seq_stat_indices", (0, 1, 5, 6, 8)))
         self.num_hist_key_stats = len(self.active_seq_stat_indices)
         self.pure_v_query = bool(arch.get("pure_v_query", True))
+        self.num_item_future_horizons = int(arch.get("num_item_future_horizons", 0))
+        self.cust_mlp_feature_indices = tuple(int(i) for i in arch.get("cust_mlp_feature_indices", ()))
+        self.num_cust_mlp_features = len(self.cust_mlp_feature_indices)
         dropout = float(arch.get("dropout", 0.12))
         mlp_widths = tuple(int(w) for w in arch.get("mlp_widths", (384, 192, 96)))
 
@@ -227,7 +437,7 @@ class StandaloneWave2BE2ERanker(nn.Module):
         )
 
         self.mlp_blocks = nn.ModuleList()
-        prev = self.d_model * 3 + self.num_candidate_features
+        prev = self.d_model * 3 + self.num_candidate_features + self.num_cust_mlp_features
         for idx, width in enumerate(mlp_widths):
             dp = 0.25 if idx == 0 else (0.1 if idx == len(mlp_widths) - 1 else 0.2)
             self.mlp_blocks.append(
@@ -235,7 +445,15 @@ class StandaloneWave2BE2ERanker(nn.Module):
             )
             prev = width
         self.main_head = nn.Linear(prev, 1)
-        self.option_a_head = OptionAUnseenHead(d_model=self.d_model, mlp_widths=mlp_widths)
+        self.item_horizon_head: Optional[nn.Linear] = (
+            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+        )
+        self.option_a_head = OptionAUnseenHead(
+            d_model=self.d_model,
+            mlp_widths=mlp_widths,
+            num_item_future_horizons=self.num_item_future_horizons,
+            num_cust_mlp_features=self.num_cust_mlp_features,
+        )
 
     @torch.no_grad()
     def precompute_product_vectors(self, prod_inputs: Mapping[str, Any]) -> torch.Tensor:
@@ -262,7 +480,7 @@ class StandaloneWave2BE2ERanker(nn.Module):
         candidate_features: torch.Tensor,
         candidate_mask: torch.Tensor,
         v_bn: torch.Tensor,
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         b_size = company_text_embedding.size(0)
         seq_len = attention_mask.size(1)
         c_slate = candidate_features.size(1)
@@ -323,12 +541,40 @@ class StandaloneWave2BE2ERanker(nn.Module):
         )
         h_att = torch.nan_to_num(h_att, nan=0.0)
 
-        hidden = torch.cat([v_exp, h_att, v_exp * h_att, candidate_features], dim=-1)
+        cust_mlp_feats: Optional[torch.Tensor] = None
+        if self.num_cust_mlp_features > 0:
+            cust_mlp_feats = customer_features[:, list(self.cust_mlp_feature_indices)].unsqueeze(1).expand(-1, c_slate, -1)
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, candidate_features, cust_mlp_feats], dim=-1)
+        else:
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, candidate_features], dim=-1)
+
         for block in self.mlp_blocks:
             hidden = block(hidden)
         main_logits = self.main_head(hidden).squeeze(-1).masked_fill(~candidate_mask, -torch.inf)
-        unseen_logits = self.option_a_head(v_exp, h_att, candidate_features).masked_fill(~candidate_mask, -torch.inf)
-        return main_logits.squeeze(0).cpu().numpy(), unseen_logits.squeeze(0).cpu().numpy()
+        main_mh: Optional[np.ndarray] = None
+        if self.item_horizon_head is not None:
+            main_mh = (
+                self.item_horizon_head(hidden)
+                .masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+                .squeeze(0)
+                .cpu()
+                .numpy()
+            )
+        unseen_logits, unseen_mh_t = self.option_a_head(
+            v_exp, h_att, candidate_features, cust_mlp_feats=cust_mlp_feats
+        )
+        unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
+        unseen_mh: Optional[np.ndarray] = None
+        if unseen_mh_t is not None:
+            unseen_mh = (
+                unseen_mh_t.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf).squeeze(0).cpu().numpy()
+            )
+        return (
+            main_logits.squeeze(0).cpu().numpy(),
+            unseen_logits.squeeze(0).cpu().numpy(),
+            main_mh,
+            unseen_mh,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -340,10 +586,10 @@ def _extract_drivers_uk(f_row: np.ndarray, *, is_new_candidate: bool) -> List[st
     if f_row[DRIVER_IDX["has_bought_base_sku"]] > 0.5:
         n_ord = max(1, int(round(math.expm1(float(f_row[DRIVER_IDX["user_base_sku_order_count_norm"]]) * math.log1p(50.0)))))
         days = int(round(math.expm1(float(f_row[DRIVER_IDX["days_since_last_base_sku_buy_norm"]]) * math.log1p(365.0))))
-        out.append(f"Купував {n_ord}× · {days}д тому")
+        out.append(f"Купував {n_ord}x · {days}д тому")
         urg = float(f_row[DRIVER_IDX["base_sku_urgency"]]) * 5.0
         if urg >= 0.6:
-            out.append(f"Час повтору {urg:.1f}×")
+            out.append(f"Індекс циклу {urg:.1f}x")
     else:
         cf_rec = float(f_row[DRIVER_IDX["full_cf_recency_weighted"]])
         cf_cos = float(f_row[DRIVER_IDX["full_cf_cosine"]])
@@ -357,7 +603,7 @@ def _extract_drivers_uk(f_row: np.ndarray, *, is_new_candidate: bool) -> List[st
     if f_row[DRIVER_IDX["mgr_base_name_share_30d"]] > 0.02:
         out.append(f"Менеджер 30д {100.0 * float(f_row[DRIVER_IDX['mgr_base_name_share_30d']]):.1f}%")
     elif f_row[DRIVER_IDX["mgr_industry_base_name_share_90d"]] > 0.02:
-        out.append(f"Мен×Галузь {100.0 * float(f_row[DRIVER_IDX['mgr_industry_base_name_share_90d']]):.1f}%")
+        out.append(f"МенxГалузь {100.0 * float(f_row[DRIVER_IDX['mgr_industry_base_name_share_90d']]):.1f}%")
     elif f_row[DRIVER_IDX["mgr_base_name_share_90d"]] > 0.02:
         out.append(f"Менеджер 90д {100.0 * float(f_row[DRIVER_IDX['mgr_base_name_share_90d']]):.1f}%")
     if f_row[DRIVER_IDX["region_base_name_share_90d"]] > 0.025 and is_new_candidate:
@@ -380,13 +626,13 @@ class LiveTestInferenceEngine:
 
         if data_dir is not None and (Path(data_dir) / "test_live_meta.pt").is_file():
             dd = Path(data_dir)
-            print(f"[live-demo] Loading full 13,184-order held-out Test cache from {dd}...", flush=True)
+            print(f"[live-demo] Loading full held-out cache from {dd}...", flush=True)
             self.payload = torch.load(dd / "test_live_meta.pt", map_location="cpu", weights_only=False)
             self.cand42_source = np.load(dd / "test_cand_42.npy", mmap_mode="r")
             self.storage_mode = "full_memmap"
         elif bundle_path is not None and Path(bundle_path).is_file():
             bp = Path(bundle_path)
-            print(f"[live-demo] Loading compressed portable Test bundle from {bp}...", flush=True)
+            print(f"[live-demo] Loading compressed portable bundle from {bp}...", flush=True)
             with gzip.open(bp, "rb") as gz:
                 self.payload = torch.load(gz, map_location="cpu", weights_only=False)
             self.cand42_source = self.payload["cand_42_embedded"].numpy()
@@ -403,13 +649,20 @@ class LiveTestInferenceEngine:
         self.cal_a = float(self.meta["calibration"]["a"])
         self.cal_b = float(self.meta["calibration"]["b"])
 
-        # Instantiate exact standalone Wave2BE2ERanker and load promoted weights strictly
-        self.model = StandaloneWave2BE2ERanker(self.payload["arch"]).to(self.dev)
+        # Auto-detect checkpoint generation (42D/7D legacy vs 43D/11D+7MLP vs +4 future item horizons)
         ck = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
-        self.model.load_state_dict(ck["model_state_dict"], strict=True)
+        raw_state = _strip_training_aux(ck["model_state_dict"])
+        self.eff_arch = _infer_standalone_arch(raw_state, self.payload["arch"])
+        self.model = StandaloneWave2BE2ERanker(self.eff_arch).to(self.dev)
+        self.model.load_state_dict(raw_state, strict=True)
         self.model.eval()
+        self.num_candidate_features = int(self.model.num_candidate_features)
+        self.num_customer_features = int(self.model.num_customer_features)
+        self.use_timing_43 = self.num_candidate_features == 43
+        self.has_multi_horizon = self.model.num_item_future_horizons >= len(ITEM_FUTURE_HORIZON_NAMES)
+        self.num_cust_mlp_features = int(self.model.num_cust_mlp_features)
 
-        # Precompute all 1,141 product vectors via live ProductTower once at startup
+        # Precompute product vectors via live ProductTower once at startup
         t_pt0 = time.perf_counter()
         self.v_bn = self.model.precompute_product_vectors(self.payload["prod_inputs"]).detach()
         self.product_tower_startup_ms = round(1000.0 * (time.perf_counter() - t_pt0), 2)
@@ -426,7 +679,6 @@ class LiveTestInferenceEngine:
             "first_observed": np.flatnonzero(fo).tolist(),
             "has_new_ret": np.flatnonzero(hn).tolist(),
         }
-        # Prebuild lowercase search strings per case for <5ms search across all 13,184 orders
         bn_meta = self.payload["bn_meta"]
         companies = self.payload["companies"]
         cids = self.payload["customer_ids"]
@@ -440,15 +692,243 @@ class LiveTestInferenceEngine:
             blob = f"#{i} {cid} {dates_s[i]} {comp.get('nm', '')} {comp.get('ct', '')} {comp.get('rg', '')} {comp.get('ind', '')} {t_names}".lower()
             self.search_blobs.append(blob)
 
+        # Pre-index live inference directory, latest case per customer, and replenishment gap priors
+        self._init_live_indices()
+
         # Warm up PyTorch CPU kernels so live timings reflect steady-state latency
         for w_i in range(min(3, self.n_cases)):
             self.evaluate_case(w_i, mode="blended")
 
         print(
-            f"[live-demo] Ready in {time.perf_counter() - t0:.2f}s | {self.n_cases:,} real held-out Test orders "
-            f"(Trained C&P: {len(self.cohorts['trained_cp']):,}, Unlearned: {len(self.cohorts['unlearned']):,}) | "
-            f"ProductTower startup: {self.product_tower_startup_ms:.1f} ms | PyTorch {torch.__version__} CPU",
+            f"[live-demo] Ready in {time.perf_counter() - t0:.2f}s | {self.n_cases:,} cases | "
+            f"{len(self._company_directory):,} companies | cand={self.num_candidate_features}D cust={self.num_customer_features}D "
+            f"mh={'5-horizon' if self.has_multi_horizon else '1d'} | ProductTower: {self.product_tower_startup_ms:.1f} ms",
             flush=True,
+        )
+
+    def _init_live_indices(self) -> None:
+        p = self.payload
+        pred_days = p["prediction_days"].long().numpy()
+        self._latest_case_idx = int(np.argmax(pred_days)) if len(pred_days) > 0 else 0
+        self._max_data_day = int(pred_days[self._latest_case_idx]) if len(pred_days) > 0 else 0
+        self._max_data_date_str = (PURCHASE_ORIGIN + timedelta(days=self._max_data_day)).isoformat()
+
+        cids = p["customer_ids"]
+        self._cust_latest_case_idx: Dict[str, int] = {}
+        for i, cid in enumerate(cids):
+            prev = self._cust_latest_case_idx.get(cid)
+            if prev is None or pred_days[i] >= pred_days[prev]:
+                self._cust_latest_case_idx[cid] = i
+
+        # Compute empirical customer & per-product gap priors from cust_bn_hist
+        all_cust_gaps: List[float] = []
+        prod_gaps: Dict[int, List[float]] = {}
+        cust_ord_counts: Dict[str, int] = {}
+        cust_last_day: Dict[str, int] = {}
+        for cid, (h_days, h_bns, _h_qtys) in p["cust_bn_hist"].items():
+            if len(h_days) == 0:
+                continue
+            uniq_d = np.unique(h_days)
+            cust_ord_counts[cid] = int(len(uniq_d))
+            cust_last_day[cid] = int(uniq_d[-1])
+            if len(uniq_d) >= 2:
+                all_cust_gaps.extend(np.clip(np.diff(uniq_d), 1, 365).astype(np.float64).tolist())
+            by_bn: Dict[int, List[int]] = {}
+            for d_v, b_v in zip(h_days.tolist(), h_bns.tolist()):
+                lst = by_bn.setdefault(int(b_v), [])
+                if not lst or lst[-1] != int(d_v):
+                    lst.append(int(d_v))
+            for b_v, d_list in by_bn.items():
+                if len(d_list) >= 2:
+                    prod_gaps.setdefault(b_v, []).extend(
+                        np.clip(np.diff(np.asarray(d_list, dtype=np.float64)), 1.0, 365.0).tolist()
+                    )
+
+        if all_cust_gaps:
+            g_arr = np.asarray(all_cust_gaps, dtype=np.float64)
+            self._fb_cust_med = float(np.clip(np.median(g_arr), 1.0, 365.0))
+            self._fb_cust_std = _robust_gap_std(g_arr, fallback_std=15.0)
+        else:
+            self._fb_cust_med = 30.0
+            self._fb_cust_std = 15.0
+
+        self._bn_prior_med = np.full(self.n_bn, self._fb_cust_med, dtype=np.float32)
+        self._bn_prior_std = np.full(self.n_bn, self._fb_cust_std, dtype=np.float32)
+        for b_v, g_list in prod_gaps.items():
+            if 0 <= b_v < self.n_bn and g_list:
+                arr = np.asarray(g_list, dtype=np.float64)
+                self._bn_prior_med[b_v] = float(np.clip(np.median(arr), 1.0, 365.0))
+                self._bn_prior_std[b_v] = _robust_gap_std(arr, fallback_std=self._fb_cust_std)
+
+        # Build deduplicated company directory sorted by order volume descending
+        directory: List[Dict[str, Any]] = []
+        companies = p["companies"]
+        seen_cids = set(companies.keys()) | set(self._cust_latest_case_idx.keys())
+        for cid in seen_cids:
+            comp = companies.get(cid, {"nm": cid, "ct": "—", "rg": "—", "ind": "—", "desc": "—"})
+            n_ord = int(cust_ord_counts.get(cid, 0))
+            ld = cust_last_day.get(cid)
+            last_str = (PURCHASE_ORIGIN + timedelta(days=ld)).isoformat() if ld is not None else None
+            nm = str(comp.get("nm", cid))
+            ct = str(comp.get("ct", "—"))
+            rg = str(comp.get("rg", "—"))
+            ind = str(comp.get("ind", "—"))
+            directory.append(
+                {
+                    "customer_id": cid,
+                    "company_name": nm,
+                    "city": ct,
+                    "region": rg,
+                    "industry": ind,
+                    "total_orders": n_ord,
+                    "last_order_date": last_str,
+                    "_blob": f"{cid} {nm} {ct} {rg} {ind}".lower(),
+                }
+            )
+        directory.sort(key=lambda r: (-r["total_orders"], r["company_name"]))
+        self._company_directory = directory
+
+    def _compute_timing_and_waits(
+        self, cid: str, query_day: int
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]], Dict[int, Tuple[int, float, int, float]], np.ndarray]:
+        """Compute strictly causal customer/item timing features, wait indicators, and repeat stats `< query_day`."""
+        item_t2 = np.zeros((self.n_bn, 2), dtype=np.float32)
+        item_waits: Dict[int, Dict[str, Any]] = {}
+        bn_live: Dict[int, Tuple[int, float, int, float]] = {}
+
+        h_entry = self.payload["cust_bn_hist"].get(cid)
+        if h_entry is not None:
+            h_days, h_bns, h_qtys = h_entry
+            stop = int(h_days.searchsorted(query_day, side="left"))
+        else:
+            h_days = h_bns = h_qtys = None
+            stop = 0
+
+        if stop > 0 and h_days is not None:
+            sub_d = h_days[:stop]
+            sub_b = h_bns[:stop]
+            sub_q = h_qtys[:stop]
+            uniq_d = np.unique(sub_d)
+            prior_odays = uniq_d.tolist()
+            cust_t4, cust_med = _standalone_cust_timing(
+                prior_odays, query_day, fallback_med=self._fb_cust_med, fallback_std=self._fb_cust_std
+            )
+            cust_wait = _wait_indicator_uk(
+                query_day=query_day,
+                last_day=int(uniq_d[-1]),
+                expected_cycle_days=cust_med,
+                is_new_entity=False,
+            )
+
+            # Group daily quantity per base_name strictly < query_day
+            bn_daily: Dict[int, Dict[int, float]] = {}
+            for d_v, b_v, q_v in zip(sub_d.tolist(), sub_b.tolist(), sub_q.tolist()):
+                bi = int(b_v)
+                if 0 <= bi < self.n_bn:
+                    dm = bn_daily.setdefault(bi, {})
+                    dm[int(d_v)] = dm.get(int(d_v), 0.0) + max(0.0, float(q_v))
+
+            for bi, dm in bn_daily.items():
+                p_days = sorted(dm.keys())
+                p_qtys = np.asarray([dm[d] for d in p_days], dtype=np.float64)
+                due_z, peak, eff_cycle = _standalone_item_timing(
+                    p_days,
+                    p_qtys,
+                    query_day,
+                    prior_med=float(self._bn_prior_med[bi]),
+                    prior_std=float(self._bn_prior_std[bi]),
+                )
+                item_t2[bi, 0] = float(due_z)
+                item_t2[bi, 1] = float(peak)
+                delta_d = max(0, query_day - int(p_days[-1]))
+                med_g = (
+                    float(np.clip(np.median(np.diff(p_days)), 1.0, 365.0))
+                    if len(p_days) >= 2
+                    else float(self._bn_prior_med[bi])
+                )
+                bn_live[bi] = (len(p_days), float(p_qtys.sum()), delta_d, med_g)
+                item_waits[bi] = _wait_indicator_uk(
+                    query_day=query_day,
+                    last_day=int(p_days[-1]),
+                    expected_cycle_days=eff_cycle,
+                    is_new_entity=False,
+                )
+        else:
+            uniq_d = np.zeros(0, dtype=np.int64)
+            cust_t4 = np.zeros(4, dtype=np.float32)
+            cust_wait = _wait_indicator_uk(
+                query_day=query_day, last_day=None, expected_cycle_days=None, is_new_entity=True
+            )
+
+        return cust_t4, item_t2, cust_wait, item_waits, bn_live, uniq_d
+
+    def _assemble_model_inputs(
+        self, cand_42_np: np.ndarray, cust_7_np: np.ndarray, cust_t4: np.ndarray, item_t2: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if self.use_timing_43 and self.num_candidate_features == 43:
+            cand_in = np.empty((self.n_bn, 43), dtype=np.float32)
+            cand_in[:, :4] = cand_42_np[:, :4]
+            cand_in[:, 4] = item_t2[:, 0]
+            cand_in[:, 5:42] = cand_42_np[:, 5:42]
+            cand_in[:, 42] = item_t2[:, 1]
+        else:
+            cand_in = cand_42_np.astype(np.float32, copy=False)
+
+        if self.num_customer_features == 11:
+            cust_in = np.concatenate([cust_7_np, cust_t4], axis=-1).astype(np.float32)
+        elif self.num_customer_features == 8:
+            cust_in = np.concatenate([cust_7_np, cust_t4[:1]], axis=-1).astype(np.float32)
+        else:
+            cust_in = cust_7_np.astype(np.float32, copy=False)
+        return cand_in, cust_in
+
+    def _build_live_sequence(self, cid: str, query_day: int, seq_len: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sequence = np.zeros((1, seq_len, 9), dtype=np.float32)
+        attn_mask = np.zeros((1, seq_len), dtype=np.int64)
+        seq_bn_ids = np.zeros((1, seq_len), dtype=np.int64)
+        seq_dates = np.zeros((1, seq_len), dtype=np.float32)
+
+        h_entry = self.payload["cust_bn_hist"].get(cid)
+        if h_entry is not None:
+            h_days, h_bns, h_qtys = h_entry
+            stop = int(h_days.searchsorted(query_day, side="left"))
+            if stop > 0:
+                start_keep = max(0, stop - seq_len)
+                log60 = math.log1p(60.0)
+                log50 = math.log1p(50.0)
+                bn_cnt: Dict[int, int] = {}
+                bn_vol: Dict[int, float] = {}
+                cum_vol = 0.0
+                prev_day = int(h_days[0])
+                last_day = int(h_days[stop - 1])
+                for pos in range(stop):
+                    d_i = int(h_days[pos])
+                    b_i = int(h_bns[pos])
+                    q_v = max(0.0, float(h_qtys[pos]))
+                    prev_c = bn_cnt.get(b_i, 0)
+                    bn_cnt[b_i] = prev_c + 1
+                    bn_vol[b_i] = bn_vol.get(b_i, 0.0) + q_v
+                    cum_vol += q_v
+                    gap = max(0, d_i - prev_day) if pos > 0 else 0
+                    prev_day = d_i
+                    if pos >= start_keep:
+                        slot = pos - start_keep
+                        attn_mask[0, slot] = 1
+                        seq_bn_ids[0, slot] = (b_i + 1) if 0 <= b_i < self.n_bn else 0
+                        seq_dates[0, slot] = float(d_i) / DAYS_PER_YEAR
+                        age_rel = max(0, last_day - d_i)
+                        sequence[0, slot, 0] = min(1.0, math.log1p(q_v) / log60)
+                        sequence[0, slot, 1] = float(age_rel) / (float(age_rel) + 90.0)
+                        sequence[0, slot, 2] = min(1.0, float(gap) / 365.0)
+                        sequence[0, slot, 5] = min(1.0, math.log1p(prev_c) / log50)
+                        sequence[0, slot, 6] = min(1.0, bn_vol[b_i] / max(cum_vol, 1e-6))
+                        sequence[0, slot, 7] = 1.0 if prev_c > 0 else 0.0
+                        sequence[0, slot, 8] = 1.0
+        return (
+            torch.from_numpy(sequence),
+            torch.from_numpy(attn_mask),
+            torch.from_numpy(seq_bn_ids),
+            torch.from_numpy(seq_dates),
         )
 
     def _unpack_bool(self, packed_row: np.ndarray, length: int) -> np.ndarray:
@@ -506,6 +986,14 @@ class LiveTestInferenceEngine:
             "storage_mode": self.storage_mode,
             "product_tower_startup_ms": self.product_tower_startup_ms,
             "cohort_counts": {k: len(v) for k, v in self.cohorts.items()},
+            "supports_live_inference": True,
+            "has_multi_horizon": self.has_multi_horizon,
+            "horizons": list(HORIZON_KEYS),
+            "default_as_of_date": self._max_data_date_str,
+            "total_companies": len(self._company_directory),
+            "num_candidate_features": self.num_candidate_features,
+            "num_customer_features": self.num_customer_features,
+            "num_cust_mlp_features": self.num_cust_mlp_features,
             "runtime": {
                 "python": platform.python_version(),
                 "torch": torch.__version__,
@@ -513,6 +1001,21 @@ class LiveTestInferenceEngine:
                 "cpu_threads": int(torch.get_num_threads()),
                 "platform": platform.machine() or platform.system(),
             },
+        }
+
+    def search_companies(self, query: str = "", limit: int = 30) -> Dict[str, Any]:
+        q = (query or "").strip().lower()
+        lim = max(1, min(100, int(limit)))
+        if not q:
+            rows = self._company_directory[:lim]
+            total = len(self._company_directory)
+        else:
+            hits = [r for r in self._company_directory if q in r["_blob"]]
+            total = len(hits)
+            rows = hits[:lim]
+        return {
+            "total": total,
+            "companies": [{k: v for k, v in r.items() if k != "_blob"} for r in rows],
         }
 
     def search_cases(self, cohort: str = "trained_cp", query: str = "", limit: int = 2000) -> Dict[str, Any]:
@@ -531,8 +1034,271 @@ class LiveTestInferenceEngine:
         hits = [i for i in pool if q in self.search_blobs[i]]
         return {"total": len(hits), "indices": hits[:limit]}
 
+    def live_infer(
+        self,
+        customer_id: str,
+        *,
+        as_of_date: Optional[str] = None,
+        mode: str = "blended",
+        sort_by: str = "1d",
+        top_k: int = 20,
+    ) -> Dict[str, Any]:
+        cid = str(customer_id).strip()
+        mode_clean = str(mode or "blended").strip().lower()
+        if mode_clean not in ("blended", "pure_unseen", "repeat_only", "main_only"):
+            mode_clean = "blended"
+        sort_clean = str(sort_by or "1d").strip().lower()
+        if sort_clean not in HORIZON_KEYS:
+            sort_clean = "1d"
+        k_lim = max(5, min(60, int(top_k)))
+
+        if as_of_date:
+            try:
+                as_of_dt = dt_date.fromisoformat(str(as_of_date)[:10])
+            except ValueError:
+                as_of_dt = dt_date.today()
+        else:
+            as_of_dt = dt_date.fromisoformat(self._max_data_date_str)
+        query_day = (as_of_dt - PURCHASE_ORIGIN).days
+
+        with self.lock:
+            p = self.payload
+            t_f0 = time.perf_counter()
+            in_cases = cid in self._cust_latest_case_idx
+            base_idx = self._cust_latest_case_idx.get(cid, self._latest_case_idx)
+
+            cand_42_np = np.asarray(self.cand42_source[base_idx], dtype=np.float32).copy()
+            if not in_cases:
+                global_keep = {8, 18, 19, 20, 21, 22, 23}
+                for col_i in range(42):
+                    if col_i not in global_keep:
+                        cand_42_np[:, col_i] = 0.0
+            cand_42_np[:, 0:5] = 0.0
+            cand_42_np[:, 3] = 1.0
+
+            allowed = self._unpack_bool(p["allowed_bn_packed"][self._latest_case_idx], self.n_bn)
+            sku_allowed = self._unpack_bool(p["sku_allowed_packed"][self._latest_case_idx], self.n_skus)
+
+            cust_t4, item_t2, cust_wait, item_waits, bn_live, uniq_d = self._compute_timing_and_waits(cid, query_day)
+            unseen = np.ones(self.n_bn, dtype=bool)
+            tot_qty = sum(v[1] for v in bn_live.values())
+            log50 = math.log1p(50.0)
+            log365 = math.log1p(365.0)
+            for bi, (cnt, qty_s, delta_d, med_g) in bn_live.items():
+                unseen[bi] = False
+                cand_42_np[bi, 0] = 1.0
+                cand_42_np[bi, 1] = min(1.0, math.log1p(cnt) / log50)
+                cand_42_np[bi, 2] = min(1.0, qty_s / max(tot_qty, 1e-6))
+                cand_42_np[bi, 3] = min(1.0, math.log1p(float(delta_d)) / log365)
+                if cnt >= 2:
+                    cand_42_np[bi, 4] = min(1.0, (float(delta_d) / max(1.0, med_g)) / 5.0)
+
+            cust_7_np = p["cust_7"][base_idx].float().numpy().copy() if in_cases else np.zeros(7, dtype=np.float32)
+            if len(uniq_d) > 0:
+                age_d = max(0, query_day - int(uniq_d[-1]))
+                n30 = int((uniq_d >= (query_day - 30)).sum())
+                n90 = int((uniq_d >= (query_day - 90)).sum())
+                cust_7_np[0] = min(float(age_d) / 365.0, 1.0)
+                cust_7_np[1] = min(1.0, math.log1p(n30) / math.log1p(1000.0))
+                cust_7_np[2] = min(1.0, math.log1p(n90) / math.log1p(1000.0))
+            else:
+                cust_7_np[0] = 1.0
+                cust_7_np[1] = 0.0
+                cust_7_np[2] = 0.0
+
+            cand_in, cust_in = self._assemble_model_inputs(cand_42_np, cust_7_np, cust_t4, item_t2)
+            seq, att_mask, seq_pids, seq_dates = self._build_live_sequence(cid, query_day, self.model.max_seq_len)
+
+            if in_cases:
+                t_idx = int(p["cust_text_idx"][base_idx].item())
+                text_emb = p["cust_text_table"][t_idx : t_idx + 1].float()
+                city_id = p["city_id"][base_idx : base_idx + 1].long()
+                region_id = p["region_id"][base_idx : base_idx + 1].long()
+                industry_id = p["industry_id"][base_idx : base_idx + 1].long()
+            else:
+                text_emb = torch.zeros((1, 1024), dtype=torch.float32)
+                city_id = torch.zeros((1,), dtype=torch.long)
+                region_id = torch.zeros((1,), dtype=torch.long)
+                industry_id = torch.zeros((1,), dtype=torch.long)
+            feat_ms = 1000.0 * (time.perf_counter() - t_f0)
+
+            t_m0 = time.perf_counter()
+            s_main, s_unseen, mh_main, mh_unseen = self.model.score_single(
+                company_text_embedding=text_emb,
+                city_id=city_id,
+                region_id=region_id,
+                industry_id=industry_id,
+                customer_features=torch.from_numpy(cust_in).unsqueeze(0),
+                sequence=seq,
+                attention_mask=att_mask,
+                seq_product_ids=seq_pids,
+                seq_purchase_dates=seq_dates,
+                prediction_day=torch.tensor([float(query_day)], dtype=torch.float32),
+                candidate_features=torch.from_numpy(cand_in).unsqueeze(0),
+                candidate_mask=torch.from_numpy(allowed).unsqueeze(0),
+                v_bn=self.v_bn,
+            )
+            model_ms = 1000.0 * (time.perf_counter() - t_m0)
+
+            use_legacy_affine = not self.use_timing_43
+            a_cal, b_cal = (self.cal_a, self.cal_b) if use_legacy_affine else (1.0, 0.0)
+            elig_unseen = allowed & unseen
+            elig_repeat = allowed & (~unseen)
+
+            if mode_clean == "pure_unseen":
+                active_mask = elig_unseen
+                scores_1d = np.where(elig_unseen, s_unseen, -np.inf)
+            elif mode_clean == "repeat_only":
+                active_mask = elig_repeat
+                scores_1d = np.where(elig_repeat, s_main, -np.inf)
+            elif mode_clean == "main_only":
+                active_mask = allowed
+                scores_1d = np.where(allowed, s_main, -np.inf)
+            else:
+                active_mask = allowed
+                su_s = np.where(elig_unseen, a_cal * s_unseen + b_cal, 0.0)
+                sm_s = np.where(allowed, s_main, 0.0)
+                scores_1d = np.where(allowed, np.where(unseen, su_s, sm_s), -np.inf)
+
+            probs_by_h: Dict[str, Optional[np.ndarray]] = {
+                "1d": np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(scores_1d, -20.0, 20.0))), 0.0)
+            }
+            scores_by_h: Dict[str, Optional[np.ndarray]] = {"1d": scores_1d}
+            for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+                if mh_main is None:
+                    probs_by_h[h_name] = None
+                    scores_by_h[h_name] = None
+                else:
+                    sm_h = mh_main[:, h_i]
+                    su_h = mh_unseen[:, h_i] if mh_unseen is not None else sm_h
+                    if mode_clean == "pure_unseen":
+                        sc_h = np.where(elig_unseen, su_h, -np.inf)
+                    elif mode_clean == "repeat_only":
+                        sc_h = np.where(elig_repeat, sm_h, -np.inf)
+                    elif mode_clean == "main_only":
+                        sc_h = np.where(allowed, sm_h, -np.inf)
+                    else:
+                        sc_h = np.where(allowed, np.where(unseen, su_h, sm_h), -np.inf)
+                    scores_by_h[h_name] = sc_h
+                    probs_by_h[h_name] = np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(sc_h, -20.0, 20.0))), 0.0)
+
+            sort_key = sort_clean if scores_by_h.get(sort_clean) is not None else "1d"
+            sort_scores = scores_by_h[sort_key]
+            assert sort_scores is not None
+            order = np.argsort(-sort_scores, kind="mergesort")
+            valid_count = int(active_mask.sum())
+            top_bns = order[: min(k_lim, valid_count)].tolist()
+
+            t_s0 = time.perf_counter()
+            resolved_skus = self._resolve_skus_causal(top_bns, cid, query_day, sku_allowed)
+            sku_ms = 1000.0 * (time.perf_counter() - t_s0)
+
+            readiness_disjoint: Dict[str, Optional[float]] = {
+                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
+                for h in HORIZON_KEYS
+            }
+            readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
+
+            bn_meta = p["bn_meta"]
+            sku_labels = p["sku_labels"]
+            predictions = []
+            for r0, bi in enumerate(top_bns):
+                meta_b = bn_meta[bi]
+                is_new_cand = bool(unseen[bi])
+                p_disj: Dict[str, Optional[float]] = {
+                    h: (round(float(probs_by_h[h][bi]), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
+                p_cum = _cumulative_from_disjoint(p_disj)
+                wait_info = item_waits.get(
+                    bi,
+                    _wait_indicator_uk(
+                        query_day=query_day, last_day=None, expected_cycle_days=None, is_new_entity=is_new_cand
+                    ),
+                )
+                r_sku = resolved_skus[r0]
+                predictions.append(
+                    {
+                        "rank": r0 + 1,
+                        "bn": meta_b["nm"],
+                        "br": meta_b["br"],
+                        "cat": meta_b["cat"],
+                        "sku": sku_labels[r_sku] if r_sku >= 0 else "—",
+                        "is_repeat": not is_new_cand,
+                        "wait": wait_info,
+                        "probs_disjoint": p_disj,
+                        "probs_cumulative": p_cum,
+                        "drivers": _extract_drivers_uk(cand_42_np[bi], is_new_candidate=is_new_cand)[:3],
+                    }
+                )
+
+            # Prior history strictly < query_day
+            prior_hist = []
+            h_entry = p["cust_bn_hist"].get(cid)
+            if h_entry is not None:
+                h_days, h_bns, h_qtys = h_entry
+                stop = int(h_days.searchsorted(query_day, side="left"))
+                if stop > 0:
+                    start_show = max(0, stop - 15)
+                    for pos in range(stop - 1, start_show - 1, -1):
+                        dv = int(h_days[pos])
+                        bi = int(h_bns[pos])
+                        prior_hist.append(
+                            {
+                                "dt": (PURCHASE_ORIGIN + timedelta(days=dv)).isoformat(),
+                                "ago": int(query_day - dv),
+                                "bn": bn_meta[bi]["nm"],
+                                "br": bn_meta[bi]["br"],
+                                "q": round(float(h_qtys[pos]), 2),
+                            }
+                        )
+
+            comp = p["companies"].get(cid, {"nm": cid, "ct": "—", "rg": "—", "ind": "—", "desc": "—"})
+            fin = p["cust_fin"][base_idx] if in_cases else torch.zeros(3)
+            return {
+                "customer_id": cid,
+                "as_of_date": as_of_dt.isoformat(),
+                "latest_data_date": self._max_data_date_str,
+                "mode": mode_clean,
+                "sort_by": sort_key,
+                "has_multi_horizon": self.has_multi_horizon,
+                "horizons": list(HORIZON_KEYS),
+                "el": valid_count,
+                "timings_ms": {
+                    "feat": round(feat_ms, 2),
+                    "model": round(model_ms, 2),
+                    "sku": round(sku_ms, 2),
+                    "total": round(feat_ms + model_ms + sku_ms, 2),
+                },
+                "customer_readiness": {
+                    "wait": cust_wait,
+                    "probs_disjoint": readiness_disjoint,
+                    "probs_cumulative": readiness_cum,
+                    "smooth_no_weekday_cliffs": True,
+                },
+                "customer": {
+                    "cid": cid,
+                    "nm": comp["nm"],
+                    "ct": comp["ct"],
+                    "rg": comp["rg"],
+                    "ind": comp["ind"],
+                    "desc": comp["desc"],
+                    "ord": int(len(uniq_d)),
+                    "bns": int(len(bn_live)),
+                    "gap": cust_wait["expected_cycle_days"],
+                    "last": cust_wait["days_since_last"],
+                    "prep": int(fin[0].item()),
+                    "def": int(fin[1].item()),
+                    "ovd": int(fin[2].item()),
+                },
+                "hist": prior_hist,
+                "preds": predictions,
+            }
+
     def evaluate_case(self, idx: int, *, mode: str = "blended") -> Dict[str, Any]:
-        mode_clean = "pure_unseen" if str(mode).strip().lower() == "pure_unseen" else "blended"
+        mode_clean = str(mode or "blended").strip().lower()
+        if mode_clean not in ("blended", "pure_unseen", "repeat_only", "main_only"):
+            mode_clean = "blended"
         i = max(0, min(self.n_cases - 1, int(idx)))
 
         with self.lock:
@@ -551,24 +1317,27 @@ class LiveTestInferenceEngine:
             city_id = p["city_id"][i : i + 1].long()
             region_id = p["region_id"][i : i + 1].long()
             industry_id = p["industry_id"][i : i + 1].long()
-            cust_7 = p["cust_7"][i : i + 1].float()
+            cust_7_np = p["cust_7"][i].float().numpy()
+            cust_t4, item_t2, cust_wait, item_waits, _bn_live, _uniq_d = self._compute_timing_and_waits(cid, q_day)
+            cand_in, cust_in = self._assemble_model_inputs(cand_42_np, cust_7_np, cust_t4, item_t2)
             seq = p["sequence"][i : i + 1].float()
             att_mask = p["attention_mask"][i : i + 1].long()
             seq_pids = p["seq_product_ids"][i : i + 1].long()
             seq_dates = p["seq_purchase_dates"][i : i + 1].float()
             pred_day_t = p["prediction_days"][i : i + 1].float()
-            cand_t = torch.from_numpy(cand_42_np).unsqueeze(0)
+            cand_t = torch.from_numpy(cand_in).unsqueeze(0)
+            cust_t = torch.from_numpy(cust_in).unsqueeze(0)
             allowed_t = torch.from_numpy(allowed).unsqueeze(0)
             feat_ms = 1000.0 * (time.perf_counter() - t_f0)
 
-            # 2. LIVE PyTorch forward pass over ALL 1,141 products
+            # 2. LIVE PyTorch forward pass over ALL products
             t_m0 = time.perf_counter()
-            s_main, s_unseen = self.model.score_single(
+            s_main, s_unseen, mh_main, mh_unseen = self.model.score_single(
                 company_text_embedding=text_emb,
                 city_id=city_id,
                 region_id=region_id,
                 industry_id=industry_id,
-                customer_features=cust_7,
+                customer_features=cust_t,
                 sequence=seq,
                 attention_mask=att_mask,
                 seq_product_ids=seq_pids,
@@ -580,15 +1349,43 @@ class LiveTestInferenceEngine:
             )
             model_ms = 1000.0 * (time.perf_counter() - t_m0)
 
+            use_legacy_affine = not self.use_timing_43
+            a_cal, b_cal = (self.cal_a, self.cal_b) if use_legacy_affine else (1.0, 0.0)
             elig_unseen = allowed & unseen
+            elig_repeat = allowed & (~unseen)
             if mode_clean == "pure_unseen":
                 active_mask = elig_unseen
                 scores = np.where(elig_unseen, s_unseen, -np.inf)
+            elif mode_clean == "repeat_only":
+                active_mask = elig_repeat
+                scores = np.where(elig_repeat, s_main, -np.inf)
+            elif mode_clean == "main_only":
+                active_mask = allowed
+                scores = np.where(allowed, s_main, -np.inf)
             else:
                 active_mask = allowed
-                s_u_safe = np.where(elig_unseen, s_unseen, 0.0)
+                s_u_safe = np.where(elig_unseen, a_cal * s_unseen + b_cal, 0.0)
                 s_m_safe = np.where(allowed, s_main, 0.0)
-                scores = np.where(allowed, np.where(unseen, self.cal_a * s_u_safe + self.cal_b, s_m_safe), -np.inf)
+                scores = np.where(allowed, np.where(unseen, s_u_safe, s_m_safe), -np.inf)
+
+            probs_by_h: Dict[str, Optional[np.ndarray]] = {
+                "1d": np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(scores, -20.0, 20.0))), 0.0)
+            }
+            for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+                if mh_main is None:
+                    probs_by_h[h_name] = None
+                else:
+                    sm_h = mh_main[:, h_i]
+                    su_h = mh_unseen[:, h_i] if mh_unseen is not None else sm_h
+                    if mode_clean == "pure_unseen":
+                        sc_h = np.where(elig_unseen, su_h, -np.inf)
+                    elif mode_clean == "repeat_only":
+                        sc_h = np.where(elig_repeat, sm_h, -np.inf)
+                    elif mode_clean == "main_only":
+                        sc_h = np.where(allowed, sm_h, -np.inf)
+                    else:
+                        sc_h = np.where(allowed, np.where(unseen, su_h, sm_h), -np.inf)
+                    probs_by_h[h_name] = np.where(active_mask, 1.0 / (1.0 + np.exp(-np.clip(sc_h, -20.0, 20.0))), 0.0)
 
             order = np.argsort(-scores, kind="mergesort")
             valid_count = int(active_mask.sum())
@@ -601,9 +1398,16 @@ class LiveTestInferenceEngine:
             resolved_skus = self._resolve_skus_causal(top10, cid, q_day, sku_allowed)
             sku_ms = 1000.0 * (time.perf_counter() - t_s0)
 
+            readiness_disjoint: Dict[str, Optional[float]] = {
+                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
+                for h in HORIZON_KEYS
+            }
+            readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
+
             # 4. Assemble Top-10 predictions, ground truth, profile & strictly-prior history
             tgt_set = set(p["target_bn_lists"][i])
             new_set = set(p["new_target_bn_lists"][i])
+            rep_set = tgt_set - new_set
             sku_tgt_set = set(p["sku_target_lists"][i])
             unmod_list = p["unmodeled_targets"][i]
             bn_meta = p["bn_meta"]
@@ -615,13 +1419,29 @@ class LiveTestInferenceEngine:
             for r0, bn_i in enumerate(top10):
                 meta_b = bn_meta[bn_i]
                 is_new_cand = bool(unseen[bn_i])
-                is_hit = (bn_i in new_set) if mode_clean == "pure_unseen" else (bn_i in tgt_set)
+                if mode_clean == "pure_unseen":
+                    is_hit = bn_i in new_set
+                elif mode_clean == "repeat_only":
+                    is_hit = bn_i in rep_set
+                else:
+                    is_hit = bn_i in tgt_set
                 is_new_hit = bn_i in new_set
                 rel_flags.append(1.0 if is_hit else 0.0)
                 if is_new_hit:
                     new_hits_10 += 1
                 lv = float(scores[bn_i])
                 prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, lv))))
+                p_disj: Dict[str, Optional[float]] = {
+                    h: (round(float(probs_by_h[h][bn_i]), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
+                p_cum = _cumulative_from_disjoint(p_disj)
+                wait_info = item_waits.get(
+                    bn_i,
+                    _wait_indicator_uk(
+                        query_day=q_day, last_day=None, expected_cycle_days=None, is_new_entity=is_new_cand
+                    ),
+                )
                 r_sku = resolved_skus[r0]
                 predictions.append(
                     {
@@ -636,6 +1456,9 @@ class LiveTestInferenceEngine:
                         "is_repeat": not is_new_cand,
                         "is_hit": is_hit,
                         "is_new_hit": is_new_hit,
+                        "wait": wait_info,
+                        "probs_disjoint": p_disj,
+                        "probs_cumulative": p_cum,
                         "drivers": _extract_drivers_uk(cand_42_np[bn_i], is_new_candidate=is_new_cand),
                     }
                 )
@@ -659,8 +1482,8 @@ class LiveTestInferenceEngine:
                 gt_items.append(
                     {
                         "bn": unmod_bn,
-                        "br": "Новий запуск (>07.2026)",
-                        "cat": "Поза офлайн-таблицею 1 141",
+                        "br": "Новий запуск",
+                        "cat": "Поза офлайн-каталогом",
                         "is_new": bool(is_n),
                         "is_modeled": False,
                         "rank": None,
@@ -671,7 +1494,12 @@ class LiveTestInferenceEngine:
 
             extra_bn = len(unmod_list)
             extra_new = sum(1 for _, is_n in unmod_list if is_n)
-            n_pos = (len(new_set) + extra_new) if mode_clean == "pure_unseen" else (len(tgt_set) + extra_bn)
+            if mode_clean == "pure_unseen":
+                n_pos = len(new_set) + extra_new
+            elif mode_clean == "repeat_only":
+                n_pos = len(rep_set) + (extra_bn - extra_new)
+            else:
+                n_pos = len(tgt_set) + extra_bn
             n_new_tot = len(new_set) + extra_new
             hits_10 = int(sum(rel_flags))
             disc = 1.0 / np.log2(np.arange(2, 12, dtype=np.float64))
@@ -721,6 +1549,7 @@ class LiveTestInferenceEngine:
                 "id": i,
                 "dt": dt_str,
                 "mode": mode_clean,
+                "has_multi_horizon": self.has_multi_horizon,
                 "el": int(allowed.sum()),
                 "elu": int(elig_unseen.sum()),
                 "tr_c": int(flags["trained_c"][i]),
@@ -732,6 +1561,12 @@ class LiveTestInferenceEngine:
                     "model": round(model_ms, 2),
                     "sku": round(sku_ms, 2),
                     "total": round(feat_ms + model_ms + sku_ms, 2),
+                },
+                "customer_readiness": {
+                    "wait": cust_wait,
+                    "probs_disjoint": readiness_disjoint,
+                    "probs_cumulative": readiness_cum,
+                    "smooth_no_weekday_cliffs": True,
                 },
                 "metrics": {
                     "r10": round(r10, 4),
@@ -812,7 +1647,7 @@ class LiveTestInferenceEngine:
 
 
 # ---------------------------------------------------------------------------
-# Clean Light-Theme Ukrainian Live UI (matches OPEN_DEMO.html design system)
+# Restrained Enterprise B2B Ukrainian UI (Monochrome Light, Zero Emojis)
 # ---------------------------------------------------------------------------
 
 LIVE_HTML_PAGE = r"""<!DOCTYPE html>
@@ -820,270 +1655,515 @@ LIVE_HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Система AI-рекомендацій B2B — Live Python Демо (w2_2mem_recency_hl365)</title>
+<title>Прогнозування попиту B2B — Аналітична система</title>
 <style>
   :root {
-    --bg: #f6f8fc;
+    --bg: #f7f8fa;
     --surface: #ffffff;
-    --surface-2: #f1f5f9;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #64748b;
-    --primary: #2563eb;
-    --primary-soft: rgba(37, 99, 235, 0.10);
-    --green: #059669;
-    --green-bg: rgba(16, 185, 129, 0.11);
-    --green-border: #10b981;
-    --amber: #b45309;
-    --amber-bg: rgba(245, 158, 11, 0.13);
-    --amber-border: #f59e0b;
-    --purple: #7c3aed;
-    --purple-bg: rgba(124, 58, 237, 0.10);
-    --shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
-    --radius: 14px;
+    --surface-sub: #f1f3f5;
+    --border: #d5dbe2;
+    --border-light: #e6eaef;
+    --text: #111827;
+    --text-2: #374151;
+    --muted: #6b7280;
+    --accent: #1e293b;
+    --accent-hover: #0f172a;
+    --ok-ink: #166534;
+    --ok-bg: #eef5f0;
+    --ok-bar: #15803d;
+    --warn-ink: #9a3412;
+    --warn-bg: #faf2ed;
+    --warn-bar: #b45309;
+    --neutral-bg: #f3f4f6;
+    --radius: 6px;
+    --radius-sm: 4px;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Arial, sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; }
-  .wrap { max-width: 1400px; margin: 0 auto; padding: 18px 22px 42px; display: flex; flex-direction: column; gap: 16px; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 16px 20px 36px; display: flex; flex-direction: column; gap: 14px; }
+
+  /* Header & Tabs */
   .topbar {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 18px 0;
+  }
+  .topbar-row {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px;
+    padding-bottom: 12px;
+  }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: -0.015em; color: var(--text); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sys-tag {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    padding: 2px 7px; border-radius: 3px; background: var(--surface-sub); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .brand-sub { font-size: 12px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .top-links { display: flex; align-items: center; gap: 8px; }
+  .doc-link {
+    text-decoration: none; font-size: 12px; font-weight: 500; color: var(--text-2);
+    padding: 5px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface);
+  }
+  .doc-link:hover { border-color: var(--accent); color: var(--text); }
+
+  .tabs { display: flex; gap: 20px; border-top: 1px solid var(--border-light); }
+  .tab-btn {
+    background: none; border: none; border-bottom: 2px solid transparent; padding: 10px 2px 9px;
+    font-family: var(--sans); font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer;
+    margin-bottom: -1px;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  /* Controls Toolbar */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 14px 20px; box-shadow: var(--shadow);
+    padding: 10px 14px;
   }
-  .brand-title { font-size: 19px; font-weight: 800; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .badge-live {
-    font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
-    padding: 3px 10px; border-radius: 999px; background: var(--green-bg); color: var(--green); border: 1px solid var(--green-border);
+  .field-group { display: flex; align-items: center; gap: 6px; }
+  .field-lbl { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
+  select, input[type="text"], input[type="date"], button.btn {
+    font-family: var(--sans); font-size: 12.5px; height: 32px;
+    border-radius: var(--radius-sm); border: 1px solid var(--border);
+    background: var(--surface); color: var(--text); padding: 0 10px;
   }
-  .brand-sub { font-size: 13px; color: var(--muted); margin-top: 3px; }
-  .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .nav-pill {
-    text-decoration: none; font-size: 13px; font-weight: 600; color: var(--muted);
-    padding: 7px 13px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2);
-    transition: all 0.15s;
-  }
-  .nav-pill:hover { border-color: var(--primary); color: var(--primary); }
-  .nav-pill.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  select:focus, input:focus { outline: none; border-color: var(--accent); }
+  input[type="date"] { font-family: var(--mono); font-size: 12px; }
+  button.btn { cursor: pointer; font-weight: 600; background: var(--surface); white-space: nowrap; }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-sub); }
+  button.btn:disabled { opacity: 0.5; cursor: wait; }
+  button.btn.primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+  button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 
-  .controls-bar {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 14px 16px; box-shadow: var(--shadow);
+  .seg-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; height: 32px; }
+  .seg-toggle button {
+    border: none; background: var(--surface); color: var(--muted); font-family: var(--sans); font-size: 12px; font-weight: 600;
+    padding: 0 10px; cursor: pointer;
   }
-  select, input[type="text"], button.btn {
-    font-family: var(--sans); font-size: 13px; border-radius: 9px;
-    border: 1px solid var(--border); background: var(--surface-2); color: var(--text); padding: 8px 12px;
-  }
-  input[type="text"] { min-width: 210px; flex: 1; }
-  button.btn { cursor: pointer; font-weight: 600; transition: all 0.12s; }
-  button.btn:hover:not(:disabled) { border-color: var(--primary); }
-  button.btn:disabled { opacity: 0.55; cursor: wait; }
-  button.btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
-  button.btn.primary:hover:not(:disabled) { opacity: 0.92; }
-  button.btn.bench { background: var(--green-bg); color: var(--green); border-color: var(--green-border); }
-  button.btn.bench:hover:not(:disabled) { background: #d1fae5; }
+  .seg-toggle button + button { border-left: 1px solid var(--border); }
+  .seg-toggle button.active { background: var(--accent); color: #ffffff; }
 
-  .bench-card {
-    display: none; background: var(--surface); border: 1.5px solid var(--green-border);
-    border-radius: var(--radius); padding: 14px 18px; box-shadow: var(--shadow);
+  /* Company Autocomplete */
+  .combo-wrap { position: relative; min-width: 280px; flex: 1 1 280px; }
+  .combo-wrap input { width: 100%; }
+  .combo-list {
+    display: none; position: absolute; top: 35px; left: 0; right: 0; z-index: 40;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    max-height: 300px; overflow-y: auto; box-shadow: 0 6px 18px rgba(17, 24, 39, 0.08);
   }
-  .bench-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-top: 10px; }
-  .bench-item { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; }
-  .bench-item .k { font-size: 11px; color: var(--muted); font-weight: 700; text-transform: uppercase; }
-  .bench-item .v { font-size: 19px; font-weight: 800; font-family: var(--mono); margin-top: 2px; color: var(--text); }
-  .bench-item .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .combo-list.open { display: block; }
+  .combo-item {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-light); cursor: pointer;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  }
+  .combo-item:last-child { border-bottom: none; }
+  .combo-item:hover { background: var(--surface-sub); }
+  .combo-nm { font-weight: 600; color: var(--text); font-size: 12.5px; }
+  .combo-meta { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .combo-cnt { font-family: var(--mono); font-size: 11px; color: var(--text-2); white-space: nowrap; }
 
+  /* Notice Banner */
+  .notice {
+    display: none; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--warn-bar);
+    border-radius: var(--radius-sm); padding: 9px 12px; font-size: 12px; color: var(--text-2);
+  }
+  .notice.info { border-left-color: var(--accent); }
+
+  /* KPI Strip */
+  .kpi-strip { display: grid; gap: 10px; }
+  .kpi-strip.cols-6 { grid-template-columns: 1.55fr repeat(5, 1fr); }
+  .kpi-strip.cols-3 { grid-template-columns: repeat(3, 1fr); }
   .kpi {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 15px 18px; box-shadow: var(--shadow);
+    padding: 11px 14px;
   }
-  .kpi .lbl { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 700; }
-  .kpi .num { font-size: 26px; font-weight: 800; font-family: var(--mono); margin-top: 5px; letter-spacing: -0.02em; }
-  .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
-  .num.green { color: var(--green); }
-  .num.amber { color: var(--amber); }
+  .kpi .lbl { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+  .kpi .num { font-size: 20px; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; margin-top: 4px; color: var(--text); }
+  .kpi .sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi.status-due { border-left: 3px solid var(--ok-bar); }
+  .kpi.status-overdue { border-left: 3px solid var(--warn-bar); }
 
+  /* Cards & Grid */
+  .grid-main { display: grid; grid-template-columns: 1.75fr 1fr; gap: 14px; align-items: start; }
+  .col-stack { display: flex; flex-direction: column; gap: 14px; }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 18px 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 14px;
+    overflow: hidden;
   }
-  .card-hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-  .card-title { font-size: 14px; font-weight: 800; letter-spacing: -0.01em; }
-  .explorer-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; align-items: start; }
+  .card-hdr {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 14px; background: var(--surface-sub); border-bottom: 1px solid var(--border);
+  }
+  .card-title { font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text); }
+  .card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
 
-  .pill {
-    display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700;
-    padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+  /* Tags (sharp rectangular, zero candy pills) */
+  .tag {
+    display: inline-block; font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+    padding: 2px 6px; border-radius: 3px; border: 1px solid var(--border);
+    background: var(--neutral-bg); color: var(--text-2); white-space: nowrap;
+  }
+  .tag.ok { background: var(--ok-bg); border-color: #c6dfc9; color: var(--ok-ink); }
+  .tag.warn { background: var(--warn-bg); border-color: #e9cfc0; color: var(--warn-ink); }
+  .tag.dark { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Tables */
+  .tbl-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted); padding: 8px 10px; background: var(--surface-sub); border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
-  .pill.hit { background: var(--green-bg); border-color: var(--green-border); color: var(--green); }
-  .pill.newhit { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber); }
-  .pill.cold { background: var(--purple-bg); border-color: var(--purple); color: var(--purple); }
-  .pill.ret { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
-  .pill.newtag { background: var(--amber-bg); border-color: rgba(245, 158, 11, 0.45); color: var(--amber); }
+  th.num-col, td.num-col { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  th.sort-active { color: var(--text); border-bottom: 2px solid var(--accent); }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--border-light); vertical-align: top; }
+  tbody tr:hover { background: #fafbfc; }
+  tbody tr:last-child td { border-bottom: none; }
+  tr.row-hit td:first-child { border-left: 3px solid var(--ok-bar); }
+  tr.row-newhit td:first-child { border-left: 3px solid var(--warn-bar); }
 
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 8px 8px; border-bottom: 1px solid var(--border); }
-  td { padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-  tr.row-hit { background: var(--green-bg); }
-  tr.row-hit td:first-child { border-left: 4px solid var(--green-border); }
-  tr.row-newhit { background: var(--amber-bg); }
-  tr.row-newhit td:first-child { border-left: 4px solid var(--amber-border); }
-  .rank-col { font-family: var(--mono); font-weight: 800; width: 36px; }
-  .prod-nm { font-weight: 700; }
-  .prod-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-  .drivers { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
-  .drv { font-size: 11px; padding: 2px 7px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); font-family: var(--mono); }
-  .score-box { width: 86px; }
-  .score-bar { height: 6px; background: var(--border); border-radius: 999px; overflow: hidden; margin-top: 4px; }
-  .score-fill { height: 100%; background: var(--primary); border-radius: 999px; }
-  tr.row-hit .score-fill { background: var(--green-border); }
-  tr.row-newhit .score-fill { background: var(--amber-border); }
-
-  .gt-list { display: flex; flex-direction: column; gap: 7px; }
-  .gt-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); }
-  .gt-row.hit { background: var(--green-bg); border-color: var(--green-border); }
-  .gt-row.newhit { background: var(--amber-bg); border-color: var(--amber-border); }
-
-  .mini-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .mstat { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; }
-  .mstat .k { font-size: 11px; color: var(--muted); }
-  .mstat .v { font-size: 14px; font-weight: 800; font-family: var(--mono); margin-top: 2px; }
-  .case-kpi-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .hist-scroll { max-height: 290px; overflow-y: auto; }
-  .mono { font-family: var(--mono); }
-  .footer {
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 12px;
-    color: var(--muted); padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  .rank-col { font-family: var(--mono); font-weight: 600; color: var(--muted); width: 34px; }
+  .prod-nm { font-weight: 600; color: var(--text); }
+  .prod-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .drivers { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .drv {
+    font-size: 10.5px; font-family: var(--mono); padding: 1px 5px; border-radius: 3px;
+    background: var(--surface-sub); border: 1px solid var(--border-light); color: var(--text-2);
   }
-  @media (max-width: 1020px) {
-    .explorer-grid, .case-kpi-strip, .bench-grid { grid-template-columns: 1fr; }
+  .prob-cell { font-weight: 600; color: var(--text); white-space: nowrap; }
+  .prob-muted { color: var(--muted); font-weight: 400; }
+  .prob-bar { height: 3px; width: 46px; background: var(--border-light); margin-left: auto; margin-top: 3px; }
+  .prob-fill { height: 100%; background: var(--accent); }
+  .wait-sub { font-size: 10.5px; color: var(--muted); font-family: var(--mono); margin-top: 2px; white-space: nowrap; }
+
+  /* Ground truth & profile */
+  .gt-list { display: flex; flex-direction: column; border-top: 1px solid var(--border-light); }
+  .gt-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    padding: 8px 14px; border-bottom: 1px solid var(--border-light);
+  }
+  .gt-row:last-child { border-bottom: none; }
+  .gt-row.hit { border-left: 3px solid var(--ok-bar); }
+  .gt-row.newhit { border-left: 3px solid var(--warn-bar); }
+
+  .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stat-box { background: var(--bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 8px 10px; }
+  .stat-box .k { font-size: 10.5px; color: var(--muted); }
+  .stat-box .v { font-size: 13px; font-weight: 700; font-family: var(--mono); margin-top: 2px; color: var(--text); }
+  .desc-box {
+    font-size: 12px; color: var(--text-2); background: var(--bg);
+    border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 8px 10px;
+  }
+  .hist-scroll { max-height: 290px; overflow-y: auto; }
+
+  .bench-card { display: none; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .bench-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; padding: 12px 14px; }
+  .bench-item { background: var(--bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 8px 10px; }
+  .bench-item .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; font-weight: 600; }
+  .bench-item .v { font-size: 17px; font-weight: 700; font-family: var(--mono); margin-top: 2px; color: var(--text); }
+  .bench-item .s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .pane { display: none; flex-direction: column; gap: 14px; }
+  .pane.active { display: flex; }
+
+  .footer {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 11.5px;
+    color: var(--muted); padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  @media (max-width: 1100px) {
+    .grid-main, .kpi-strip.cols-6, .kpi-strip.cols-3, .bench-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="topbar">
-    <div>
-      <div class="brand-title">
-        <span>Система AI-рекомендацій B2B</span>
-        <span class="badge-live" id="live-badge">⚡ LIVE PYTHON · PYTORCH CPU</span>
-      </div>
-      <div class="brand-sub" id="top-subtitle">Завантаження параметрів живої нейромережі...</div>
-    </div>
-    <div class="top-actions">
-      <a class="nav-pill active" href="/">⚡ Live Python Демо</a>
-      <a class="nav-pill" id="nav-pres" href="PRESENTATION.html" style="display:none;">Презентація</a>
-      <a class="nav-pill" id="nav-doc" href="DOCUMENTATION.html" style="display:none;">Документація та 3D</a>
-    </div>
-  </div>
-
-  <div class="controls-bar">
-    <select id="sel-cohort"></select>
-    <select id="sel-mode">
-      <option value="blended">Змішаний прогноз (Повтори + Новинки)</option>
-      <option value="pure_unseen">Лише нові товари (Крос-продажі)</option>
-    </select>
-    <input type="text" id="inp-search" placeholder="Пошук компанії, ID, міста, товару або #номера кейсу..." />
-    <button class="btn" id="btn-prev" title="Попередній кейс">←</button>
-    <button class="btn" id="btn-next" title="Наступний кейс">→</button>
-    <button class="btn primary" id="btn-random">Випадковий кейс</button>
-    <button class="btn bench" id="btn-bench" title="Запустити 100 реальних прогнозів PyTorch на CPU">⚡ Бенчмарк (100 замовлень)</button>
-    <span class="pill mono" id="pool-counter">—</span>
-  </div>
-
-  <div class="bench-card" id="bench-card">
-    <div class="card-hdr">
-      <div class="card-title" style="color:var(--green);" id="bench-title">⚡ Результати живого бенчмарку PyTorch CPU (100 реальних замовлень по одному)</div>
-      <button class="btn" id="btn-bench-close" style="padding:4px 10px;font-size:12px;">Сховати</button>
-    </div>
-    <div class="bench-grid" id="bench-grid"></div>
-  </div>
-
-  <div id="unlearned-warn" style="display:none;background:var(--amber-bg);border:1.5px solid var(--amber-border);border-radius:12px;padding:11px 16px;font-size:13px;color:#92400e;font-weight:600;"></div>
-
-  <div class="case-kpi-strip">
-    <div class="kpi">
-      <div class="lbl" id="lbl-c-r10">Точність прогнозу (Recall@10)</div>
-      <div class="num green" id="c-r10">—</div>
-      <div class="sub" id="c-hits">—</div>
-    </div>
-    <div class="kpi">
-      <div class="lbl">Знайдено нових товарів у Топ-10</div>
-      <div class="num amber" id="c-new">—</div>
-      <div class="sub">Товари, які клієнт ніколи не купував раніше</div>
-    </div>
-    <div class="kpi">
-      <div class="lbl">Жива швидкість PyTorch (CPU)</div>
-      <div class="num" id="c-ms" style="font-size:22px;padding-top:3px;color:var(--primary);">—</div>
-      <div class="sub" id="c-date-sub">—</div>
-    </div>
-  </div>
-
-  <div class="explorer-grid">
-    <div class="card">
-      <div class="card-hdr">
-        <div class="card-title">Топ-10 рекомендацій нейромережі (живий розрахунок PyTorch)</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <span class="pill hit">✓ Вгадано (Повтор)</span>
-          <span class="pill newhit">★ Вгадано (Новий товар!)</span>
+    <div class="topbar-row">
+      <div>
+        <div class="brand-title">
+          <span>Прогнозування попиту та поповнення B2B</span>
+          <span class="sys-tag" id="live-badge">PYTORCH CPU</span>
         </div>
+        <div class="brand-sub" id="top-subtitle">Ініціалізація параметрів моделі...</div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Рекомендований продукт і причини</th>
-            <th>Фасування (SKU)</th>
-            <th>Оцінка</th>
-            <th>Факт</th>
-          </tr>
-        </thead>
-        <tbody id="pred-tbody"></tbody>
-      </table>
+      <div class="top-links">
+        <a class="doc-link" id="nav-pres" href="PRESENTATION.html" style="display:none;">Презентація</a>
+        <a class="doc-link" id="nav-doc" href="DOCUMENTATION.html" style="display:none;">Документація</a>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-live" type="button">Живий прогноз</button>
+      <button class="tab-btn" id="tab-hist" type="button">Перевірка на історії</button>
+    </div>
+  </div>
 
-      <div style="margin-top:6px;">
-        <div class="card-hdr" style="margin-bottom:8px;">
-          <div class="card-title">Що клієнт реально купив <span class="mono" id="gt-date"></span></div>
-          <span class="pill" id="gt-badge">—</span>
-        </div>
-        <div class="gt-list" id="gt-list"></div>
+  <!-- ================================================================== -->
+  <!-- PANE 1: LIVE INFERENCE                                             -->
+  <!-- ================================================================== -->
+  <div class="pane active" id="pane-live">
+    <div class="toolbar">
+      <div class="combo-wrap">
+        <input type="text" id="live-company-input" autocomplete="off" placeholder="Пошук компанії за назвою, ID, містом або галуззю..." />
+        <div class="combo-list" id="live-company-list"></div>
+      </div>
+      <div class="field-group">
+        <span class="field-lbl">Дата</span>
+        <input type="date" id="live-as-of" />
+      </div>
+      <select id="live-mode">
+        <option value="blended">Усі продукти (Повтори + Нові)</option>
+        <option value="repeat_only">Лише повторні</option>
+        <option value="pure_unseen">Лише нові (Крос-продаж)</option>
+        <option value="main_only">Основна голова</option>
+      </select>
+      <select id="live-sort">
+        <option value="1d">Сорт.: 1д (Сьогодні)</option>
+        <option value="1_7d">Сорт.: 1–7д</option>
+        <option value="8_16d">Сорт.: 8–16д</option>
+        <option value="17_30d">Сорт.: 17–30д</option>
+        <option value="31_60d">Сорт.: 31–60д</option>
+      </select>
+      <div class="seg-toggle" id="live-prob-toggle">
+        <button type="button" class="active" data-view="disjoint">По інтервалах</button>
+        <button type="button" data-view="cumulative">Накопичувально</button>
+      </div>
+      <button class="btn primary" id="btn-live-compute" type="button">Розрахувати</button>
+    </div>
+
+    <div class="notice info" id="live-single-horizon-note">
+      Завантажено одно-горизонтний чекпоїнт (прогноз на 1д). Майбутні інтервали 1–7д .. 31–60д відображаються як «—» до підключення багато-горизонтної моделі.
+    </div>
+
+    <div class="kpi-strip cols-6">
+      <div class="kpi" id="live-kpi-wait">
+        <div class="lbl">Цикл поповнення клієнта</div>
+        <div class="num" id="live-wait-main" style="font-size:17px;">—</div>
+        <div class="sub" id="live-wait-sub">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-0">Ймовірність 1д</div>
+        <div class="num" id="lh-val-0">—</div>
+        <div class="sub" id="lh-sub-0">Сьогодні (без зламів по днях тижня)</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-1">Інтервал 1–7д</div>
+        <div class="num" id="lh-val-1">—</div>
+        <div class="sub">Будь-яка покупка</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-2">Інтервал 8–16д</div>
+        <div class="num" id="lh-val-2">—</div>
+        <div class="sub">Будь-яка покупка</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-3">Інтервал 17–30д</div>
+        <div class="num" id="lh-val-3">—</div>
+        <div class="sub">Будь-яка покупка</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-4">Інтервал 31–60д</div>
+        <div class="num" id="lh-val-4">—</div>
+        <div class="sub" id="live-ms-sub">—</div>
       </div>
     </div>
 
-    <div style="display:flex;flex-direction:column;gap:16px;">
+    <div class="grid-main">
       <div class="card">
         <div class="card-hdr">
-          <div class="card-title">Профіль клієнта (строго до дати замовлення)</div>
-          <span class="pill" id="cust-cohort">—</span>
+          <div class="card-title">Прогноз ймовірностей по продуктах (Топ-20)</div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="tag mono" id="live-meta-tag">—</span>
+          </div>
         </div>
-        <div>
-          <div style="font-size:16px;font-weight:800;" id="cust-name">—</div>
-          <div style="font-size:12.5px;color:var(--muted);margin-top:2px;" id="cust-loc">—</div>
-        </div>
-        <div id="cust-desc" style="font-size:12.5px;color:var(--muted);background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:10px 12px;">—</div>
-        <div class="mini-stats">
-          <div class="mstat"><div class="k">Минулих замовлень</div><div class="v" id="st-ord">—</div></div>
-          <div class="mstat"><div class="k">Унікальних товарів</div><div class="v" id="st-bns">—</div></div>
-          <div class="mstat"><div class="k">Періодичність</div><div class="v" id="st-gap">—</div></div>
-          <div class="mstat"><div class="k">Днів з останнього</div><div class="v" id="st-last">—</div></div>
-          <div class="mstat"><div class="k">Передплата / готівка</div><div class="v" id="st-prep">—</div></div>
-          <div class="mstat"><div class="k">Відстрочка / простр.</div><div class="v" id="st-def">—</div></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-hdr">
-          <div class="card-title">Останні покупки клієнта (&lt; дати прогнозу)</div>
-          <span class="pill" id="hist-badge">—</span>
-        </div>
-        <div class="hist-scroll">
+        <div class="tbl-wrap">
           <table>
-            <thead><tr><th>Дата</th><th>Продукт</th><th>К-сть</th></tr></thead>
-            <tbody id="hist-tbody"></tbody>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Продукт і фактори</th>
+                <th>SKU</th>
+                <th>Очікування / Цикл</th>
+                <th class="num-col" id="th-h-0">1д</th>
+                <th class="num-col" id="th-h-1">1–7д</th>
+                <th class="num-col" id="th-h-2">8–16д</th>
+                <th class="num-col" id="th-h-3">17–30д</th>
+                <th class="num-col" id="th-h-4">31–60д</th>
+              </tr>
+            </thead>
+            <tbody id="live-pred-tbody"></tbody>
           </table>
+        </div>
+      </div>
+
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Профіль клієнта</div>
+            <span class="tag mono" id="live-cid-tag">—</span>
+          </div>
+          <div class="card-body">
+            <div>
+              <div style="font-size:14.5px;font-weight:700;" id="live-cust-name">—</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="live-cust-loc">—</div>
+            </div>
+            <div class="desc-box" id="live-cust-desc">—</div>
+            <div class="stat-grid">
+              <div class="stat-box"><div class="k">Замовлень до дати</div><div class="v" id="live-st-ord">—</div></div>
+              <div class="stat-box"><div class="k">Унікальних продуктів</div><div class="v" id="live-st-bns">—</div></div>
+              <div class="stat-box"><div class="k">Медіана циклу</div><div class="v" id="live-st-gap">—</div></div>
+              <div class="stat-box"><div class="k">Днів з останнього</div><div class="v" id="live-st-last">—</div></div>
+              <div class="stat-box"><div class="k">Передплата</div><div class="v" id="live-st-prep">—</div></div>
+              <div class="stat-box"><div class="k">Відстрочка / простр.</div><div class="v" id="live-st-def">—</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Історія покупок (&lt; дати розрахунку)</div>
+            <span class="tag mono" id="live-hist-badge">—</span>
+          </div>
+          <div class="hist-scroll">
+            <table>
+              <thead><tr><th>Дата</th><th>Продукт</th><th class="num-col">К-сть</th></tr></thead>
+              <tbody id="live-hist-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================== -->
+  <!-- PANE 2: HISTORICAL EVALUATION                                      -->
+  <!-- ================================================================== -->
+  <div class="pane" id="pane-hist">
+    <div class="toolbar">
+      <select id="sel-cohort"></select>
+      <select id="sel-mode">
+        <option value="blended">Усі продукти (Повтори + Нові)</option>
+        <option value="pure_unseen">Лише нові (Крос-продаж)</option>
+        <option value="repeat_only">Лише повторні</option>
+        <option value="main_only">Основна голова</option>
+      </select>
+      <input type="text" id="inp-search" style="flex:1;min-width:200px;" placeholder="Пошук компанії, ID, міста, товару або #номера..." />
+      <button class="btn" id="btn-prev" type="button">Попередній</button>
+      <button class="btn" id="btn-next" type="button">Наступний</button>
+      <button class="btn primary" id="btn-random" type="button">Випадковий</button>
+      <button class="btn" id="btn-bench" type="button">Бенчмарк (100)</button>
+      <span class="tag mono" id="pool-counter">—</span>
+    </div>
+
+    <div class="bench-card" id="bench-card">
+      <div class="card-hdr">
+        <div class="card-title" id="bench-title">Бенчмарк PyTorch CPU</div>
+        <button class="btn" id="btn-bench-close" type="button" style="height:26px;font-size:11.5px;">Закрити</button>
+      </div>
+      <div class="bench-grid" id="bench-grid"></div>
+    </div>
+
+    <div class="notice" id="unlearned-warn"></div>
+
+    <div class="kpi-strip cols-3">
+      <div class="kpi">
+        <div class="lbl" id="lbl-c-r10">Точність прогнозу (Recall@10)</div>
+        <div class="num" id="c-r10">—</div>
+        <div class="sub" id="c-hits">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Нові продукти у Топ-10</div>
+        <div class="num" id="c-new">—</div>
+        <div class="sub">Раніше не купувалися клієнтом</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Швидкість інференсу (CPU)</div>
+        <div class="num" id="c-ms">—</div>
+        <div class="sub" id="c-date-sub">—</div>
+      </div>
+    </div>
+
+    <div class="grid-main">
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Топ-10 рекомендацій на дату замовлення</div>
+            <div style="display:flex;gap:6px;">
+              <span class="tag ok">ЗБІГ · ПОВТОР</span>
+              <span class="tag warn">ЗБІГ · НОВИЙ</span>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Продукт і фактори</th>
+                  <th>SKU</th>
+                  <th>Цикл</th>
+                  <th class="num-col">Оцінка 1д</th>
+                  <th>Статус</th>
+                </tr>
+              </thead>
+              <tbody id="pred-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Фактичний кошик <span class="mono" id="gt-date"></span></div>
+            <span class="tag mono" id="gt-badge">—</span>
+          </div>
+          <div class="gt-list" id="gt-list"></div>
+        </div>
+      </div>
+
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Профіль клієнта (&lt; дати замовлення)</div>
+            <span class="tag" id="cust-cohort">—</span>
+          </div>
+          <div class="card-body">
+            <div>
+              <div style="font-size:14.5px;font-weight:700;" id="cust-name">—</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="cust-loc">—</div>
+            </div>
+            <div class="desc-box" id="cust-desc">—</div>
+            <div class="stat-grid">
+              <div class="stat-box"><div class="k">Минулих замовлень</div><div class="v" id="st-ord">—</div></div>
+              <div class="stat-box"><div class="k">Унікальних продуктів</div><div class="v" id="st-bns">—</div></div>
+              <div class="stat-box"><div class="k">Періодичність</div><div class="v" id="st-gap">—</div></div>
+              <div class="stat-box"><div class="k">Днів з останнього</div><div class="v" id="st-last">—</div></div>
+              <div class="stat-box"><div class="k">Передплата</div><div class="v" id="st-prep">—</div></div>
+              <div class="stat-box"><div class="k">Відстрочка / простр.</div><div class="v" id="st-def">—</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Попередні покупки (&lt; дати замовлення)</div>
+            <span class="tag mono" id="hist-badge">—</span>
+          </div>
+          <div class="hist-scroll">
+            <table>
+              <thead><tr><th>Дата</th><th>Продукт</th><th class="num-col">К-сть</th></tr></thead>
+              <tbody id="hist-tbody"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
@@ -1091,47 +2171,219 @@ LIVE_HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="footer">
     <div id="footer-left"></div>
-    <div id="footer-right">Кожен клік запускає реальний forward-pass нейромережі Wave2BE2ERanker у PyTorch на CPU.</div>
+    <div id="footer-right">Локальний PyTorch CPU інференс · Всі статистики обчислюються строго до дати прогнозу.</div>
   </div>
 </div>
 
 <script>
 let META = null;
+let activeTab = 'live';
+let liveProbView = 'disjoint';
+let liveLastPayload = null;
+let selectedCustomerId = null;
+let companyTimer = null;
 let matchedIds = [];
 let totalMatched = 0;
 let curPos = 0;
 let curCaseId = 0;
 let searchTimer = null;
+let histInitialized = false;
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const fmtPct = v => (v === null || v === undefined) ? '—' : `${(100 * v).toFixed(1)}%`;
+
+function waitTagHtml(w) {
+  if (!w) return '<span class="tag">—</span>';
+  const cls = w.status === 'due' ? 'ok' : (w.status === 'overdue' ? 'warn' : '');
+  const sub = w.expected_next_date
+    ? `<div class="wait-sub">Цикл ${w.expected_cycle_days}д · ${esc(w.expected_next_date)}</div>`
+    : (w.last_date ? `<div class="wait-sub">Ост.: ${esc(w.last_date)}</div>` : '');
+  return `<span class="tag ${cls}">${esc(w.label)}</span>${sub}`;
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('tab-live').classList.toggle('active', tab === 'live');
+  document.getElementById('tab-hist').classList.toggle('active', tab === 'hist');
+  document.getElementById('pane-live').classList.toggle('active', tab === 'live');
+  document.getElementById('pane-hist').classList.toggle('active', tab === 'hist');
+  if (tab === 'hist' && !histInitialized) {
+    histInitialized = true;
+    refreshPool(true);
+  }
+}
 
 async function init() {
   const res = await fetch('/api/meta');
   META = await res.json();
   if (META.has_presentation) document.getElementById('nav-pres').style.display = '';
   if (META.has_documentation) document.getElementById('nav-doc').style.display = '';
-  const nCases = META.num_cases.toLocaleString('uk-UA');
-  document.getElementById('live-badge').textContent = `⚡ LIVE PYTHON · PYTORCH ${META.runtime.torch} CPU · ${nCases} ЗАМОВЛЕНЬ`;
-  document.getElementById('top-subtitle').textContent =
-    `Реальний запуск ${META.arm} (Епоха ${META.epoch}) · ${META.date_range[0]} → ${META.date_range[1]} · ProductTower старт: ${META.product_tower_startup_ms} мс · ${META.num_formulations.toLocaleString('uk-UA')} продуктів`;
-  document.getElementById('footer-left').textContent =
-    `Реліз: ${META.reference_id} · PyTorch ${META.runtime.torch} · Python ${META.runtime.python} (${META.runtime.platform}, ${META.runtime.cpu_threads} потоків CPU)`;
 
+  const mhTag = META.has_multi_horizon ? '5-HORIZON (1Д..60Д)' : '1Д HEAD';
+  document.getElementById('live-badge').textContent = `PYTORCH ${META.runtime.torch} CPU · ${mhTag}`;
+  document.getElementById('top-subtitle').textContent =
+    `${META.arm} (Епоха ${META.epoch}) · ${META.num_formulations.toLocaleString('uk-UA')} продуктів · ` +
+    `${(META.total_companies || 0).toLocaleString('uk-UA')} компаній · ${META.num_candidate_features}D ознак · ProductTower ${META.product_tower_startup_ms} мс`;
+  document.getElementById('footer-left').textContent =
+    `Реліз: ${META.reference_id} · PyTorch ${META.runtime.torch} · Python ${META.runtime.python} (${META.runtime.platform}, ${META.runtime.cpu_threads} потоків)`;
+
+  document.getElementById('live-as-of').value = META.default_as_of_date || new Date().toISOString().slice(0, 10);
+  document.getElementById('live-single-horizon-note').style.display = META.has_multi_horizon ? 'none' : 'block';
+  if (!META.has_multi_horizon) {
+    const sortSel = document.getElementById('live-sort');
+    Array.from(sortSel.options).forEach(o => { if (o.value !== '1d') o.disabled = true; });
+  }
+
+  // Populate historical cohort filter
   const cc = META.cohort_counts;
   const opts = [
-    ['trained_cp', `Навчені клієнти й товари · тест (${cc.trained_cp.toLocaleString('uk-UA')})`],
-    ['unlearned', `Ненавчені клієнти або товари ⚠️ · тест (${cc.unlearned.toLocaleString('uk-UA')})`],
-    ['all', `Усі замовлення тесту (${cc.all.toLocaleString('uk-UA')})`],
-    ['first_observed', `Нові клієнти / холодний старт (${cc.first_observed.toLocaleString('uk-UA')})`],
-    ['has_new_ret', `Повернені клієнти з новинками (${cc.has_new_ret.toLocaleString('uk-UA')})`],
+    ['trained_cp', `Навчені клієнти й товари (${cc.trained_cp.toLocaleString('uk-UA')})`],
+    ['unlearned', `Нові клієнти або товари (${cc.unlearned.toLocaleString('uk-UA')})`],
+    ['all', `Усі історичні замовлення (${cc.all.toLocaleString('uk-UA')})`],
+    ['first_observed', `Перше замовлення (${cc.first_observed.toLocaleString('uk-UA')})`],
+    ['has_new_ret', `Повернені з новинками (${cc.has_new_ret.toLocaleString('uk-UA')})`],
   ];
   document.getElementById('sel-cohort').innerHTML = opts
     .filter(([k]) => (cc[k] || 0) > 0)
     .map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join('');
 
-  await refreshPool(true);
+  // Load initial top company for Live Inference
+  const compRes = await fetch('/api/companies?limit=25');
+  const compData = await compRes.json();
+  if (compData.companies && compData.companies.length) {
+    const first = compData.companies[0];
+    selectedCustomerId = first.customer_id;
+    document.getElementById('live-company-input').value = `${first.company_name} (${first.customer_id})`;
+    await runLiveCompute();
+  }
 }
 
+async function fetchCompanySuggestions(q) {
+  const res = await fetch(`/api/companies?q=${encodeURIComponent(q)}&limit=25`);
+  const d = await res.json();
+  const listEl = document.getElementById('live-company-list');
+  if (!d.companies || !d.companies.length) {
+    listEl.innerHTML = '<div class="combo-item"><span class="combo-meta">Компаній не знайдено</span></div>';
+    listEl.classList.add('open');
+    return;
+  }
+  listEl.innerHTML = d.companies.map(c => `
+    <div class="combo-item" data-cid="${esc(c.customer_id)}" data-label="${esc(c.company_name)} (${esc(c.customer_id)})">
+      <div>
+        <div class="combo-nm">${esc(c.company_name)}</div>
+        <div class="combo-meta">${esc(c.customer_id)} · ${esc(c.city)} · ${esc(c.industry)}</div>
+      </div>
+      <div class="combo-cnt">${c.total_orders} зам.</div>
+    </div>
+  `).join('');
+  listEl.classList.add('open');
+  listEl.querySelectorAll('.combo-item[data-cid]').forEach(el => {
+    el.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      selectedCustomerId = el.getAttribute('data-cid');
+      document.getElementById('live-company-input').value = el.getAttribute('data-label');
+      listEl.classList.remove('open');
+      runLiveCompute();
+    });
+  });
+}
+
+async function runLiveCompute() {
+  if (!selectedCustomerId) return;
+  const btn = document.getElementById('btn-live-compute');
+  btn.disabled = true;
+  btn.textContent = 'Розрахунок...';
+  try {
+    const asOf = document.getElementById('live-as-of').value;
+    const mode = document.getElementById('live-mode').value;
+    const sortBy = document.getElementById('live-sort').value;
+    const url = `/api/live_infer?customer_id=${encodeURIComponent(selectedCustomerId)}&as_of=${encodeURIComponent(asOf)}&mode=${encodeURIComponent(mode)}&sort_by=${encodeURIComponent(sortBy)}&top_k=20`;
+    const res = await fetch(url);
+    liveLastPayload = await res.json();
+    renderLiveResult(liveLastPayload);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Розрахувати';
+  }
+}
+
+function renderLiveResult(d) {
+  if (!d || d.error) return;
+  const isCum = liveProbView === 'cumulative';
+  const keys = isCum ? ['1d', '7d', '16d', '30d', '60d'] : ['1d', '1_7d', '8_16d', '17_30d', '31_60d'];
+  const lbls = isCum ? ['1д', '≤7д', '≤16д', '≤30д', '≤60д'] : ['1д', '1–7д', '8–16д', '17–30д', '31–60д'];
+  const kpiLbls = isCum
+    ? ['Ймовірність 1д', 'До 7д (накоп.)', 'До 16д (накоп.)', 'До 30д (накоп.)', 'До 60д (накоп.)']
+    : ['Ймовірність 1д', 'Інтервал 1–7д', 'Інтервал 8–16д', 'Інтервал 17–30д', 'Інтервал 31–60д'];
+
+  const cr = d.customer_readiness || {};
+  const w = cr.wait || {};
+  const waitCard = document.getElementById('live-kpi-wait');
+  waitCard.className = 'kpi' + (w.status === 'due' ? ' status-due' : (w.status === 'overdue' ? ' status-overdue' : ''));
+  document.getElementById('live-wait-main').textContent = w.label || '—';
+  document.getElementById('live-wait-sub').textContent = w.expected_next_date
+    ? `Ост.: ${w.last_date} · Цикл ${w.expected_cycle_days}д · Наст.: ${w.expected_next_date}`
+    : (w.last_date ? `Ост. замовлення: ${w.last_date}` : 'Немає попередніх замовлень до дати');
+
+  const rProbs = isCum ? (cr.probs_cumulative || {}) : (cr.probs_disjoint || {});
+  keys.forEach((k, idx) => {
+    document.getElementById(`lh-lbl-${idx}`).textContent = kpiLbls[idx];
+    document.getElementById(`lh-val-${idx}`).textContent = fmtPct(rProbs[k]);
+    const th = document.getElementById(`th-h-${idx}`);
+    th.textContent = lbls[idx];
+    const sortMap = ['1d', '1_7d', '8_16d', '17_30d', '31_60d'];
+    th.classList.toggle('sort-active', sortMap[idx] === d.sort_by);
+  });
+  document.getElementById('live-ms-sub').textContent = `PyTorch ${d.timings_ms.model.toFixed(1)} мс · усього ${d.timings_ms.total.toFixed(1)} мс`;
+  document.getElementById('live-meta-tag').textContent = `На дату ${d.as_of_date} · ${d.el.toLocaleString('uk-UA')} активних`;
+
+  document.getElementById('live-pred-tbody').innerHTML = (d.preds || []).map(p => {
+    const pMap = isCum ? p.probs_cumulative : p.probs_disjoint;
+    const drvs = (p.drivers || []).map(x => `<span class="drv">${esc(x)}</span>`).join('');
+    const typeTag = p.is_repeat ? '<span class="tag">ПОВТОР</span>' : '<span class="tag warn">НОВИЙ</span>';
+    const cells = keys.map((k, idx) => {
+      const v = pMap ? pMap[k] : null;
+      if (v === null || v === undefined) return '<td class="num-col prob-muted">—</td>';
+      const pct = Math.min(100, Math.round(100 * v));
+      const bar = idx === 0 ? `<div class="prob-bar"><div class="prob-fill" style="width:${pct}%"></div></div>` : '';
+      return `<td class="num-col prob-cell">${(100 * v).toFixed(1)}%${bar}</td>`;
+    }).join('');
+    return `<tr>
+      <td class="rank-col">${p.rank}</td>
+      <td>
+        <div class="prod-nm">${esc(p.bn)} ${typeTag}</div>
+        <div class="prod-sub">${esc(p.br)} · ${esc(p.cat)}</div>
+        ${drvs ? `<div class="drivers">${drvs}</div>` : ''}
+      </td>
+      <td class="mono" style="font-size:11.5px;">${esc(p.sku)}</td>
+      <td>${waitTagHtml(p.wait)}</td>
+      ${cells}
+    </tr>`;
+  }).join('');
+
+  const c = d.customer;
+  document.getElementById('live-cid-tag').textContent = c.cid;
+  document.getElementById('live-cust-name').textContent = c.nm;
+  document.getElementById('live-cust-loc').textContent = `${c.ct} (${c.rg}) · ${c.ind}`;
+  document.getElementById('live-cust-desc').textContent = c.desc || '—';
+  document.getElementById('live-st-ord').textContent = c.ord;
+  document.getElementById('live-st-bns').textContent = c.bns;
+  document.getElementById('live-st-gap').textContent = c.gap !== null ? `${c.gap}д` : '—';
+  document.getElementById('live-st-last').textContent = c.last !== null ? `${c.last}д` : '—';
+  document.getElementById('live-st-prep').textContent = `${c.prep}%`;
+  document.getElementById('live-st-def').textContent = `${c.def}д / ${c.ovd}%`;
+
+  document.getElementById('live-hist-badge').textContent = `${d.hist.length}`;
+  document.getElementById('live-hist-tbody').innerHTML = d.hist.length
+    ? d.hist.map(h => `<tr>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap;">${esc(h.dt)}<div style="color:var(--muted);font-size:10.5px;">-${h.ago}д</div></td>
+        <td><div style="font-weight:600;">${esc(h.bn)}</div><div style="color:var(--muted);font-size:11px;">${esc(h.br)}</div></td>
+        <td class="num-col">${h.q}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="3" style="color:var(--muted);padding:12px;">Немає покупок до обраної дати.</td></tr>';
+}
+
+/* Historical Evaluation Pane */
 async function refreshPool(pickRandom = false) {
   const cohort = document.getElementById('sel-cohort').value;
   const q = document.getElementById('inp-search').value.trim();
@@ -1160,14 +2412,14 @@ async function loadCase(caseId) {
 function renderCase(d, roundtripMs) {
   const isPure = d.mode === 'pure_unseen';
   document.getElementById('pool-counter').textContent =
-    `${(curPos + 1).toLocaleString('uk-UA')} / ${totalMatched.toLocaleString('uk-UA')} (Кейс #${d.id})`;
+    `${(curPos + 1).toLocaleString('uk-UA')} / ${totalMatched.toLocaleString('uk-UA')} (#${d.id})`;
 
   const warnEl = document.getElementById('unlearned-warn');
   if (d.tr_cp === 0) {
     const reasons = [];
-    if (d.tr_c === 0) reasons.push('клієнт не зустрічався в навчанні (< 2026-02-01)');
-    if (d.tr_p === 0) reasons.push('у кошику є новий товар, якого не було в навчанні');
-    warnEl.textContent = `⚠️ Увага (Варіант 2 впровадження): ${reasons.join(' та ')} — прогноз орієнтовний, рекомендовано перевірити вручну.`;
+    if (d.tr_c === 0) reasons.push('клієнт не зустрічався в навчанні');
+    if (d.tr_p === 0) reasons.push('у кошику є новий товар');
+    warnEl.textContent = `Примітка: ${reasons.join(' та ')} — орієнтовний режим холодного старту.`;
     warnEl.style.display = 'block';
   } else {
     warnEl.style.display = 'none';
@@ -1176,36 +2428,35 @@ function renderCase(d, roundtripMs) {
   const m = d.metrics;
   document.getElementById('lbl-c-r10').textContent = isPure ? 'Точність новинок (Cross-Sell@10)' : 'Точність прогнозу (Recall@10)';
   document.getElementById('c-r10').textContent = m.targets > 0 ? `${(100 * m.r10).toFixed(1)}%` : '—';
-  document.getElementById('c-hits').textContent = isPure
-    ? `${m.hits10} із ${m.targets} нових продуктів у Топ-10`
-    : `${m.hits10} із ${m.targets} куплених продуктів у Топ-10` + (m.unmodeled_count > 0 ? ` (+${m.unmodeled_count} поза 1 141)` : '');
+  document.getElementById('c-hits').textContent = `${m.hits10} із ${m.targets} у Топ-10` + (m.unmodeled_count > 0 ? ` (+${m.unmodeled_count} поза каталогом)` : '');
   document.getElementById('c-new').textContent = `${m.new_hits10} / ${m.new_targets}`;
 
   const tm = d.timings_ms;
   document.getElementById('c-ms').textContent = `${tm.model.toFixed(2)} мс`;
   document.getElementById('c-date-sub').textContent =
-    `Ознаки ${tm.feat.toFixed(2)} + Модель ${tm.model.toFixed(2)} + SKU ${tm.sku.toFixed(2)} = ${tm.total.toFixed(2)} мс · HTTP ${roundtripMs} мс · ${d.dt} (${d.el.toLocaleString('uk-UA')} товарів)`;
+    `Ознаки ${tm.feat.toFixed(2)} + Модель ${tm.model.toFixed(2)} + SKU ${tm.sku.toFixed(2)} = ${tm.total.toFixed(2)} мс · HTTP ${roundtripMs} мс · ${d.dt}`;
 
   document.getElementById('pred-tbody').innerHTML = d.preds.map(p => {
     const rowCls = p.is_new_hit ? 'row-newhit' : (p.is_hit ? 'row-hit' : '');
     const badge = p.is_new_hit
-      ? '<span class="pill newhit">★ Вгадано · Новий!</span>'
-      : (p.is_hit ? '<span class="pill hit">✓ Вгадано · Повтор</span>'
-        : (p.is_repeat ? '<span class="pill">Повтор</span>' : '<span class="pill newtag">Новий товар</span>'));
+      ? '<span class="tag warn">ЗБІГ · НОВИЙ</span>'
+      : (p.is_hit ? '<span class="tag ok">ЗБІГ · ПОВТОР</span>'
+        : (p.is_repeat ? '<span class="tag">ПОВТОР</span>' : '<span class="tag">НОВИЙ</span>'));
     const drvs = p.drivers.map(x => `<span class="drv">${esc(x)}</span>`).join('');
-    const skuMark = p.sku_hit ? ' <span style="color:var(--green);font-weight:800;">✓</span>' : '';
+    const skuMark = p.sku_hit ? ' <span class="tag ok" style="padding:0 4px;">SKU</span>' : '';
     const pct = Math.min(100, Math.round(100 * p.prob));
     return `<tr class="${rowCls}">
-      <td class="rank-col">#${p.rank}</td>
+      <td class="rank-col">${p.rank}</td>
       <td>
         <div class="prod-nm">${esc(p.bn)}</div>
         <div class="prod-sub">${esc(p.br)} · ${esc(p.cat)}</div>
         <div class="drivers">${drvs}</div>
       </td>
-      <td class="mono" style="font-size:11.5px;color:var(--text);">${esc(p.sku)}${skuMark}</td>
-      <td class="score-box">
-        <div class="mono" style="font-weight:800;font-size:12px;">${(100 * p.prob).toFixed(1)}%</div>
-        <div class="score-bar"><div class="score-fill" style="width:${pct}%"></div></div>
+      <td class="mono" style="font-size:11.5px;">${esc(p.sku)}${skuMark}</td>
+      <td>${waitTagHtml(p.wait)}</td>
+      <td class="num-col prob-cell">
+        ${(100 * p.prob).toFixed(1)}%
+        <div class="prob-bar"><div class="prob-fill" style="width:${pct}%"></div></div>
       </td>
       <td>${badge}</td>
     </tr>`;
@@ -1215,18 +2466,17 @@ function renderCase(d, roundtripMs) {
   document.getElementById('gt-badge').textContent = `${d.gt.length} товарів (${m.new_targets} нових)`;
   document.getElementById('gt-list').innerHTML = d.gt.map(g => {
     const cls = g.hit10 ? (g.is_new ? 'newhit' : 'hit') : '';
-    let rkTxt = g.rank !== null ? (g.hit10 ? `Місце #${g.rank} ✓` : `Місце #${g.rank}`)
-      : (!g.is_modeled ? 'Поза табл. 1 141' : (isPure && !g.is_new ? 'Приховано (Повтор)' : 'Недоступний на дату'));
-    const tag = g.is_new ? '<span class="pill newtag">Новий товар</span>' : '<span class="pill">Повтор</span>';
+    const rkTxt = g.rank !== null ? `#${g.rank}` : (!g.is_modeled ? 'Поза каталогом' : (isPure && !g.is_new ? 'Повтор' : 'Неактивний'));
+    const rkTag = g.hit10 ? (g.is_new ? 'warn' : 'ok') : '';
+    const typeTag = g.is_new ? '<span class="tag">НОВИЙ</span>' : '<span class="tag">ПОВТОР</span>';
     return `<div class="gt-row ${cls}">
       <div><div class="prod-nm">${esc(g.bn)}</div><div class="prod-sub">${esc(g.br)} · ${esc(g.cat)}</div></div>
-      <div style="display:flex;gap:6px;align-items:center;">${tag}<span class="pill mono ${cls}">${esc(rkTxt)}</span></div>
+      <div style="display:flex;gap:6px;align-items:center;">${typeTag}<span class="tag mono ${rkTag}">${esc(rkTxt)}</span></div>
     </div>`;
   }).join('');
 
   const c = d.customer;
-  document.getElementById('cust-cohort').className = 'pill ' + (d.fo ? 'cold' : 'ret');
-  document.getElementById('cust-cohort').textContent = d.fo ? 'Новий клієнт (0 покупок)' : 'Постійний клієнт';
+  document.getElementById('cust-cohort').textContent = d.fo ? 'Новий клієнт' : 'Постійний клієнт';
   document.getElementById('cust-name').textContent = c.nm;
   document.getElementById('cust-loc').textContent = `${c.ct} (${c.rg}) · ${c.ind} · ID: ${c.cid}`;
   document.getElementById('cust-desc').textContent = c.desc || '—';
@@ -1242,35 +2492,59 @@ function renderCase(d, roundtripMs) {
     ? d.hist.map(h => `<tr>
         <td class="mono" style="font-size:11.5px;white-space:nowrap;">${esc(h.dt)}<div style="color:var(--muted);font-size:10.5px;">-${h.ago}д</div></td>
         <td><div style="font-weight:600;">${esc(h.bn)}</div><div style="color:var(--muted);font-size:11px;">${esc(h.br)}</div></td>
-        <td class="mono">${h.q}</td>
+        <td class="num-col">${h.q}</td>
       </tr>`).join('')
-    : `<tr><td colspan="3" style="color:var(--muted);padding:14px;">Перше замовлення клієнта — історії покупок ще немає. Прогноз базується на галузі, регіоні, профілі компанії та попиті.</td></tr>`;
+    : '<tr><td colspan="3" style="color:var(--muted);padding:12px;">Перше замовлення — попередніх покупок немає.</td></tr>';
 }
 
 async function runBenchmark() {
   const btn = document.getElementById('btn-bench');
   const cohort = document.getElementById('sel-cohort').value;
   btn.disabled = true;
-  btn.textContent = '⏳ Виконую 100 замовлень...';
+  btn.textContent = 'Виконується...';
   try {
     const res = await fetch(`/api/benchmark?n=100&cohort=${encodeURIComponent(cohort)}`);
     const b = await res.json();
     const card = document.getElementById('bench-card');
     card.style.display = 'block';
     document.getElementById('bench-title').textContent =
-      `⚡ Живий бенчмарк PyTorch ${b.torch_version} CPU (${b.n_orders} реальних замовлень · ${b.cpu_threads} потоків · за ${b.wall_elapsed_ms} мс)`;
+      `Бенчмарк PyTorch ${b.torch_version} CPU (${b.n_orders} замовлень · ${b.cpu_threads} потоків · ${b.wall_elapsed_ms} мс)`;
     document.getElementById('bench-grid').innerHTML = `
-      <div class="bench-item"><div class="k">Медіана нейромережі</div><div class="v" style="color:var(--green);">${b.median_model_ms} мс</div><div class="s">P95: ${b.p95_model_ms} мс · 1 141 товар</div></div>
+      <div class="bench-item"><div class="k">Медіана моделі</div><div class="v">${b.median_model_ms} мс</div><div class="s">P95: ${b.p95_model_ms} мс</div></div>
       <div class="bench-item"><div class="k">Повний цикл (E2E)</div><div class="v">${b.median_total_ms} мс</div><div class="s">Ознаки + PyTorch + SKU</div></div>
-      <div class="bench-item"><div class="k">Пропускна здатність</div><div class="v" style="color:var(--primary);">${b.throughput_model_rps} /с</div><div class="s">E2E: ${b.throughput_e2e_rps} замовл./сек</div></div>
-      <div class="bench-item"><div class="k">Recall@10 на цих ${b.n_orders}</div><div class="v" style="color:var(--green);">${b.sample_recall_at_10}%</div><div class="s">NDCG@10: ${b.sample_ndcg_at_10}%</div></div>
-      <div class="bench-item"><div class="k">Нові товари у Топ-10</div><div class="v" style="color:var(--amber);">${b.sample_new_hits} / ${b.sample_new_targets}</div><div class="s">Реальний тест без GPU</div></div>
+      <div class="bench-item"><div class="k">Пропускна здатність</div><div class="v">${b.throughput_model_rps} /с</div><div class="s">E2E: ${b.throughput_e2e_rps} /с</div></div>
+      <div class="bench-item"><div class="k">Recall@10</div><div class="v">${b.sample_recall_at_10}%</div><div class="s">NDCG@10: ${b.sample_ndcg_at_10}%</div></div>
+      <div class="bench-item"><div class="k">Нові у Топ-10</div><div class="v">${b.sample_new_hits} / ${b.sample_new_targets}</div><div class="s">CPU без GPU</div></div>
     `;
   } finally {
     btn.disabled = false;
-    btn.textContent = '⚡ Бенчмарк (100 замовлень)';
+    btn.textContent = 'Бенчмарк (100)';
   }
 }
+
+document.getElementById('tab-live').addEventListener('click', () => switchTab('live'));
+document.getElementById('tab-hist').addEventListener('click', () => switchTab('hist'));
+
+const compInput = document.getElementById('live-company-input');
+const compList = document.getElementById('live-company-list');
+compInput.addEventListener('focus', () => fetchCompanySuggestions(compInput.value.replace(/\s*\([^)]*\)\s*$/, '').trim()));
+compInput.addEventListener('input', () => {
+  clearTimeout(companyTimer);
+  companyTimer = setTimeout(() => fetchCompanySuggestions(compInput.value.trim()), 140);
+});
+compInput.addEventListener('blur', () => setTimeout(() => compList.classList.remove('open'), 150));
+
+document.getElementById('btn-live-compute').addEventListener('click', runLiveCompute);
+document.getElementById('live-mode').addEventListener('change', runLiveCompute);
+document.getElementById('live-sort').addEventListener('change', runLiveCompute);
+document.getElementById('live-as-of').addEventListener('change', runLiveCompute);
+document.querySelectorAll('#live-prob-toggle button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    liveProbView = btn.getAttribute('data-view');
+    document.querySelectorAll('#live-prob-toggle button').forEach(b => b.classList.toggle('active', b === btn));
+    if (liveLastPayload) renderLiveResult(liveLastPayload);
+  });
+});
 
 document.getElementById('sel-cohort').addEventListener('change', () => refreshPool(true));
 document.getElementById('sel-mode').addEventListener('change', () => loadCase(curCaseId));
@@ -1345,6 +2619,26 @@ def create_live_server(engine: LiveTestInferenceEngine, docs_dir: Path, host: st
                 mp["has_presentation"] = (docs_root / "PRESENTATION.html").is_file()
                 mp["has_documentation"] = (docs_root / "DOCUMENTATION.html").is_file()
                 self._send_json(mp)
+                return
+            if path == "/api/companies":
+                qs = parse_qs(parsed.query)
+                q = qs.get("q", [""])[0]
+                limit = int(qs.get("limit", ["30"])[0])
+                self._send_json(engine.search_companies(query=q, limit=limit))
+                return
+            if path == "/api/live_infer":
+                qs = parse_qs(parsed.query)
+                cid = qs.get("customer_id", [""])[0].strip()
+                if not cid:
+                    self._send_json({"error": "Missing customer_id"}, status=400)
+                    return
+                as_of = qs.get("as_of", [None])[0] or None
+                mode = qs.get("mode", ["blended"])[0]
+                sort_by = qs.get("sort_by", ["1d"])[0]
+                top_k = int(qs.get("top_k", ["20"])[0])
+                self._send_json(
+                    engine.live_infer(cid, as_of_date=as_of, mode=mode, sort_by=sort_by, top_k=top_k)
+                )
                 return
             if path == "/api/search":
                 qs = parse_qs(parsed.query)

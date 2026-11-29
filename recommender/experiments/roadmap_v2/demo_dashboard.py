@@ -829,309 +829,499 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Stage 5 No-MLP Full-Pool UPS-CANR — Live Test-Case Demo</title>
+<title>B2B Product Demand &amp; Replenishment Engine</title>
 <style>
   :root {
     color-scheme: light;
-    --bg: #f4f7fb;
-    --panel: #ffffff;
-    --panel-2: #f8fafc;
-    --border: #e2e8f0;
-    --text: #0f172a;
-    --muted: #64748b;
-    --accent: #2563eb;
-    --accent-soft: rgba(37, 99, 235, 0.10);
-    --hit-bg: rgba(16, 185, 129, 0.12);
-    --hit-border: #10b981;
-    --hit-text: #059669;
-    --new-bg: rgba(245, 158, 11, 0.14);
-    --new-border: #f59e0b;
-    --new-text: #b45309;
-    --miss-bg: rgba(148, 163, 184, 0.10);
-    --radius: 10px;
+    --bg: #f7f8fa;
+    --surface: #ffffff;
+    --surface-sub: #f1f3f5;
+    --border: #d5dbe2;
+    --border-light: #e6eaef;
+    --text: #111827;
+    --text-2: #374151;
+    --muted: #6b7280;
+    --accent: #1e293b;
+    --accent-hover: #0f172a;
+    --ok-ink: #166534;
+    --ok-bg: #eef5f0;
+    --ok-bar: #15803d;
+    --warn-ink: #9a3412;
+    --warn-bg: #faf2ed;
+    --warn-bar: #b45309;
+    --neutral-bg: #f3f4f6;
+    --radius: 6px;
+    --radius-sm: 4px;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     background: var(--bg);
     color: var(--text);
     font-family: var(--sans);
-    font-size: 13.5px;
+    font-size: 13px;
     line-height: 1.45;
-    padding: 20px 24px 40px;
+    -webkit-font-smoothing: antialiased;
   }
-  .container { max-width: 1380px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-  .header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
-    background: linear-gradient(135deg, #ffffff 0%, #f8fafc 100%);
-    border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 20px;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-  }
-  .header h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
-  .header .sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
-  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  select, button, input.case-input {
-    font-family: var(--sans); font-size: 13px; border-radius: 8px;
-    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
-    padding: 8px 12px; cursor: pointer;
-  }
-  input.case-input {
-    width: 92px; font-family: var(--mono); cursor: text; padding: 8px 10px;
-  }
-  button.secondary { padding: 8px 11px; font-weight: 600; }
-  button.secondary:hover { border-color: var(--accent); }
-  button.primary {
-    background: var(--accent); border-color: #2563eb; color: #fff; font-weight: 600;
-    padding: 8px 16px; transition: opacity 0.15s;
-  }
-  button.primary:hover { opacity: 0.92; }
-  button.primary:disabled { opacity: 0.5; cursor: wait; }
+  .wrap { max-width: 1440px; margin: 0 auto; padding: 16px 20px 36px; display: flex; flex-direction: column; gap: 14px; }
 
-  .pipeline-strip {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px;
+  /* Header & Tabs */
+  .topbar {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 18px 0;
   }
-  .pipe-step {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  .topbar-row {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px;
+    padding-bottom: 12px;
+  }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: -0.015em; color: var(--text); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .sys-tag {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    padding: 2px 7px; border-radius: 3px; background: var(--surface-sub); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .brand-sub { font-size: 12px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .tabs { display: flex; gap: 20px; border-top: 1px solid var(--border-light); }
+  .tab-btn {
+    background: none; border: none; border-bottom: 2px solid transparent; padding: 10px 2px 9px;
+    font-family: var(--sans); font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer;
+    margin-bottom: -1px;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  /* Toolbar */
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 10px 14px;
+  }
+  .field-group { display: flex; align-items: center; gap: 6px; }
+  .field-lbl { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
+  select, input[type="text"], input[type="date"], input[type="number"], button.btn {
+    font-family: var(--sans); font-size: 12.5px; height: 32px;
+    border-radius: var(--radius-sm); border: 1px solid var(--border);
+    background: var(--surface); color: var(--text); padding: 0 10px;
+  }
+  select:focus, input:focus { outline: none; border-color: var(--accent); }
+  input[type="date"], input[type="number"] { font-family: var(--mono); font-size: 12px; }
+  input[type="number"] { width: 88px; }
+  button.btn { cursor: pointer; font-weight: 600; background: var(--surface); white-space: nowrap; }
+  button.btn:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-sub); }
+  button.btn:disabled { opacity: 0.5; cursor: wait; }
+  button.btn.primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+  button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+  .seg-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; height: 32px; }
+  .seg-toggle button {
+    border: none; background: var(--surface); color: var(--muted); font-family: var(--sans); font-size: 12px; font-weight: 600;
+    padding: 0 10px; cursor: pointer;
+  }
+  .seg-toggle button + button { border-left: 1px solid var(--border); }
+  .seg-toggle button.active { background: var(--accent); color: #ffffff; }
+
+  /* Company Autocomplete */
+  .combo-wrap { position: relative; min-width: 280px; flex: 1 1 280px; }
+  .combo-wrap input { width: 100%; }
+  .combo-list {
+    display: none; position: absolute; top: 35px; left: 0; right: 0; z-index: 40;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+    max-height: 300px; overflow-y: auto; box-shadow: 0 6px 18px rgba(17, 24, 39, 0.08);
+  }
+  .combo-list.open { display: block; }
+  .combo-item {
+    padding: 7px 10px; border-bottom: 1px solid var(--border-light); cursor: pointer;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  }
+  .combo-item:last-child { border-bottom: none; }
+  .combo-item:hover { background: var(--surface-sub); }
+  .combo-nm { font-weight: 600; color: var(--text); font-size: 12.5px; }
+  .combo-meta { font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .combo-cnt { font-family: var(--mono); font-size: 11px; color: var(--text-2); white-space: nowrap; }
+
+  .notice {
+    display: none; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: var(--radius-sm); padding: 9px 12px; font-size: 12px; color: var(--text-2);
+  }
+
+  /* KPI Strip */
+  .kpi-strip { display: grid; gap: 10px; }
+  .kpi-strip.cols-6 { grid-template-columns: 1.55fr repeat(5, 1fr); }
+  .kpi-strip.cols-4 { grid-template-columns: repeat(4, 1fr); }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 11px 14px;
   }
-  .pipe-step .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
-  .pipe-step .v { font-size: 14px; font-weight: 700; margin-top: 3px; font-family: var(--mono); }
-  .pipe-step .d { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .kpi .lbl { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+  .kpi .num { font-size: 20px; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; margin-top: 4px; color: var(--text); }
+  .kpi .sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi.status-due { border-left: 3px solid var(--ok-bar); }
+  .kpi.status-overdue { border-left: 3px solid var(--warn-bar); }
 
-  .metrics-bar {
-    display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px;
-  }
-  .metric-card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px;
-  }
-  .metric-card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .metric-card .val { font-size: 22px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
-  .metric-card .hint { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-  .val.good { color: var(--hit-text); }
-  .val.gold { color: var(--new-text); }
-
-  .main-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; align-items: start; }
+  /* Cards & Grid */
+  .grid-main { display: grid; grid-template-columns: 1.75fr 1fr; gap: 14px; align-items: start; }
+  .col-stack { display: flex; flex-direction: column; gap: 14px; }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    overflow: hidden;
   }
-  .card-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .card-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #334155; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
-    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
-    white-space: nowrap;
+  .card-hdr {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 14px; background: var(--surface-sub); border-bottom: 1px solid var(--border);
   }
-  .pill.hit { background: var(--hit-bg); border-color: var(--hit-border); color: var(--hit-text); }
-  .pill.newhit { background: var(--new-bg); border-color: var(--new-border); color: var(--new-text); }
-  .pill.cold { background: rgba(124, 58, 237, 0.12); border-color: #7c3aed; color: #6d28d9; }
-  .pill.ret { background: var(--accent-soft); border-color: #2563eb; color: #1d4ed8; }
-  .pill.newtag { background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.50); color: #b45309; }
+  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text); }
+  .card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
 
+  .tag {
+    display: inline-block; font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
+    padding: 2px 6px; border-radius: 3px; border: 1px solid var(--border);
+    background: var(--neutral-bg); color: var(--text-2); white-space: nowrap;
+  }
+  .tag.ok { background: var(--ok-bg); border-color: #c6dfc9; color: var(--ok-ink); }
+  .tag.warn { background: var(--warn-bg); border-color: #e9cfc0; color: var(--warn-ink); }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Tables */
+  .tbl-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
-    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
-    color: var(--muted); padding: 7px 8px; border-bottom: 1px solid var(--border);
+    text-align: left; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted); padding: 8px 10px; background: var(--surface-sub); border-bottom: 1px solid var(--border);
+    white-space: nowrap;
   }
-  td { padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-  tr.row-hit { background: var(--hit-bg); }
-  tr.row-hit td:first-child { border-left: 3px solid var(--hit-border); }
-  tr.row-newhit { background: var(--new-bg); }
-  tr.row-newhit td:first-child { border-left: 3px solid var(--new-border); }
-  .rank-num { font-family: var(--mono); font-weight: 700; font-size: 13px; width: 32px; }
-  .prod-name { font-weight: 600; color: var(--text); }
-  .prod-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  th.num-col, td.num-col { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  th.sort-active { color: var(--text); border-bottom: 2px solid var(--accent); }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--border-light); vertical-align: top; }
+  tbody tr:hover { background: #fafbfc; }
+  tbody tr:last-child td { border-bottom: none; }
+  tr.row-hit td:first-child { border-left: 3px solid var(--ok-bar); }
+  tr.row-newhit td:first-child { border-left: 3px solid var(--warn-bar); }
+
+  .rank-col { font-family: var(--mono); font-weight: 600; color: var(--muted); width: 34px; }
+  .prod-nm { font-weight: 600; color: var(--text); }
+  .prod-sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
   .drivers { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
   .drv {
-    font-size: 10.5px; font-family: var(--mono); padding: 1px 6px; border-radius: 4px;
-    background: var(--panel-2); border: 1px solid var(--border); color: #475569;
+    font-size: 10.5px; font-family: var(--mono); padding: 1px 5px; border-radius: 3px;
+    background: var(--surface-sub); border: 1px solid var(--border-light); color: var(--text-2);
   }
-  .prob-wrap { width: 88px; }
-  .prob-txt { font-family: var(--mono); font-size: 11.5px; font-weight: 600; }
-  .prob-bar { height: 5px; background: #e2e8f0; border-radius: 3px; overflow: hidden; margin-top: 3px; }
-  .prob-fill { height: 100%; background: var(--accent); border-radius: 3px; }
-  tr.row-hit .prob-fill { background: var(--hit-border); }
-  tr.row-newhit .prob-fill { background: var(--new-border); }
+  .prob-cell { font-weight: 600; color: var(--text); white-space: nowrap; }
+  .prob-muted { color: var(--muted); font-weight: 400; }
+  .prob-bar { height: 3px; width: 46px; background: var(--border-light); margin-left: auto; margin-top: 3px; }
+  .prob-fill { height: 100%; background: var(--accent); }
+  .wait-sub { font-size: 10.5px; color: var(--muted); font-family: var(--mono); margin-top: 2px; white-space: nowrap; }
 
-  .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .stat-box {
-    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px;
-  }
-  .stat-box .sk { font-size: 10.5px; color: var(--muted); }
-  .stat-box .sv { font-size: 14px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }
-  .desc-box {
-    font-size: 12px; color: var(--muted); background: var(--panel-2);
-    border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
-  }
-  .gt-list { display: flex; flex-direction: column; gap: 6px; }
-  .gt-item {
+  .gt-list { display: flex; flex-direction: column; }
+  .gt-row {
     display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2);
+    padding: 8px 14px; border-bottom: 1px solid var(--border-light);
   }
-  .gt-item.hit { background: var(--hit-bg); border-color: var(--hit-border); }
-  .gt-item.newhit { background: var(--new-bg); border-color: var(--new-border); }
+  .gt-row:last-child { border-bottom: none; }
+  .gt-row.hit { border-left: 3px solid var(--ok-bar); }
+  .gt-row.newhit { border-left: 3px solid var(--warn-bar); }
+
+  .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stat-box { background: var(--bg); border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 8px 10px; }
+  .stat-box .k { font-size: 10.5px; color: var(--muted); }
+  .stat-box .v { font-size: 13px; font-weight: 700; font-family: var(--mono); margin-top: 2px; color: var(--text); }
+  .desc-box {
+    font-size: 12px; color: var(--text-2); background: var(--bg);
+    border: 1px solid var(--border-light); border-radius: var(--radius-sm); padding: 8px 10px;
+  }
   .hist-scroll { max-height: 290px; overflow-y: auto; }
-  .session-bar {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
-    font-size: 12px; color: var(--muted); padding: 8px 14px;
-    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+
+  .pane { display: none; flex-direction: column; gap: 14px; }
+  .pane.active { display: flex; }
+
+  .footer {
+    display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; font-size: 11.5px;
+    color: var(--muted); padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
   }
-  .session-bar strong { color: var(--text); font-family: var(--mono); }
-  @media (max-width: 1020px) {
-    .main-grid, .pipeline-strip, .metrics-bar { grid-template-columns: 1fr; }
+  @media (max-width: 1100px) {
+    .grid-main, .kpi-strip.cols-6, .kpi-strip.cols-4 { grid-template-columns: 1fr; }
   }
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="header">
-    <div>
-      <h1 id="page-title">Live Product Recommendation Demo</h1>
-      <div class="sub" id="model-subtitle">Loading model metadata...</div>
+<div class="wrap">
+  <div class="topbar">
+    <div class="topbar-row">
+      <div>
+        <div class="brand-title">
+          <span id="page-title">B2B Product Demand &amp; Replenishment Engine</span>
+          <span class="sys-tag" id="sys-badge">LOADING</span>
+        </div>
+        <div class="brand-sub" id="model-subtitle">Initializing model configuration...</div>
+      </div>
     </div>
-    <div class="controls">
-      <select id="ranking-mode" title="Ranking head / calibration mode" style="display:none;"></select>
-      <select id="cohort-filter" title="Filter evaluation baskets">
-        <option value="any">Any Basket</option>
-        <option value="returning">Returning Customers</option>
-        <option value="first_observed">First-Observed (Cold-Start)</option>
-        <option value="has_new">Returning w/ True New Product</option>
-        <option value="multi_item">Multi-Product Baskets (≥2)</option>
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-live" type="button">Live Inference</button>
+      <button class="tab-btn" id="tab-hist" type="button">Historical Validation</button>
+    </div>
+  </div>
+
+  <!-- ================================================================== -->
+  <!-- PANE 1: LIVE INFERENCE                                             -->
+  <!-- ================================================================== -->
+  <div class="pane active" id="pane-live">
+    <div class="toolbar">
+      <div class="combo-wrap">
+        <input type="text" id="live-company-input" autocomplete="off" placeholder="Search company by name, ID, city, or industry..." />
+        <div class="combo-list" id="live-company-list"></div>
+      </div>
+      <div class="field-group">
+        <span class="field-lbl">As-of Date</span>
+        <input type="date" id="live-as-of" />
+      </div>
+      <select id="live-mode">
+        <option value="blended">All Products (Repeat + New)</option>
+        <option value="repeat_only">Repeat Products Only</option>
+        <option value="pure_unseen">New Products Only (Cross-Sell)</option>
+        <option value="main_only">Main Head Only</option>
       </select>
-      <input type="number" min="0" id="case-idx-input" class="case-input" placeholder="Case #" title="Jump to specific case index" />
-      <button class="secondary" id="btn-go" title="Load specific case index">Go</button>
-      <button class="primary" id="btn-random">🎲 Pick Random Case</button>
-    </div>
-  </div>
-
-  <div class="pipeline-strip">
-    <div class="pipe-step">
-      <div class="k">1. Strictly Causal Cutoff</div>
-      <div class="v" id="p-date">—</div>
-      <div class="d">Only orders &amp; settlements &lt; date</div>
-    </div>
-    <div class="pipe-step">
-      <div class="k" id="p-step2-title">2. Causal Features &amp; Sequence</div>
-      <div class="v" id="p-feat-ms">—</div>
-      <div class="d" id="p-step2-desc">—</div>
-    </div>
-    <div class="pipe-step">
-      <div class="k" id="p-step3-title">3. Full-Pool Neural Ranker</div>
-      <div class="v" id="p-inf-ms">—</div>
-      <div class="d" id="p-pool">—</div>
-    </div>
-    <div class="pipe-step">
-      <div class="k">4. Causal Pack-Size Resolver</div>
-      <div class="v" id="p-res-ms">—</div>
-      <div class="d">Maps Top-10 base_name → eligible SKU</div>
-    </div>
-  </div>
-
-  <div class="metrics-bar">
-    <div class="metric-card">
-      <div class="label" id="lbl-r10">Case Recall@10</div>
-      <div class="val good" id="m-r10">—</div>
-      <div class="hint" id="m-hits">—</div>
-    </div>
-    <div class="metric-card">
-      <div class="label" id="lbl-ndcg">Case NDCG@10</div>
-      <div class="val" id="m-ndcg">—</div>
-      <div class="hint" id="m-ndcg-hint">Position-weighted ranking quality</div>
-    </div>
-    <div class="metric-card">
-      <div class="label">True New Discoveries@10</div>
-      <div class="val gold" id="m-new">—</div>
-      <div class="hint">Never purchased before this date</div>
-    </div>
-    <div class="metric-card">
-      <div class="label">Customer Cohort</div>
-      <div class="val" id="m-cohort" style="font-size:16px;padding-top:4px;">—</div>
-      <div class="hint" id="m-prior-summary">—</div>
-    </div>
-    <div class="metric-card">
-      <div class="label">Session Avg (Sampled Cases)</div>
-      <div class="val" id="m-sess-r10">—</div>
-      <div class="hint" id="m-sess-cnt">0 test cases sampled</div>
-    </div>
-  </div>
-
-  <div class="main-grid">
-    <div class="card">
-      <div class="card-hdr">
-        <div class="card-title">Top-10 Model Predictions (Correct Hits Highlighted)</div>
-        <div style="display:flex;gap:6px;">
-          <span class="pill hit">✓ Repeat Hit</span>
-          <span class="pill newhit">★ New Discovery Hit</span>
-        </div>
+      <select id="live-sort">
+        <option value="1d">Sort: 1d (Today)</option>
+        <option value="1_7d">Sort: 1-7d</option>
+        <option value="8_16d">Sort: 8-16d</option>
+        <option value="17_30d">Sort: 17-30d</option>
+        <option value="31_60d">Sort: 31-60d</option>
+      </select>
+      <div class="seg-toggle" id="live-prob-toggle">
+        <button type="button" class="active" data-view="disjoint">Per-window</button>
+        <button type="button" data-view="cumulative">Cumulative</button>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Recommended Formulation (base_name) &amp; Signal Drivers</th>
-            <th>Resolved Pack SKU</th>
-            <th>Score</th>
-            <th>Outcome</th>
-          </tr>
-        </thead>
-        <tbody id="pred-tbody">
-          <tr><td colspan="5" style="color:var(--muted);padding:18px;">Loading first random held-out test case...</td></tr>
-        </tbody>
-      </table>
+      <button class="btn primary" id="btn-live-compute" type="button">Compute</button>
+    </div>
 
-      <div style="margin-top:6px;">
-        <div class="card-hdr" style="margin-bottom:8px;">
-          <div class="card-title">Actual Ground-Truth Basket Bought on <span id="gt-date">—</span></div>
-          <span class="pill" id="gt-count">—</span>
-        </div>
-        <div class="gt-list" id="gt-list"></div>
+    <div class="notice" id="live-single-horizon-note">
+      Single-horizon checkpoint loaded (1d head only). Future spans (1-7d through 31-60d) display as «—» until a multi-horizon checkpoint is loaded.
+    </div>
+
+    <div class="kpi-strip cols-6">
+      <div class="kpi" id="live-kpi-wait">
+        <div class="lbl">Customer Replenishment Status</div>
+        <div class="num" id="live-wait-main" style="font-size:17px;">—</div>
+        <div class="sub" id="live-wait-sub">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-0">Any-Buy 1d</div>
+        <div class="num" id="lh-val-0">—</div>
+        <div class="sub">Smooth continuous curve</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-1">Window 1-7d</div>
+        <div class="num" id="lh-val-1">—</div>
+        <div class="sub">Customer readiness</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-2">Window 8-16d</div>
+        <div class="num" id="lh-val-2">—</div>
+        <div class="sub">Customer readiness</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-3">Window 17-30d</div>
+        <div class="num" id="lh-val-3">—</div>
+        <div class="sub">Customer readiness</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lh-lbl-4">Window 31-60d</div>
+        <div class="num" id="lh-val-4">—</div>
+        <div class="sub" id="live-ms-sub">—</div>
       </div>
     </div>
 
-    <div style="display:flex;flex-direction:column;gap:16px;">
+    <div class="grid-main">
       <div class="card">
         <div class="card-hdr">
-          <div class="card-title">Customer Profile &amp; Strictly-Prior Causal Stats</div>
-          <span class="pill" id="cust-id-pill">—</span>
+          <div class="card-title">Product Purchase Probability Matrix (Top-20)</div>
+          <span class="tag mono" id="live-meta-tag">—</span>
         </div>
-        <div>
-          <div style="font-size:15px;font-weight:700;" id="cust-name">—</div>
-          <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="cust-loc">—</div>
-        </div>
-        <div class="desc-box" id="cust-desc">—</div>
-        <div class="drivers" id="cust-equip"></div>
-
-        <div class="stats-grid">
-          <div class="stat-box"><div class="sk">Prior Order Days</div><div class="sv" id="s-orders">—</div></div>
-          <div class="stat-box"><div class="sk">Distinct Formulations</div><div class="sv" id="s-bns">—</div></div>
-          <div class="stat-box"><div class="sk">Median Cadence</div><div class="sv" id="s-gap">—</div></div>
-          <div class="stat-box"><div class="sk">Days Since Last</div><div class="sv" id="s-last">—</div></div>
-          <div class="stat-box"><div class="sk">Prepaid / Cash</div><div class="sv" id="s-prep">—</div></div>
-          <div class="stat-box"><div class="sk">Avg Deferral / Overdue</div><div class="sv" id="s-fin">—</div></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-hdr">
-          <div class="card-title">Strictly-Prior Purchase History (&lt; Prediction Date)</div>
-          <span class="pill" id="hist-count">—</span>
-        </div>
-        <div class="hist-scroll">
+        <div class="tbl-wrap">
           <table>
             <thead>
-              <tr><th>Date</th><th>Formulation (base_name)</th><th>Qty</th></tr>
+              <tr>
+                <th>#</th>
+                <th>Product &amp; Drivers</th>
+                <th>Pack SKU</th>
+                <th>Wait / Cycle</th>
+                <th class="num-col" id="th-h-0">1d</th>
+                <th class="num-col" id="th-h-1">1-7d</th>
+                <th class="num-col" id="th-h-2">8-16d</th>
+                <th class="num-col" id="th-h-3">17-30d</th>
+                <th class="num-col" id="th-h-4">31-60d</th>
+              </tr>
             </thead>
-            <tbody id="hist-tbody"></tbody>
+            <tbody id="live-pred-tbody"></tbody>
           </table>
         </div>
       </div>
+
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Company Profile</div>
+            <span class="tag mono" id="live-cid-tag">—</span>
+          </div>
+          <div class="card-body">
+            <div>
+              <div style="font-size:14.5px;font-weight:700;" id="live-cust-name">—</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="live-cust-loc">—</div>
+            </div>
+            <div class="desc-box" id="live-cust-desc">—</div>
+            <div class="drivers" id="live-cust-equip"></div>
+            <div class="stat-grid">
+              <div class="stat-box"><div class="k">Prior Orders</div><div class="v" id="live-s-orders">—</div></div>
+              <div class="stat-box"><div class="k">Distinct Formulations</div><div class="v" id="live-s-bns">—</div></div>
+              <div class="stat-box"><div class="k">Median Cycle</div><div class="v" id="live-s-gap">—</div></div>
+              <div class="stat-box"><div class="k">Days Since Last</div><div class="v" id="live-s-last">—</div></div>
+              <div class="stat-box"><div class="k">Prepaid / Cash</div><div class="v" id="live-s-prep">—</div></div>
+              <div class="stat-box"><div class="k">Deferral / Overdue</div><div class="v" id="live-s-fin">—</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Purchase History (&lt; As-of Date)</div>
+            <span class="tag mono" id="live-hist-count">—</span>
+          </div>
+          <div class="hist-scroll">
+            <table>
+              <thead><tr><th>Date</th><th>Formulation</th><th class="num-col">Qty</th></tr></thead>
+              <tbody id="live-hist-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 
-  <div class="session-bar">
-    <div id="benchmark-footer">Validation benchmarks loading...</div>
-    <div>Zero future leakage: every feature, history token, rolling market count &amp; payment settlement is strictly <strong>&lt; prediction_date</strong>.</div>
+  <!-- ================================================================== -->
+  <!-- PANE 2: HISTORICAL VALIDATION                                      -->
+  <!-- ================================================================== -->
+  <div class="pane" id="pane-hist">
+    <div class="toolbar">
+      <select id="cohort-filter">
+        <option value="any">Any Basket</option>
+        <option value="returning">Returning Customers</option>
+        <option value="first_observed">First-Observed / Cold-Start</option>
+        <option value="has_new">Returning w/ True New Product</option>
+        <option value="multi_item">Multi-Product Baskets (&gt;=2)</option>
+      </select>
+      <select id="ranking-mode" style="display:none;"></select>
+      <div class="field-group">
+        <span class="field-lbl">Case #</span>
+        <input type="number" id="case-idx-input" min="0" placeholder="Index" />
+        <button class="btn" id="btn-go" type="button">Load</button>
+      </div>
+      <button class="btn primary" id="btn-random" type="button">Random Case</button>
+      <span class="tag mono" id="hist-timing-tag">—</span>
+    </div>
+
+    <div class="kpi-strip cols-4">
+      <div class="kpi">
+        <div class="lbl" id="lbl-r10">Case Recall@10</div>
+        <div class="num" id="m-r10">—</div>
+        <div class="sub" id="m-hits">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl" id="lbl-ndcg">Case NDCG@10</div>
+        <div class="num" id="m-ndcg">—</div>
+        <div class="sub" id="m-new-sub">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Customer Cohort</div>
+        <div class="num" id="m-cohort" style="font-size:15px;">—</div>
+        <div class="sub" id="m-prior-summary">—</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Session Running Recall@10</div>
+        <div class="num" id="m-sess-r10">—</div>
+        <div class="sub" id="m-sess-cnt">0 sampled</div>
+      </div>
+    </div>
+
+    <div class="grid-main">
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Top-10 Predictions on Order Date</div>
+            <div style="display:flex;gap:6px;">
+              <span class="tag ok">HIT · REPEAT</span>
+              <span class="tag warn">HIT · NEW</span>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Formulation &amp; Drivers</th>
+                  <th>Pack SKU</th>
+                  <th>Wait / Cycle</th>
+                  <th class="num-col">Prob 1d</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="pred-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Actual Ground-Truth Basket (<span class="mono" id="gt-date">—</span>)</div>
+            <span class="tag mono" id="gt-count">—</span>
+          </div>
+          <div class="gt-list" id="gt-list"></div>
+        </div>
+      </div>
+
+      <div class="col-stack">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Customer Profile (&lt; Order Date)</div>
+            <span class="tag mono" id="cust-id-pill">—</span>
+          </div>
+          <div class="card-body">
+            <div>
+              <div style="font-size:14.5px;font-weight:700;" id="cust-name">—</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="cust-loc">—</div>
+            </div>
+            <div class="desc-box" id="cust-desc">—</div>
+            <div class="drivers" id="cust-equip"></div>
+            <div class="stat-grid">
+              <div class="stat-box"><div class="k">Prior Order Days</div><div class="v" id="s-orders">—</div></div>
+              <div class="stat-box"><div class="k">Distinct Formulations</div><div class="v" id="s-bns">—</div></div>
+              <div class="stat-box"><div class="k">Median Cadence</div><div class="v" id="s-gap">—</div></div>
+              <div class="stat-box"><div class="k">Days Since Last</div><div class="v" id="s-last">—</div></div>
+              <div class="stat-box"><div class="k">Prepaid / Cash</div><div class="v" id="s-prep">—</div></div>
+              <div class="stat-box"><div class="k">Deferral / Overdue</div><div class="v" id="s-fin">—</div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Strictly-Prior History (&lt; Order Date)</div>
+            <span class="tag mono" id="hist-count">—</span>
+          </div>
+          <div class="hist-scroll">
+            <table>
+              <thead><tr><th>Date</th><th>Formulation</th><th class="num-col">Qty</th></tr></thead>
+              <tbody id="hist-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div id="benchmark-footer">Loading validation summary...</div>
+    <div>Strict temporal causality: all features, history tokens, and replenishment stats are computed strictly &lt; query date.</div>
   </div>
 </div>
 
@@ -1139,9 +1329,33 @@ HTML_PAGE = r"""<!DOCTYPE html>
 const session = { count: 0, sumR10: 0, sumNdcg: 0, hits: 0, targets: 0, newHits: 0, newTargets: 0 };
 let activeMeta = null;
 let currentCaseIdx = null;
+let liveProbView = 'disjoint';
+let liveLastPayload = null;
+let selectedCustomerId = null;
+let companyTimer = null;
+let histInitialized = false;
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const fmtPct = v => (v === null || v === undefined) ? '—' : `${(100 * v).toFixed(1)}%`;
+
+function waitTagHtml(w) {
+  if (!w) return '<span class="tag">—</span>';
+  const cls = w.status === 'due' ? 'ok' : (w.status === 'overdue' ? 'warn' : '');
+  const sub = w.expected_next_date
+    ? `<div class="wait-sub">Cycle ${w.expected_cycle_days}d · ${esc(w.expected_next_date)}</div>`
+    : (w.last_date ? `<div class="wait-sub">Last: ${esc(w.last_date)}</div>` : '');
+  return `<span class="tag ${cls}">${esc(w.label)}</span>${sub}`;
+}
+
+function switchTab(tab) {
+  document.getElementById('tab-live').classList.toggle('active', tab === 'live');
+  document.getElementById('tab-hist').classList.toggle('active', tab === 'hist');
+  document.getElementById('pane-live').classList.toggle('active', tab === 'live');
+  document.getElementById('pane-hist').classList.toggle('active', tab === 'hist');
+  if (tab === 'hist' && !histInitialized) {
+    histInitialized = true;
+    loadRandomCase();
+  }
 }
 
 function activeMode() {
@@ -1158,20 +1372,15 @@ async function loadMeta() {
     document.title = m.title;
     document.getElementById('page-title').textContent = m.title;
   }
-  const paramStr = m.per_request_params
-    ? `${(m.per_request_params/1e3).toFixed(0)}K per-req / ${(m.trainable_params/1e6).toFixed(2)}M total`
-    : `${(m.trainable_params/1e3).toFixed(0)}K params`;
-  const splitNote = m.split_window_note || `${m.test_date_range[0]} → ${m.test_date_range[1]}`;
-  document.getElementById('model-subtitle').textContent =
-    `Model: ${m.active_variant} (ep ${m.active_epoch}, ${paramStr}, ${m.device}) · ` +
-    `${m.num_base_names.toLocaleString()} canonical base_names · ${splitNote} (${m.test_baskets_total.toLocaleString()} baskets)`;
+  const mhTag = m.has_multi_horizon ? '5-HORIZON (1D..60D)' : '1D HEAD';
+  document.getElementById('sys-badge').textContent = `${String(m.device || 'CPU').toUpperCase()} · ${mhTag}`;
 
-  if (m.pipeline_labels) {
-    document.getElementById('p-step2-title').textContent = m.pipeline_labels.step2_title;
-    document.getElementById('p-step2-desc').textContent = m.pipeline_labels.step2_desc;
-    document.getElementById('p-step3-title').textContent = m.pipeline_labels.step3_title;
-    document.getElementById('p-pool').textContent = m.pipeline_labels.step3_desc;
-  }
+  const paramStr = m.per_request_params
+    ? `${(m.per_request_params / 1e3).toFixed(0)}K per-req / ${(m.trainable_params / 1e6).toFixed(2)}M total`
+    : `${(m.trainable_params / 1e3).toFixed(0)}K params`;
+  const splitNote = m.split_window_note || `${m.test_date_range[0]} to ${m.test_date_range[1]}`;
+  document.getElementById('model-subtitle').textContent =
+    `${m.active_variant} (ep ${m.active_epoch}, ${paramStr}) · ${m.num_base_names.toLocaleString()} formulations · ${splitNote}`;
 
   const modeSel = document.getElementById('ranking-mode');
   if (m.supports_ranking_modes && m.ranking_modes && m.ranking_modes.length) {
@@ -1187,34 +1396,181 @@ async function loadMeta() {
   sel.options[1].text = `Returning Customers (${m.filter_counts.returning.toLocaleString()})`;
   sel.options[2].text = `First-Observed / Cold-Start (${m.filter_counts.first_observed.toLocaleString()})`;
   sel.options[3].text = `Returning w/ True New Product (${m.filter_counts.has_new.toLocaleString()})`;
-  sel.options[4].text = `Multi-Product Baskets ≥2 (${m.filter_counts.multi_item.toLocaleString()})`;
-
+  sel.options[4].text = `Multi-Product Baskets >=2 (${m.filter_counts.multi_item.toLocaleString()})`;
   document.getElementById('case-idx-input').max = String(Math.max(0, m.test_baskets_total - 1));
 
   const vm = m.val_metrics || {};
   if (vm['bn_recall@10'] !== undefined) {
     const pureTxt = vm['pure_unseen_hits@10'] !== undefined
-      ? ` · <strong>Pure Unseen@10 ${vm['pure_unseen_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()} (${(100*vm['pure_unseen_recall@10']).toFixed(1)}%)</strong>`
+      ? ` · Pure Unseen@10 ${vm['pure_unseen_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()} (${(100 * vm['pure_unseen_recall@10']).toFixed(1)}%)`
       : '';
     const nValStr = m.model_family === 'v2_full' ? m.test_baskets_total.toLocaleString() : '6,480';
-    document.getElementById('benchmark-footer').innerHTML =
-      `Validation (${nValStr} baskets): <strong>Recall@10 ${(100*vm['bn_recall@10']).toFixed(2)}%</strong> · ` +
-      `<strong>NDCG@10 ${vm['bn_ndcg@10'].toFixed(5)}</strong> · ` +
-      `<strong>New@10 ${vm['true_new_bn_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()}</strong>${pureTxt}`;
+    document.getElementById('benchmark-footer').textContent =
+      `Validation (${nValStr} baskets): Recall@10 ${(100 * vm['bn_recall@10']).toFixed(2)}% · NDCG@10 ${vm['bn_ndcg@10'].toFixed(5)} · New@10 ${vm['true_new_bn_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()}${pureTxt}`;
+  }
+
+  if (m.supports_live_inference) {
+    document.getElementById('live-as-of').value = m.default_as_of_date || new Date().toISOString().slice(0, 10);
+    document.getElementById('live-single-horizon-note').style.display = m.has_multi_horizon ? 'none' : 'block';
+    if (!m.has_multi_horizon) {
+      Array.from(document.getElementById('live-sort').options).forEach(o => { if (o.value !== '1d') o.disabled = true; });
+    }
+    const compRes = await fetch('/api/companies?limit=25');
+    const compData = await compRes.json();
+    if (compData.companies && compData.companies.length) {
+      const first = compData.companies[0];
+      selectedCustomerId = first.customer_id;
+      document.getElementById('live-company-input').value = `${first.company_name} (${first.customer_id})`;
+      await runLiveCompute();
+    }
+  } else {
+    document.getElementById('tab-live').style.display = 'none';
+    switchTab('hist');
   }
 }
 
+async function fetchCompanySuggestions(q) {
+  const res = await fetch(`/api/companies?q=${encodeURIComponent(q)}&limit=25`);
+  const d = await res.json();
+  const listEl = document.getElementById('live-company-list');
+  if (!d.companies || !d.companies.length) {
+    listEl.innerHTML = '<div class="combo-item"><span class="combo-meta">No matching companies</span></div>';
+    listEl.classList.add('open');
+    return;
+  }
+  listEl.innerHTML = d.companies.map(c => `
+    <div class="combo-item" data-cid="${esc(c.customer_id)}" data-label="${esc(c.company_name)} (${esc(c.customer_id)})">
+      <div>
+        <div class="combo-nm">${esc(c.company_name)}</div>
+        <div class="combo-meta">${esc(c.customer_id)} · ${esc(c.city)} · ${esc(c.industry)}</div>
+      </div>
+      <div class="combo-cnt">${c.total_orders} ord</div>
+    </div>
+  `).join('');
+  listEl.classList.add('open');
+  listEl.querySelectorAll('.combo-item[data-cid]').forEach(el => {
+    el.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      selectedCustomerId = el.getAttribute('data-cid');
+      document.getElementById('live-company-input').value = el.getAttribute('data-label');
+      listEl.classList.remove('open');
+      runLiveCompute();
+    });
+  });
+}
+
+async function runLiveCompute() {
+  if (!selectedCustomerId) return;
+  const btn = document.getElementById('btn-live-compute');
+  btn.disabled = true;
+  btn.textContent = 'Computing...';
+  try {
+    const asOf = document.getElementById('live-as-of').value;
+    const mode = document.getElementById('live-mode').value;
+    const sortBy = document.getElementById('live-sort').value;
+    const url = `/api/live_infer?customer_id=${encodeURIComponent(selectedCustomerId)}&as_of=${encodeURIComponent(asOf)}&mode=${encodeURIComponent(mode)}&sort_by=${encodeURIComponent(sortBy)}&top_k=20`;
+    const res = await fetch(url);
+    liveLastPayload = await res.json();
+    renderLiveResult(liveLastPayload);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Compute';
+  }
+}
+
+function renderLiveResult(d) {
+  if (!d || d.error) return;
+  const isCum = liveProbView === 'cumulative';
+  const keys = isCum ? ['1d', '7d', '16d', '30d', '60d'] : ['1d', '1_7d', '8_16d', '17_30d', '31_60d'];
+  const lbls = isCum ? ['1d', '<=7d', '<=16d', '<=30d', '<=60d'] : ['1d', '1-7d', '8-16d', '17-30d', '31-60d'];
+  const kpiLbls = isCum
+    ? ['Any-Buy 1d', 'Within 7d', 'Within 16d', 'Within 30d', 'Within 60d']
+    : ['Any-Buy 1d', 'Window 1-7d', 'Window 8-16d', 'Window 17-30d', 'Window 31-60d'];
+  const sortMap = ['1d', '1_7d', '8_16d', '17_30d', '31_60d'];
+
+  const cr = d.customer_readiness || {};
+  const w = cr.wait || {};
+  const waitCard = document.getElementById('live-kpi-wait');
+  waitCard.className = 'kpi' + (w.status === 'due' ? ' status-due' : (w.status === 'overdue' ? ' status-overdue' : ''));
+  document.getElementById('live-wait-main').textContent = w.label || '—';
+  document.getElementById('live-wait-sub').textContent = w.expected_next_date
+    ? `Last: ${w.last_date} · Cycle ${w.expected_cycle_days}d · Next: ${w.expected_next_date}`
+    : (w.last_date ? `Last order: ${w.last_date}` : 'No prior orders before selected date');
+
+  const rProbs = isCum ? (cr.probs_cumulative || {}) : (cr.probs_disjoint || {});
+  keys.forEach((k, idx) => {
+    document.getElementById(`lh-lbl-${idx}`).textContent = kpiLbls[idx];
+    document.getElementById(`lh-val-${idx}`).textContent = fmtPct(rProbs[k]);
+    const th = document.getElementById(`th-h-${idx}`);
+    th.textContent = lbls[idx];
+    th.classList.toggle('sort-active', sortMap[idx] === d.sort_by);
+  });
+  document.getElementById('live-ms-sub').textContent =
+    `Model ${d.timings_ms.fullpool_ups_canr.toFixed(1)} ms · Total ${d.timings_ms.total.toFixed(1)} ms`;
+  document.getElementById('live-meta-tag').textContent =
+    `As-of ${d.as_of_date} · ${d.eligible_formulations.toLocaleString()} active`;
+
+  document.getElementById('live-pred-tbody').innerHTML = (d.predictions || []).map(p => {
+    const pMap = isCum ? p.probs_cumulative : p.probs_disjoint;
+    const drvs = (p.drivers || []).map(x => `<span class="drv">${esc(x)}</span>`).join('');
+    const typeTag = p.is_repeat_candidate ? '<span class="tag">REPEAT</span>' : '<span class="tag warn">NEW</span>';
+    const cells = keys.map((k, idx) => {
+      const v = pMap ? pMap[k] : null;
+      if (v === null || v === undefined) return '<td class="num-col prob-muted">—</td>';
+      const pct = Math.min(100, Math.round(100 * v));
+      const bar = idx === 0 ? `<div class="prob-bar"><div class="prob-fill" style="width:${pct}%"></div></div>` : '';
+      return `<td class="num-col prob-cell">${(100 * v).toFixed(1)}%${bar}</td>`;
+    }).join('');
+    return `<tr>
+      <td class="rank-col">${p.rank}</td>
+      <td>
+        <div class="prod-nm">${esc(p.base_name)} ${typeTag}</div>
+        <div class="prod-sub">${esc(p.brand)} · ${esc(p.category)}</div>
+        ${drvs ? `<div class="drivers">${drvs}</div>` : ''}
+      </td>
+      <td class="mono" style="font-size:11.5px;">${esc(p.resolved_sku)}</td>
+      <td>${waitTagHtml(p.wait)}</td>
+      ${cells}
+    </tr>`;
+  }).join('');
+
+  const c = d.customer;
+  document.getElementById('live-cid-tag').textContent = c.customer_id;
+  document.getElementById('live-cust-name').textContent = c.company_name;
+  document.getElementById('live-cust-loc').textContent = `${c.city} (${c.region}) · ${c.industry} · Branch: ${c.sales_branch}`;
+  document.getElementById('live-cust-desc').textContent = c.description_snippet;
+  document.getElementById('live-cust-equip').innerHTML = (c.equipment_domains && c.equipment_domains.length)
+    ? c.equipment_domains.map(e => `<span class="drv">equip:${esc(e)}</span>`).join('')
+    : '<span class="drv">No parsed equipment tags</span>';
+  document.getElementById('live-s-orders').textContent = c.prior_order_days;
+  document.getElementById('live-s-bns').textContent = c.prior_distinct_formulations;
+  document.getElementById('live-s-gap').textContent = c.median_order_gap_days !== null ? `${c.median_order_gap_days}d` : '—';
+  document.getElementById('live-s-last').textContent = c.days_since_last_order !== null ? `${c.days_since_last_order}d` : 'Cold';
+  document.getElementById('live-s-prep').textContent = `${c.financial.prepaid_or_cash_pct}%`;
+  document.getElementById('live-s-fin').textContent = `${c.financial.avg_deferral_days}d / ${c.financial.overdue_unpaid_pct}%`;
+
+  document.getElementById('live-hist-count').textContent = `${d.prior_history.length} recent`;
+  document.getElementById('live-hist-tbody').innerHTML = d.prior_history.length
+    ? d.prior_history.map(h => `<tr>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap;">${esc(h.date)}<div style="color:var(--muted);font-size:10.5px;">-${h.days_ago}d</div></td>
+        <td><div style="font-weight:600;">${esc(h.base_name)}</div><div style="color:var(--muted);font-size:11px;">${esc(h.brand)} · ${esc(h.category)}</div></td>
+        <td class="num-col">${h.quantity}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="3" style="color:var(--muted);padding:12px;">No prior orders before selected date.</td></tr>';
+}
+
+/* Historical Validation Pane */
 async function fetchCase(url, { countSession = true } = {}) {
   const btn = document.getElementById('btn-random');
   btn.disabled = true;
-  btn.textContent = 'Computing live...';
+  btn.textContent = 'Computing...';
   try {
     const res = await fetch(url);
     const d = await res.json();
     renderCase(d, { countSession });
   } finally {
     btn.disabled = false;
-    btn.textContent = '🎲 Pick Random Case';
+    btn.textContent = 'Random Case';
   }
 }
 
@@ -1244,32 +1600,21 @@ function renderCase(d, { countSession = true } = {}) {
     session.newTargets += d.case_metrics.total_new_targets;
   }
 
-  document.getElementById('p-date').textContent = `${d.prediction_date} (Case #${d.case_idx})`;
-  document.getElementById('p-feat-ms').textContent = `${d.timings_ms.features_and_sequence.toFixed(2)} ms`;
-  document.getElementById('p-inf-ms').textContent = `${d.timings_ms.fullpool_ups_canr.toFixed(2)} ms`;
-  const abNote = (d.affine_blend && d.ranking_mode === 'blended')
-    ? ` · OOF a=${d.affine_blend.a}, b=${d.affine_blend.b}`
-    : (isPureUnseen ? ' · Pure Unseen (repeats masked)' : (d.ranking_mode === 'main_only' ? ' · Main Head only' : ''));
-  document.getElementById('p-pool').textContent =
-    `${d.eligible_formulations.toLocaleString()} eligible / ${d.total_formulations.toLocaleString()} formulations${abNote}`;
-  document.getElementById('p-res-ms').textContent = `${d.timings_ms.pack_resolution.toFixed(2)} ms`;
+  document.getElementById('hist-timing-tag').textContent =
+    `${d.prediction_date} · #${d.case_idx} · Model ${d.timings_ms.fullpool_ups_canr.toFixed(1)} ms`;
 
   const cm = d.case_metrics;
   document.getElementById('lbl-r10').textContent = isPureUnseen ? 'Pure Unseen Recall@10' : 'Case Recall@10';
   document.getElementById('lbl-ndcg').textContent = isPureUnseen ? 'Pure Unseen NDCG@10' : 'Case NDCG@10';
   document.getElementById('m-r10').textContent = cm.total_targets > 0 ? `${(100 * cm.recall_at_10).toFixed(1)}%` : 'N/A';
-  document.getElementById('m-hits').textContent = isPureUnseen
-    ? `${cm.hits_at_10} of ${cm.total_targets} truly new formulations in Top-10`
-    : `${cm.hits_at_10} of ${cm.total_targets} bought formulations in Top-10`;
+  document.getElementById('m-hits').textContent = `${cm.hits_at_10} of ${cm.total_targets} bought formulations in Top-10`;
   document.getElementById('m-ndcg').textContent = cm.total_targets > 0 ? cm.ndcg_at_10.toFixed(3) : 'N/A';
-  document.getElementById('m-new').textContent = `${cm.new_hits_at_10} / ${cm.total_new_targets}`;
+  document.getElementById('m-new-sub').textContent = `New hits@10: ${cm.new_hits_at_10} / ${cm.total_new_targets}`;
 
   const c = d.customer;
-  document.getElementById('m-cohort').innerHTML = c.is_first_observed
-    ? '<span class="pill cold">First-Observed (Cold-Start)</span>'
-    : '<span class="pill ret">Returning Customer</span>';
+  document.getElementById('m-cohort').textContent = c.is_first_observed ? 'First-Observed' : 'Returning';
   document.getElementById('m-prior-summary').textContent = c.is_first_observed
-    ? '0 prior purchases — profile & market only'
+    ? '0 prior orders — profile & market signals'
     : `${c.prior_order_days} prior orders · ${c.prior_distinct_formulations} formulations`;
 
   document.getElementById('m-sess-r10').textContent = session.count > 0
@@ -1278,61 +1623,58 @@ function renderCase(d, { countSession = true } = {}) {
   document.getElementById('m-sess-cnt').textContent =
     `${session.count} sampled · ${session.hits}/${session.targets} hits · ${session.newHits}/${session.newTargets} new`;
 
-  // Top-10 table
-  const tbody = document.getElementById('pred-tbody');
-  tbody.innerHTML = d.predictions_top10.map(p => {
+  document.getElementById('pred-tbody').innerHTML = d.predictions_top10.map(p => {
     const cls = p.is_new_hit ? 'row-newhit' : (p.is_hit ? 'row-hit' : '');
     const badge = p.is_new_hit
-      ? '<span class="pill newhit">★ HIT · NEW</span>'
+      ? '<span class="tag warn">HIT · NEW</span>'
       : (p.is_hit
-          ? '<span class="pill hit">✓ HIT · Repeat</span>'
-          : (p.is_repeat_candidate ? '<span class="pill">Repeat</span>' : '<span class="pill newtag">New Candidate</span>'));
-    const drvHtml = p.drivers.map(x => `<span class="drv">${esc(x)}</span>`).join('');
-    const skuMark = p.resolved_sku_hit ? ' <span style="color:var(--hit-text);font-weight:700;">✓</span>' : '';
+          ? '<span class="tag ok">HIT · REPEAT</span>'
+          : (p.is_repeat_candidate ? '<span class="tag">REPEAT</span>' : '<span class="tag">NEW</span>'));
+    const drvHtml = (p.drivers || []).map(x => `<span class="drv">${esc(x)}</span>`).join('');
+    const skuMark = p.resolved_sku_hit ? ' <span class="tag ok" style="padding:0 4px;">SKU</span>' : '';
+    const pct = Math.min(100, Math.round(100 * p.probability));
     return `<tr class="${cls}">
-      <td class="rank-num">#${p.rank}</td>
+      <td class="rank-col">${p.rank}</td>
       <td>
-        <div class="prod-name">${esc(p.base_name)}</div>
-        <div class="prod-meta">${esc(p.brand)} · ${esc(p.category)}</div>
+        <div class="prod-nm">${esc(p.base_name)}</div>
+        <div class="prod-sub">${esc(p.brand)} · ${esc(p.category)}</div>
         <div class="drivers">${drvHtml}</div>
       </td>
-      <td style="font-family:var(--mono);font-size:11.5px;color:#cbd5e1;">${esc(p.resolved_sku)}${skuMark}</td>
-      <td class="prob-wrap">
-        <div class="prob-txt">${(100*p.probability).toFixed(1)}%</div>
-        <div class="prob-bar"><div class="prob-fill" style="width:${Math.min(100, Math.round(100*p.probability))}%"></div></div>
+      <td class="mono" style="font-size:11.5px;">${esc(p.resolved_sku)}${skuMark}</td>
+      <td>${waitTagHtml(p.wait)}</td>
+      <td class="num-col prob-cell">
+        ${(100 * p.probability).toFixed(1)}%
+        <div class="prob-bar"><div class="prob-fill" style="width:${pct}%"></div></div>
       </td>
       <td>${badge}</td>
     </tr>`;
   }).join('');
 
-  // Ground truth basket
   const basketTotal = cm.basket_total_targets !== undefined ? cm.basket_total_targets : cm.total_targets;
   document.getElementById('gt-date').textContent = d.prediction_date;
   document.getElementById('gt-count').textContent = `${basketTotal} formulations (${cm.total_new_targets} new)`;
   document.getElementById('gt-list').innerHTML = d.ground_truth_basket.map(g => {
     const cls = g.hit_top10 ? (g.is_new ? 'newhit' : 'hit') : '';
     const rkTxt = g.predicted_rank !== null
-      ? (g.hit_top10 ? `Rank #${g.predicted_rank} ✓` : `Rank #${g.predicted_rank}`)
-      : (isPureUnseen && !g.is_new
-          ? 'Masked (Repeat)'
-          : (g.is_modeled ? 'Ineligible on date' : 'Outside modeled catalogue'));
-    const tag = g.is_new ? '<span class="pill newtag">Truly New</span>' : '<span class="pill">Repeat</span>';
-    return `<div class="gt-item ${cls}">
+      ? `#${g.predicted_rank}`
+      : (isPureUnseen && !g.is_new ? 'Masked' : (g.is_modeled ? 'Ineligible' : 'Unmodeled'));
+    const rkTag = g.hit_top10 ? (g.is_new ? 'warn' : 'ok') : '';
+    const typeTag = g.is_new ? '<span class="tag">NEW</span>' : '<span class="tag">REPEAT</span>';
+    return `<div class="gt-row ${cls}">
       <div>
-        <div class="prod-name">${esc(g.base_name)}</div>
-        <div class="prod-meta">${esc(g.brand)} · ${esc(g.category)}</div>
+        <div class="prod-nm">${esc(g.base_name)}</div>
+        <div class="prod-sub">${esc(g.brand)} · ${esc(g.category)}</div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
-        ${tag}
-        <span class="pill ${g.hit_top10 ? (g.is_new ? 'newhit' : 'hit') : ''}" style="font-family:var(--mono);">${esc(rkTxt)}</span>
+        ${typeTag}
+        <span class="tag mono ${rkTag}">${esc(rkTxt)}</span>
       </div>
     </div>`;
   }).join('');
 
-  // Customer panel
   document.getElementById('cust-id-pill').textContent = c.customer_id;
   document.getElementById('cust-name').textContent = c.company_name;
-  document.getElementById('cust-loc').textContent = `${c.city} (${c.region}) · Industry: ${c.industry} · Branch: ${c.sales_branch}`;
+  document.getElementById('cust-loc').textContent = `${c.city} (${c.region}) · ${c.industry} · Branch: ${c.sales_branch}`;
   document.getElementById('cust-desc').textContent = c.description_snippet;
   document.getElementById('cust-equip').innerHTML = c.equipment_domains.length
     ? c.equipment_domains.map(e => `<span class="drv">equip:${esc(e)}</span>`).join('')
@@ -1345,20 +1687,41 @@ function renderCase(d, { countSession = true } = {}) {
   document.getElementById('s-prep').textContent = `${c.financial.prepaid_or_cash_pct}%`;
   document.getElementById('s-fin').textContent = `${c.financial.avg_deferral_days}d / ${c.financial.overdue_unpaid_pct}%`;
 
-  // Prior history table
   document.getElementById('hist-count').textContent =
-    c.is_first_observed ? '0 prior orders' : `Showing ${d.prior_history.length} of ${c.prior_line_items} prior lines`;
+    c.is_first_observed ? '0 prior orders' : `${d.prior_history.length} of ${c.prior_line_items}`;
   const hbody = document.getElementById('hist-tbody');
-  if (!d.prior_history.length) {
-    hbody.innerHTML = '<tr><td colspan="3" style="color:var(--muted);padding:14px;">First observed order — zero prior purchase history. Predictions come from company profile, industry/regional affinity, equipment match &amp; rolling market signals.</td></tr>';
-  } else {
-    hbody.innerHTML = d.prior_history.map(h => `<tr>
-      <td style="font-family:var(--mono);font-size:11.5px;white-space:nowrap;">${esc(h.date)}<div style="color:var(--muted);font-size:10.5px;">-${h.days_ago}d</div></td>
-      <td><div style="font-weight:600;">${esc(h.base_name)}</div><div style="color:var(--muted);font-size:11px;">${esc(h.brand)} · ${esc(h.category)}</div></td>
-      <td style="font-family:var(--mono);">${h.quantity}</td>
-    </tr>`).join('');
-  }
+  hbody.innerHTML = d.prior_history.length
+    ? d.prior_history.map(h => `<tr>
+        <td class="mono" style="font-size:11.5px;white-space:nowrap;">${esc(h.date)}<div style="color:var(--muted);font-size:10.5px;">-${h.days_ago}d</div></td>
+        <td><div style="font-weight:600;">${esc(h.base_name)}</div><div style="color:var(--muted);font-size:11px;">${esc(h.brand)} · ${esc(h.category)}</div></td>
+        <td class="num-col">${h.quantity}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="3" style="color:var(--muted);padding:12px;">First observed order — zero prior history.</td></tr>';
 }
+
+document.getElementById('tab-live').addEventListener('click', () => switchTab('live'));
+document.getElementById('tab-hist').addEventListener('click', () => switchTab('hist'));
+
+const compInput = document.getElementById('live-company-input');
+const compList = document.getElementById('live-company-list');
+compInput.addEventListener('focus', () => fetchCompanySuggestions(compInput.value.replace(/\s*\([^)]*\)\s*$/, '').trim()));
+compInput.addEventListener('input', () => {
+  clearTimeout(companyTimer);
+  companyTimer = setTimeout(() => fetchCompanySuggestions(compInput.value.trim()), 140);
+});
+compInput.addEventListener('blur', () => setTimeout(() => compList.classList.remove('open'), 150));
+
+document.getElementById('btn-live-compute').addEventListener('click', runLiveCompute);
+document.getElementById('live-mode').addEventListener('change', runLiveCompute);
+document.getElementById('live-sort').addEventListener('change', runLiveCompute);
+document.getElementById('live-as-of').addEventListener('change', runLiveCompute);
+document.querySelectorAll('#live-prob-toggle button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    liveProbView = btn.getAttribute('data-view');
+    document.querySelectorAll('#live-prob-toggle button').forEach(b => b.classList.toggle('active', b === btn));
+    if (liveLastPayload) renderLiveResult(liveLastPayload);
+  });
+});
 
 document.getElementById('btn-random').addEventListener('click', loadRandomCase);
 document.getElementById('cohort-filter').addEventListener('change', loadRandomCase);
@@ -1380,7 +1743,7 @@ document.getElementById('case-idx-input').addEventListener('keydown', (ev) => {
   }
 });
 
-loadMeta().then(loadRandomCase);
+loadMeta();
 </script>
 </body>
 </html>
@@ -1396,6 +1759,7 @@ def create_server(engine: Any, host: str, port: int) -> ThreadingHTTPServer:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1406,10 +1770,35 @@ def create_server(engine: Any, host: str, port: int) -> ThreadingHTTPServer:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
             elif parsed.path == "/api/meta":
                 self._send_json(engine.metadata_payload())
+            elif parsed.path == "/api/companies":
+                if not hasattr(engine, "search_companies"):
+                    self._send_json({"error": "Live company search is not supported by this engine"}, status=501)
+                    return
+                qs = parse_qs(parsed.query)
+                q = qs.get("q", [""])[0]
+                limit = int(qs.get("limit", ["30"])[0])
+                self._send_json(engine.search_companies(query=q, limit=limit))
+            elif parsed.path == "/api/live_infer":
+                if not hasattr(engine, "live_infer"):
+                    self._send_json({"error": "Live inference is not supported by this engine"}, status=501)
+                    return
+                qs = parse_qs(parsed.query)
+                cid = qs.get("customer_id", [""])[0].strip()
+                if not cid:
+                    self._send_json({"error": "Missing customer_id"}, status=400)
+                    return
+                as_of = qs.get("as_of", [None])[0] or None
+                mode = qs.get("mode", ["blended"])[0]
+                sort_by = qs.get("sort_by", ["1d"])[0]
+                top_k = int(qs.get("top_k", ["20"])[0])
+                self._send_json(
+                    engine.live_infer(cid, as_of_date=as_of, mode=mode, sort_by=sort_by, top_k=top_k)
+                )
             elif parsed.path == "/api/case":
                 qs = parse_qs(parsed.query)
                 mode = qs.get("mode", ["blended"])[0]
