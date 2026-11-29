@@ -1626,3 +1626,10 @@ def test_multi_horizon_disjoint_intervals_cycle_head_and_inference_stripping(tmp
     assert ihm is not None and set(ihm.keys()) == {"1_7d", "8_16d", "17_30d", "31_60d"}
     for hm in ihm.values():
         assert hm["valid_dates"] == 16 and hm["bce_all"] is not None
+        assert 0.0 <= hm["window_recall@10"] <= 1.0
+        assert 0.0 <= hm["window_ndcg@10"] <= 1.0
+        assert 0.0 <= hm["unbought_max_prob_mean"] <= hm["unbought_max_prob_max"] <= 1.0
+        assert 0.0 <= hm["unbought_fp_rate@0.5"] <= 1.0
+    c1d = summary["selections"]["calibrated"]["raw_combined"]["confident_prediction_metrics"]
+    assert 0.0 <= c1d["unbought_max_prob_mean"] <= c1d["unbought_max_prob_max"] <= 1.0
+    assert 0.0 <= c1d["pos_date_unbought_max_prob_p95"] <= 1.0

@@ -201,6 +201,8 @@ def evaluate_confident_predictions(
 
     # Per-date accumulators
     date_max_prob = np.zeros(n_rows, dtype=np.float64)
+    date_unbought_max_prob = np.zeros(n_rows, dtype=np.float64)
+    date_has_unbought = np.zeros(n_rows, dtype=bool)
     date_any_buy_score = np.zeros(n_rows, dtype=np.float64)
     date_noisy_or_nll = np.zeros(n_rows, dtype=np.float64)
     date_bce_mean = np.zeros(n_rows, dtype=np.float64)
@@ -261,6 +263,11 @@ def evaluate_confident_predictions(
 
         neg_item_c = alw_c & (~tgt_c)
         pos_item_c = alw_c & tgt_c
+        has_unb_c = neg_item_c.any(axis=1)
+        date_has_unbought[s0:s1] = has_unb_c
+        date_unbought_max_prob[s0:s1] = np.where(
+            has_unb_c, np.where(neg_item_c, probs_c, -1.0).max(axis=1), 0.0
+        )
         alw_pos_d = alw_c & (~neg_d_c)[:, None]
         alw_neg_d = alw_c & neg_d_c[:, None]
         neg_item_pos_d = neg_item_c & (~neg_d_c)[:, None]
@@ -407,6 +414,43 @@ def evaluate_confident_predictions(
         "neg_date_max_prob_max": neg_date_max_prob_max,
         "neg_date_top10_prob_mean": neg_date_top10_mean,
         "neg_date_expected_false_buys_mean": neg_date_exp_buys,
+        # Worst-case wrong confidence on NOT-purchased products (across ALL dates & specifically on real order dates)
+        "unbought_max_prob_mean": (
+            float(np.mean(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else 0.0
+        ),
+        "unbought_max_prob_p95": (
+            float(np.percentile(date_unbought_max_prob[date_has_unbought], 95))
+            if bool(date_has_unbought.any())
+            else 0.0
+        ),
+        "unbought_max_prob_max": (
+            float(np.max(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else 0.0
+        ),
+        "unbought_fp_rate@0.5": (
+            float((date_unbought_max_prob[date_has_unbought] >= 0.5).mean())
+            if bool(date_has_unbought.any())
+            else 0.0
+        ),
+        "unbought_fp_rate@0.8": (
+            float((date_unbought_max_prob[date_has_unbought] >= 0.8).mean())
+            if bool(date_has_unbought.any())
+            else 0.0
+        ),
+        "pos_date_unbought_max_prob_mean": (
+            float(np.mean(date_unbought_max_prob[valid_pos_d & date_has_unbought]))
+            if bool((valid_pos_d & date_has_unbought).any())
+            else 0.0
+        ),
+        "pos_date_unbought_max_prob_p95": (
+            float(np.percentile(date_unbought_max_prob[valid_pos_d & date_has_unbought], 95))
+            if bool((valid_pos_d & date_has_unbought).any())
+            else 0.0
+        ),
+        "pos_date_unbought_max_prob_max": (
+            float(np.max(date_unbought_max_prob[valid_pos_d & date_has_unbought]))
+            if bool((valid_pos_d & date_has_unbought).any())
+            else 0.0
+        ),
         # Calibration & overconfidence
         "ece_15": ece,
         "overconfidence_error_15": oce,
