@@ -1428,3 +1428,201 @@ def test_fast_replenishment_timing_matches_reference_formulas_bit_for_bit(tmp_pa
                 )
                 ref_i = np.array(_item_timing([i_days, sum(i_vols), i_vols[-1]], q_day, i_prior)[0], dtype=np.float16)
                 assert np.allclose(it_arr[row_i, bn_i], ref_i, atol=1e-3)
+
+
+def test_multi_horizon_disjoint_intervals_cycle_head_and_inference_stripping(tmp_path: Path):
+    """Verify disjoint item intervals (1_7d, 8_16d, 17_30d, 31_60d), customer cycle head (1d..360d),
+    exact right-censoring, paired batch sampler, inference stripping, and 1-epoch smoke training."""
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_universe
+    from recommender.experiments.v2_full.config import TEST_START_V2, TRAIN_CUTOFF_V2
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_CUST_CYCLE_HORIZONS,
+        NUM_ITEM_FUTURE_HORIZONS,
+        build_split_multi_horizon_targets,
+        customer_cycle_loss,
+        iter_paired_pos_neg_indices,
+        materialize_mixed_multi_horizon_batch,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        _apply_output_bias_init,
+        _infer_wave2_cfg_from_state,
+        _make_wave2_model,
+        train_and_eval_negative_dates,
+    )
+    from recommender.experiments.v2_full.wave2b_models import strip_wave2b_training_aux
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    # 1. Disjoint interval target assignment + right-censoring boundary check
+    # Query at 2025-01-01; purchases at offsets: +0 (P0), +5 (P1 -> 1_7d), +12 (P2 -> 8_16d),
+    # +22 (P3 -> 17_30d), +45 (P4 -> 31_60d), +75 (P0 -> cust 61_90d), +120 (P0 -> cust 91_180d),
+    # +250 (P0 -> cust 181_360d)
+    q0 = pd.Timestamp("2025-01-01")
+    offsets = [(0, "P0"), (5, "P1"), (12, "P2"), (22, "P3"), (45, "P4"), (75, "P0"), (120, "P0"), (250, "P0")]
+    rows = [
+        {"customer_id": "C0", "purchase_date": q0 + pd.Timedelta(days=off), "product_id": pid, "quantity": 1.0}
+        for off, pid in offsets
+    ]
+    # Add a late query close to TRAIN_CUTOFF_V2 (2026-01-20) to verify right-censoring masks
+    rows.append({"customer_id": "C1", "purchase_date": pd.Timestamp("2026-01-20"), "product_id": "P0", "quantity": 1.0})
+    df = pd.DataFrame(rows)
+    pids = [f"P{i}" for i in range(5)]
+    catalogue = pd.DataFrame(
+        {
+            "product_id": pids,
+            "product_name": [f"Oil {i} 20L" for i in range(5)],
+            "base_name": [f"oil {i}" for i in range(5)],
+            "product_category": ["CAT1"] * 5,
+            "item_type": ["ТОВАР"] * 5,
+            "is_blocked": [False] * 5,
+        }
+    )
+    univ = build_base_name_universe(pids, catalogue, df, train_cutoff=TRAIN_CUTOFF_V2)
+    bn_of = {p: univ["bn_to_idx"][b] for p, b in univ["all_pid_to_bn"].items()}
+
+    q_days = torch.tensor(
+        [(q0 - PURCHASE_DATE_ORIGIN).days, (pd.Timestamp("2026-01-20") - PURCHASE_DATE_ORIGIN).days],
+        dtype=torch.float32,
+    )
+    mh = build_split_multi_horizon_targets(
+        df, univ, customer_ids=["C0", "C1"], prediction_days=q_days, split_end=TRAIN_CUTOFF_V2, test_start=TEST_START_V2
+    )
+    # Row 0 (2025-01-01): all 8 customer horizons valid (< 2026-02-01) and all 8 are True
+    assert mh["cust_valid"][0].all()
+    assert mh["cust_targets"][0].all()
+    # Row 1 (2026-01-20 -> 12 days before 2026-02-01): only 1d (hi=0) and 1_7d (hi=7) are valid; 8_16d..181_360d censored!
+    assert mh["cust_valid"][1].tolist() == [True, True, False, False, False, False, False, False]
+    assert mh["item_valid"][1].tolist() == [True, False, False, False]
+
+    # Verify disjoint item assignment on Row 0: P1 ONLY in 1_7d, P2 ONLY in 8_16d, P3 ONLY in 17_30d, P4 ONLY in 31_60d
+    mat = materialize_mixed_multi_horizon_batch(
+        global_indices=np.array([0]), n_pos=2, pos_mh=mh, neg_mh=mh, n_bn=5, dev=torch.device("cpu")
+    )
+    it = mat["mh_item_targets"][0]  # (4, 5)
+    assert it[0, bn_of["P1"]].item() and int(it[0].sum()) == 1
+    assert it[1, bn_of["P2"]].item() and int(it[1].sum()) == 1
+    assert it[2, bn_of["P3"]].item() and int(it[2].sum()) == 1
+    assert it[3, bn_of["P4"]].item() and int(it[3].sum()) == 1
+
+    # 2. Paired batch sampler preserves exact 100% dataset coverage & co-locates same-customer pairs
+    pos_c = [f"C{i % 5}" for i in range(15)]
+    neg_c = [f"C{i % 5}" for i in range(15)]
+    gen = torch.Generator().manual_seed(42)
+    batches = list(iter_paired_pos_neg_indices(pos_c, neg_c, batch_size=8, generator=gen))
+    flat = np.concatenate(batches)
+    assert sorted(flat.tolist()) == list(range(30))
+    # First batch must have at least one shared customer across pos and neg
+    b0 = batches[0]
+    b0_pos_c = {pos_c[i] for i in b0 if i < 15}
+    b0_neg_c = {neg_c[i - 15] for i in b0 if i >= 15}
+    assert len(b0_pos_c & b0_neg_c) >= 1
+
+    # 3. Within-customer pairwise cycle loss is finite with valid gradients (and handles zero pairs cleanly)
+    lg = torch.randn((4, NUM_CUST_CYCLE_HORIZONS), requires_grad=True)
+    tg = torch.tensor([[1] * 8, [0] * 8, [1] * 8, [0] * 8], dtype=torch.bool)
+    vm = torch.ones((4, 8), dtype=torch.bool)
+    gids = torch.tensor([0, 0, 1, -1], dtype=torch.long)  # -1 = padded row
+    cl = customer_cycle_loss(lg, tg, vm, gids, bce_weight=0.5, pairwise_weight=0.5)
+    assert torch.isfinite(cl["loss"]) and float(cl["cust_cycle_pair"].detach().item()) > 0.0
+    cl["loss"].backward()
+    assert torch.isfinite(lg.grad).all()
+
+    # 4. Model head stripping & inference auto-detection + 1-epoch smoke test
+    n_bn, n_tr_bn, seq_len = 8, 6, 6
+    tr_base = int((pd.Timestamp("2025-09-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=31)
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=32)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=33)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=34)
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    mh_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+        "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS,
+    }
+    train_mdl = _make_wave2_model(sh, mh_cfg, training_aux=True, seed=42, dev=torch.device("cpu"))
+    _apply_output_bias_init(train_mdl, -6.0)
+    assert train_mdl.customer_cycle_head is not None
+    assert train_mdl.item_horizon_head is not None
+    assert train_mdl.option_a_head is not None and train_mdl.option_a_head.item_horizon_head is not None
+    assert torch.allclose(train_mdl.item_horizon_head.bias, torch.tensor([-5.2, -5.0, -4.6, -4.2]))
+
+    stripped = strip_wave2b_training_aux(train_mdl.state_dict())
+    assert not any(k.startswith("customer_cycle_head.") for k in stripped)
+    assert any(k.startswith("item_horizon_head.") for k in stripped)
+    assert any(k.startswith("option_a_head.item_horizon_head.") for k in stripped)
+
+    inferred = _infer_wave2_cfg_from_state(stripped, mh_cfg)
+    assert inferred["num_item_future_horizons"] == 4
+    assert inferred["num_cust_cycle_horizons"] == 0
+    inf_mdl = _make_wave2_model(sh, inferred, training_aux=False, seed=42, dev=torch.device("cpu"))
+    inf_mdl.load_state_dict(stripped, strict=True)
+
+    # Synthetic multi_horizon_data for 1-epoch end-to-end training & evaluation smoke test
+    def _dummy_mh(n_r: int):
+        indptr = torch.zeros((4, n_r + 1), dtype=torch.long)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n_r):
+                if (r + h) % 3 == 0:
+                    lst.append((r + h) % n_tr_bn)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.randint(0, 2, (n_r, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_r, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_r, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    mh_bundle = {
+        "pos_train": _dummy_mh(12),
+        "neg_train": _dummy_mh(12),
+        "pos_val": _dummy_mh(8),
+        "neg_val": _dummy_mh(8),
+    }
+    summary = train_and_eval_negative_dates(
+        run_name="mh_smoke",
+        shared_meta=sh,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        model_cfg=mh_cfg,
+        gap_priors=None,
+        out_dir=tmp_path / "mh_out",
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        dev=torch.device("cpu"),
+    )
+    ihm = summary["selections"]["calibrated"].get("item_horizon_metrics")
+    assert ihm is not None and set(ihm.keys()) == {"1_7d", "8_16d", "17_30d", "31_60d"}
+    for hm in ihm.values():
+        assert hm["valid_dates"] == 16 and hm["bce_all"] is not None

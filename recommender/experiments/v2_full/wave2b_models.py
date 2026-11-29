@@ -61,6 +61,7 @@ class OptionAUnseenHead(nn.Module):
         mlp_widths: Sequence[int] = (384, 192, 96),
         cold_dropout_prob: float = 0.30,
         aux_60d_enabled: bool = True,
+        num_item_future_horizons: int = 0,
     ):
         super().__init__()
         if not (0.0 <= float(cold_dropout_prob) <= 1.0):
@@ -71,6 +72,7 @@ class OptionAUnseenHead(nn.Module):
         self.num_non_repeat = len(self.non_repeat_indices)
         self.cold_dropout_prob = float(cold_dropout_prob)
         self.aux_60d_enabled = bool(aux_60d_enabled)
+        self.num_item_future_horizons = int(num_item_future_horizons)
 
         global_mask = torch.zeros(self.num_non_repeat, dtype=torch.float32)
         global_mask[list(self.global_local_indices)] = 1.0
@@ -93,6 +95,9 @@ class OptionAUnseenHead(nn.Module):
             prev = w
         self.main_head = nn.Linear(prev, 1)
         self.aux_60d_head: Optional[nn.Linear] = nn.Linear(prev, 1) if self.aux_60d_enabled else None
+        self.item_horizon_head: Optional[nn.Linear] = (
+            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+        )
 
     def apply_feature_group_dropout(
         self,
@@ -136,12 +141,17 @@ class OptionAUnseenHead(nn.Module):
         return (logits, aux) if return_aux else logits
 
     def score_masked(self, v_exp, h_att, unseen_tab, return_aux):
+        logits, aux_logits, _ = self.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux)
+        return logits, aux_logits
+
+    def score_masked_with_horizons(self, v_exp, h_att, unseen_tab, return_aux):
         hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
         for block in self.mlp_blocks:
             hidden = block(hidden)
         logits = self.main_head(hidden).squeeze(-1)
         aux_logits = self.aux_60d_head(hidden).squeeze(-1) if return_aux and self.aux_60d_head is not None else None
-        return logits, aux_logits
+        horizon_logits = self.item_horizon_head(hidden) if self.item_horizon_head is not None else None
+        return logits, aux_logits, horizon_logits
 
 
 class _Wave2BCandidateAttention(nn.Module):
@@ -188,7 +198,7 @@ class _Wave2BCandidateAttention(nn.Module):
             )
             h_att = h_att.clone()
             h_att[cold] = cold_context
-        return head.score_masked(v_exp, h_att, unseen_tab, return_aux)
+        return head.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux)
 
 
 class Wave2BE2ERanker(_Wave2BCandidateAttention):
@@ -222,6 +232,8 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         attr_emb_dim: int = 16,
         dropout: float = 0.12,
         aux_60d_enabled: bool = True,
+        num_item_future_horizons: int = 0,
+        num_cust_cycle_horizons: int = 0,
         seed: int = 42,
     ):
         super().__init__()
@@ -261,6 +273,8 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         self.pure_v_query = bool(pure_v_query)
         self.option_a_unseen_head_enabled = bool(option_a_unseen_head)
         self.aux_60d_enabled = bool(aux_60d_enabled)
+        self.num_item_future_horizons = int(num_item_future_horizons)
+        self.num_cust_cycle_horizons = int(num_cust_cycle_horizons)
         # When Option A is active, it supersedes the discarded training-only unseen_attn_head
         self.unseen_attn_aux_enabled = bool(unseen_attn_aux_enabled) and not self.option_a_unseen_head_enabled
 
@@ -355,6 +369,21 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             prev = w
         self.main_head = nn.Linear(prev, 1)
         self.aux_60d_head: Optional[nn.Linear] = nn.Linear(prev, 1) if self.aux_60d_enabled else None
+        self.item_horizon_head: Optional[nn.Linear] = (
+            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+        )
+        # Training-only Token-0 customer any-buy cycle head (stripped at inference by strip_wave2b_training_aux)
+        self.customer_cycle_head: Optional[nn.Sequential] = (
+            nn.Sequential(
+                nn.Linear(self.d_model, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(64, self.num_cust_cycle_horizons),
+            )
+            if self.num_cust_cycle_horizons > 0
+            else None
+        )
 
         self.unseen_attn_head: Optional[nn.Sequential] = (
             nn.Sequential(
@@ -375,6 +404,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 mlp_widths=mlp_widths,
                 cold_dropout_prob=unseen_dropout_cold_prob,
                 aux_60d_enabled=self.aux_60d_enabled,
+                num_item_future_horizons=self.num_item_future_horizons,
             )
             if self.option_a_unseen_head_enabled
             else None
@@ -506,6 +536,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
 
         hidden = None
         out = None
+        item_horizon_logits = None
         if not skip_main_head:
             hidden = torch.cat([z_cand, h_att, z_cand * h_att, candidate_features], dim=-1)
             for block in self.mlp_blocks:
@@ -514,6 +545,10 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             logits = self.main_head(hidden).squeeze(-1)
             if candidate_mask is not None:
                 logits = logits.masked_fill(~candidate_mask, -torch.inf)
+            if self.item_horizon_head is not None:
+                item_horizon_logits = self.item_horizon_head(hidden)
+                if candidate_mask is not None:
+                    item_horizon_logits = item_horizon_logits.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
 
             out = RankerOutput(
                 scores=logits,
@@ -526,18 +561,23 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 memory=memory,
             )
 
-        unseen_logits = unseen_aux_60d_logits = None
+        unseen_logits = unseen_aux_60d_logits = unseen_item_horizon_logits = None
         if self.option_a_head is not None:
-            unseen_logits, unseen_aux_60d_logits = self._score_unseen(
+            unseen_logits, unseen_aux_60d_logits, unseen_item_horizon_logits = self._score_unseen(
                 v_exp, candidate_features, h_att, memory, k_mask, key_statistics, force_cold_mask, return_aux
             )
             if candidate_mask is not None:
                 unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
                 if unseen_aux_60d_logits is not None:
                     unseen_aux_60d_logits = unseen_aux_60d_logits.masked_fill(~candidate_mask, -torch.inf)
+                if unseen_item_horizon_logits is not None:
+                    unseen_item_horizon_logits = unseen_item_horizon_logits.masked_fill(
+                        ~candidate_mask.unsqueeze(-1), -torch.inf
+                    )
 
         aux_60d_logits = None
         unseen_attn_logits = None
+        cust_cycle_logits = None
         if return_aux:
             if not skip_main_head and hidden is not None and self.aux_60d_head is not None:
                 aux_60d_logits = self.aux_60d_head(hidden).squeeze(-1)
@@ -546,6 +586,8 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             if self.unseen_attn_head is not None:
                 attn_feat = torch.cat([v_exp, h_att, v_exp * h_att], dim=-1)
                 unseen_attn_logits = self.unseen_attn_head(attn_feat).squeeze(-1)
+            if self.customer_cycle_head is not None:
+                cust_cycle_logits = self.customer_cycle_head(memory[:, 0, :])
 
         return {
             "output": out,
@@ -554,17 +596,21 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             "unseen_logits": unseen_logits,
             "unseen_aux_60d_logits": unseen_aux_60d_logits,
             "unseen_attn_logits": unseen_attn_logits,
+            "item_horizon_logits": item_horizon_logits,
+            "unseen_item_horizon_logits": unseen_item_horizon_logits,
+            "cust_cycle_logits": cust_cycle_logits,
         }
 
 
 def strip_wave2b_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Strip training-only aux heads while PRESERVING inference `option_a_head` (except its 60d aux)."""
+    """Strip training-only aux heads while PRESERVING inference `option_a_head` & `item_horizon_head`."""
     return {
         k: v
         for k, v in state_dict.items()
         if not k.startswith("aux_60d_head.")
         and not k.startswith("unseen_attn_head.")
         and not k.startswith("option_a_head.aux_60d_head.")
+        and not k.startswith("customer_cycle_head.")
     }
 
 

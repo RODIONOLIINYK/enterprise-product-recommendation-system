@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import gc
 import json
 import math
+import multiprocessing as mp
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -856,6 +860,206 @@ def _negative_cache_identity(
     )
 
 
+_FORK_CAND38_CTX: Dict[str, Any] = {}
+
+
+def _resolve_safe_fork_workers(n_rows: int, *, max_workers: int = 4, min_rows_per_worker: int = 1000) -> int:
+    """Return a memory-bounded Linux fork worker count (1 on non-Linux, low-RAM, small splits, or active CUDA)."""
+    if sys.platform != "linux" or n_rows < min_rows_per_worker * 2:
+        return 1
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            return 1
+    except Exception:
+        return 1
+    cpu_cnt = os.cpu_count() or 1
+    cpu_cap = max(1, min(int(max_workers), cpu_cnt // 2))
+    mem_cap = cpu_cap
+    try:
+        import psutil  # type: ignore
+
+        avail_gb = psutil.virtual_memory().available / float(1024**3)
+        # Budget ~6 GB headroom per worker so CoW dirty pages + memmap page cache never pressure RAM.
+        mem_cap = max(1, int(avail_gb // 6.0))
+    except Exception:
+        mem_cap = min(cpu_cap, 2)
+    row_cap = max(1, n_rows // int(min_rows_per_worker))
+    return max(1, min(cpu_cap, mem_cap, row_cap))
+
+
+def _cand38_fork_worker(bounds: Tuple[int, int]) -> Tuple[int, int, np.ndarray]:
+    """Build a contiguous chronological slice of `cand_38` directly into the pre-created memmap."""
+    start_i, end_i = bounds
+    engine: NativeBaseNameFeatureEngine = _FORK_CAND38_CTX["engine"]
+    cids = _FORK_CAND38_CTX["cids"]
+    dates = _FORK_CAND38_CTX["dates"]
+    cand_mm_path: Path = _FORK_CAND38_CTX["cand_mm_path"]
+    n_cu = len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)
+
+    # Reset engine tables cleanly inside this child before advancing to `dates[start_i]`.
+    if getattr(engine, "_last_date", None) is not None:
+        for tbl in (*engine._tables.values(), engine._complements):
+            tbl.reset()
+        engine._last_date = None
+
+    cand_mm = np.lib.format.open_memmap(cand_mm_path, mode="r+")
+    cust_chunk = np.empty((end_i - start_i, n_cu), dtype=np.float32)
+    for offset, idx in enumerate(range(start_i, end_i)):
+        c38, cu11 = engine.build_split(cids[idx], dates[idx])
+        cand_mm[idx] = np.clip(c38, -65500.0, 65500.0).astype(np.float16)
+        cust_chunk[offset] = cu11
+        if (offset + 1) % 2500 == 0:
+            cand_mm.flush()
+    cand_mm.flush()
+    del cand_mm
+    return start_i, end_i, cust_chunk
+
+
+def _build_split_cand38_memmap(
+    *,
+    engine: NativeBaseNameFeatureEngine,
+    cids: Sequence[str],
+    dates: Sequence[pd.Timestamp],
+    cand_mm_path: Path,
+    n_bn: int,
+    split: str,
+    max_workers: int = 4,
+) -> np.ndarray:
+    """Populate `cand_mm_path` (`float16`) and return `cust_11` (`float32`), using memory-bounded fork workers."""
+    n_rows = len(cids)
+    n_cu = len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)
+    cust_11 = np.empty((n_rows, n_cu), dtype=np.float32)
+    t_feat = time.perf_counter()
+
+    workers = _resolve_safe_fork_workers(n_rows, max_workers=max_workers)
+    if workers > 1:
+        # Pre-create memmap file and close it before forking so children write disjoint slices safely.
+        mm_init = np.lib.format.open_memmap(
+            cand_mm_path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)),
+        )
+        mm_init.flush()
+        del mm_init
+
+        chunk = (n_rows + workers - 1) // workers
+        bounds_list = [(s, min(n_rows, s + chunk)) for s in range(0, n_rows, chunk)]
+        print(
+            f"[v2-neg] {split} features using {workers} CoW fork workers ({n_rows:,} rows)...",
+            flush=True,
+        )
+        _FORK_CAND38_CTX.clear()
+        _FORK_CAND38_CTX.update(
+            {"engine": engine, "cids": cids, "dates": dates, "cand_mm_path": cand_mm_path}
+        )
+        try:
+            ctx = mp.get_context("fork")
+            with ctx.Pool(processes=workers) as pool:
+                for start_i, end_i, cust_chunk in pool.imap_unordered(_cand38_fork_worker, bounds_list):
+                    cust_11[start_i:end_i] = cust_chunk
+        finally:
+            _FORK_CAND38_CTX.clear()
+        print(
+            f"[v2-neg] {split} features {n_rows:,}/{n_rows:,} done in {time.perf_counter() - t_feat:.1f}s ({workers} workers)",
+            flush=True,
+        )
+        return np.nan_to_num(cust_11, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    cand_mm = np.lib.format.open_memmap(
+        cand_mm_path,
+        mode="w+",
+        dtype=np.float16,
+        shape=(n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)),
+    )
+    for i, (cid, date) in enumerate(zip(cids, dates, strict=True)):
+        c38, cu11 = engine.build_split(cid, date)
+        cand_mm[i] = np.clip(c38, -65500.0, 65500.0).astype(np.float16)
+        cust_11[i] = cu11
+        if (i + 1) % 10000 == 0 or (i + 1) == n_rows:
+            cand_mm.flush()
+            print(
+                f"[v2-neg] {split} features {i + 1:,}/{n_rows:,} ({time.perf_counter() - t_feat:.1f}s)",
+                flush=True,
+            )
+    del cand_mm
+    return np.nan_to_num(cust_11, nan=0.0, posinf=1.0, neginf=-1.0)
+
+
+def _run_extra5_and_timing_parallel(
+    *,
+    comm_dev_raw: pd.DataFrame,
+    dev_purchases: pd.DataFrame,
+    catalogue: pd.DataFrame,
+    universe: Mapping[str, Any],
+    reg_map: Mapping[str, int],
+    ind_map: Mapping[str, int],
+    gap_priors: Mapping[str, Any],
+    neg_metas: Mapping[str, Mapping[str, Any]],
+    extra_paths: Mapping[str, Path],
+    timing_paths: Mapping[str, Path],
+    test_start: pd.Timestamp,
+) -> Dict[str, torch.Tensor]:
+    """Run independent `extra_cand_5` and `replenishment_timing` builders concurrently when RAM permits."""
+    total_rows = sum(len(m["customer_ids"]) for m in neg_metas.values())
+    if _resolve_safe_fork_workers(total_rows, max_workers=2, min_rows_per_worker=1000) >= 2:
+        ctx = mp.get_context("fork")
+        err_q: Any = ctx.Queue()
+
+        def _extra_proc() -> None:
+            try:
+                compute_extra_cand_5_arrays(
+                    commercial_events=comm_dev_raw,
+                    universe=universe,
+                    customer_region_map=reg_map,
+                    customer_industry_map=ind_map,
+                    splits=neg_metas,
+                    out_paths=extra_paths,
+                    test_start=test_start,
+                )
+                err_q.put(None)
+            except BaseException as exc:  # pragma: no cover
+                err_q.put(f"{type(exc).__name__}: {exc}")
+
+        p = ctx.Process(target=_extra_proc)
+        p.start()
+        try:
+            neg_cust_timing = compute_replenishment_timing_arrays(
+                dev_purchases=dev_purchases,
+                catalogue=catalogue,
+                universe=universe,
+                priors=gap_priors,
+                splits=neg_metas,
+                item_out_paths=timing_paths,
+                test_start=test_start,
+            )
+        finally:
+            p.join()
+        err = err_q.get() if not err_q.empty() else None
+        if p.exitcode != 0 or err is not None:
+            raise RuntimeError(f"Parallel extra_cand_5 builder failed (exit={p.exitcode}): {err}")
+        return neg_cust_timing
+
+    compute_extra_cand_5_arrays(
+        commercial_events=comm_dev_raw,
+        universe=universe,
+        customer_region_map=reg_map,
+        customer_industry_map=ind_map,
+        splits=neg_metas,
+        out_paths=extra_paths,
+        test_start=test_start,
+    )
+    return compute_replenishment_timing_arrays(
+        dev_purchases=dev_purchases,
+        catalogue=catalogue,
+        universe=universe,
+        priors=gap_priors,
+        splits=neg_metas,
+        item_out_paths=timing_paths,
+        test_start=test_start,
+    )
+
+
 def build_or_load_negative_date_cache(
     *,
     prepared_root: Path = PREPARED_ROOT,
@@ -1062,27 +1266,14 @@ def build_or_load_negative_date_cache(
         )
         sequences["sequence"][..., 3:5] = 0.0
 
-        cand_mm = np.lib.format.open_memmap(
-            cand_mm_path,
-            mode="w+",
-            dtype=np.float16,
-            shape=(n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)),
+        cust_11 = _build_split_cand38_memmap(
+            engine=engine,
+            cids=cids,
+            dates=dates,
+            cand_mm_path=cand_mm_path,
+            n_bn=n_bn,
+            split=split,
         )
-        cust_11 = np.empty((n_rows, len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)), dtype=np.float32)
-
-        t_feat = time.perf_counter()
-        for i, (cid, date) in enumerate(zip(cids, dates, strict=True)):
-            c38, cu11 = engine.build_split(cid, date)
-            cand_mm[i] = np.clip(c38, -65500.0, 65500.0).astype(np.float16)
-            cust_11[i] = cu11
-            if (i + 1) % 10000 == 0 or (i + 1) == n_rows:
-                cand_mm.flush()
-                print(
-                    f"[v2-neg] {split} features {i + 1:,}/{n_rows:,} ({time.perf_counter() - t_feat:.1f}s)",
-                    flush=True,
-                )
-        del cand_mm
-        cust_11 = np.nan_to_num(cust_11, nan=0.0, posinf=1.0, neginf=-1.0)
 
         payload: Dict[str, Any] = {
             "customer_ids": list(cids),
@@ -1131,15 +1322,25 @@ def build_or_load_negative_date_cache(
             )
         neg_metas[split] = payload
 
+    # Release feature engine & familiarity store BEFORE spawning extra_cand_5 + timing workers to minimize peak RAM
+    del engine, familiarity
+    gc.collect()
+
     with TemporaryDirectory(dir=cache_dir) as scratch:
         extra_paths = {s: Path(scratch) / f"neg_{s}_extra_cand_5.npy" for s in split_names}
         timing_paths = {s: Path(scratch) / f"neg_{s}_item_timing_2.npy" for s in split_names}
-        compute_extra_cand_5_arrays(commercial_events=comm_dev_raw, universe=universe,
-                                    customer_region_map=reg_map, customer_industry_map=ind_map,
-                                    splits=neg_metas, out_paths=extra_paths, test_start=test_start)
-        neg_cust_timing = compute_replenishment_timing_arrays(
-            dev_purchases=dev_purchases, catalogue=catalogue, universe=universe, priors=gap_priors,
-            splits=neg_metas, item_out_paths=timing_paths, test_start=test_start,
+        neg_cust_timing = _run_extra5_and_timing_parallel(
+            comm_dev_raw=comm_dev_raw,
+            dev_purchases=dev_purchases,
+            catalogue=catalogue,
+            universe=universe,
+            reg_map=reg_map,
+            ind_map=ind_map,
+            gap_priors=gap_priors,
+            neg_metas=neg_metas,
+            extra_paths=extra_paths,
+            timing_paths=timing_paths,
+            test_start=test_start,
         )
         for path in (*extra_paths.values(), *timing_paths.values()):
             path.replace(cache_dir / path.name)

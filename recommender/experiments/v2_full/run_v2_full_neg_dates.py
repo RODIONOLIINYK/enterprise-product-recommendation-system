@@ -70,6 +70,17 @@ from .extra_features import (
     build_or_load_extra_cand_5,
     prune_cust_7,
 )
+from .multi_horizon import (
+    NUM_CUST_CYCLE_HORIZONS,
+    NUM_ITEM_FUTURE_HORIZONS,
+    build_or_load_multi_horizon_cache,
+    compute_multi_horizon_item_losses,
+    customer_cycle_loss,
+    evaluate_multi_horizon_item_validation,
+    iter_paired_pos_neg_indices,
+    load_multi_horizon_cache,
+    materialize_mixed_multi_horizon_batch,
+)
 from .negative_dates import (
     NUM_CAND_43_FEATURES,
     NUM_CUST_8_FEATURES,
@@ -406,6 +417,8 @@ def _make_wave2_model(
         attr_emb_dim=int(model_cfg.get("attr_emb_dim", 16)),
         dropout=float(model_cfg.get("dropout", 0.12)),
         aux_60d_enabled=training_aux,
+        num_item_future_horizons=int(model_cfg.get("num_item_future_horizons", 0)),
+        num_cust_cycle_horizons=(int(model_cfg.get("num_cust_cycle_horizons", 0)) if training_aux else 0),
         seed=seed,
     ).to(dev)
 
@@ -903,16 +916,25 @@ def _pad_global_indices_for_tpu(
 
 
 def _apply_output_bias_init(model: Wave2BE2ERanker, init_output_bias: Optional[float]) -> None:
-    """Initialize next-day output head biases to the empirical prior log-odds (e.g. -6.0 -> p0 ~ 0.25%)."""
+    """Initialize next-day & future-interval output head biases to empirical prior log-odds."""
     if init_output_bias is None:
         return
     val = float(init_output_bias)
+    fut_offsets = (0.8, 1.0, 1.4, 1.8)
     with torch.no_grad():
         if getattr(model, "main_head", None) is not None and model.main_head.bias is not None:
             model.main_head.bias.fill_(val)
+        if getattr(model, "item_horizon_head", None) is not None and model.item_horizon_head.bias is not None:
+            b = model.item_horizon_head.bias
+            for i in range(b.numel()):
+                b[i] = val + (fut_offsets[i] if i < len(fut_offsets) else fut_offsets[-1])
         opt_a = getattr(model, "option_a_head", None)
         if opt_a is not None and getattr(opt_a, "main_head", None) is not None and opt_a.main_head.bias is not None:
             opt_a.main_head.bias.fill_(val)
+        if opt_a is not None and getattr(opt_a, "item_horizon_head", None) is not None and opt_a.item_horizon_head.bias is not None:
+            b = opt_a.item_horizon_head.bias
+            for i in range(b.numel()):
+                b[i] = val + (fut_offsets[i] if i < len(fut_offsets) else fut_offsets[-1])
 
 
 def train_and_eval_negative_dates(
@@ -938,6 +960,11 @@ def train_and_eval_negative_dates(
     tr_pos_cust_timing4: Optional[torch.Tensor] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
+    multi_horizon_data: Optional[Mapping[str, Any]] = None,
+    item_horizon_bce_weight: float = 0.15,
+    item_horizon_listwise_weight: float = 0.15,
+    cust_cycle_bce_weight: float = 0.5,
+    cust_cycle_pair_weight: float = 0.5,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     out_dir: Path,
@@ -1047,6 +1074,22 @@ def train_and_eval_negative_dates(
         pos_weight=max(1.0, min(5.0, pos_weight)),
         listwise_weight=listwise_weight,
     ).to(dev)
+    item_horizon_loss_fn = (
+        WeightedRankerLoss(
+            pos_weight=pos_weight,
+            bce_weight=item_horizon_bce_weight,
+            bce_reduction=bce_reduction,
+            listwise_weight=item_horizon_listwise_weight,
+        ).to(dev)
+        if multi_horizon_data is not None
+        else None
+    )
+
+    all_tr_cust_group_ids: Optional[np.ndarray] = None
+    if multi_horizon_data is not None:
+        all_cids_tr = list(tr_pos_meta["customer_ids"]) + list(neg_tr_meta["customer_ids"])
+        cid_to_gid = {c: i for i, c in enumerate(sorted(set(all_cids_tr)))}
+        all_tr_cust_group_ids = np.asarray([cid_to_gid[c] for c in all_cids_tr], dtype=np.int64)
 
     pos_sample_weights: Optional[torch.Tensor] = None
     neg_sample_weights: Optional[torch.Tensor] = None
@@ -1093,9 +1136,15 @@ def train_and_eval_negative_dates(
         tpu_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
         tpu_steps = 0
 
-        for global_idx in iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen):
+        batch_iter = (
+            iter_paired_pos_neg_indices(tr_pos_meta["customer_ids"], neg_tr_meta["customer_ids"], batch_size, gen)
+            if multi_horizon_data is not None
+            else iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
+        )
+        for global_idx in batch_iter:
             opt.zero_grad(set_to_none=True)
             valid_batch_mask: Optional[torch.Tensor] = None
+            real_b = len(global_idx)
             if on_tpu and len(global_idx) < int(batch_size):
                 global_idx, real_b = _pad_global_indices_for_tpu(global_idx, int(batch_size))
                 valid_batch_mask = torch.cat(
@@ -1164,6 +1213,50 @@ def train_and_eval_negative_dates(
             )
             loss = loss_dict["loss"]
             assert loss is not None
+
+            if multi_horizon_data is not None and item_horizon_loss_fn is not None:
+                n_bn_tot = int(meta_b["allowed_bn"].shape[1])
+                mh_b = materialize_mixed_multi_horizon_batch(
+                    global_indices=global_idx,
+                    n_pos=n_pos,
+                    pos_mh=multi_horizon_data["pos_train"],
+                    neg_mh=multi_horizon_data["neg_train"],
+                    n_bn=n_bn_tot,
+                    dev=dev,
+                )
+                mh_item_loss = compute_multi_horizon_item_losses(
+                    main_horizon_logits=res.get("item_horizon_logits"),
+                    unseen_horizon_logits=res.get("unseen_item_horizon_logits") if option_a else None,
+                    item_targets=mh_b["mh_item_targets"],
+                    item_valid=mh_b["mh_item_valid"],
+                    allowed_bn=meta_b["allowed_bn"],
+                    unseen_bn=meta_b["unseen_bn"],
+                    first_observed=meta_b["first_observed"],
+                    horizon_loss_fn=item_horizon_loss_fn,
+                    sample_weight=meta_b["sample_weight"],
+                    valid_batch_mask=valid_batch_mask,
+                    separated_main_targets=separated_main,
+                    unseen_head_weight=unseen_head_weight,
+                )
+                loss = loss + mh_item_loss
+                if res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
+                    gids_np = all_tr_cust_group_ids[global_idx].copy()
+                    if valid_batch_mask is not None:
+                        gids_np[real_b:] = -1
+                    gids_t = torch.from_numpy(gids_np).to(dev)
+                    c_valid = mh_b["mh_cust_valid"]
+                    if valid_batch_mask is not None:
+                        c_valid = c_valid & valid_batch_mask[:, None]
+                    cyc_out = customer_cycle_loss(
+                        res["cust_cycle_logits"],
+                        mh_b["mh_cust_targets"],
+                        c_valid,
+                        gids_t,
+                        sample_weight=meta_b["sample_weight"],
+                        bce_weight=cust_cycle_bce_weight,
+                        pairwise_weight=cust_cycle_pair_weight,
+                    )
+                    loss = loss + cyc_out["loss"]
 
             if on_tpu:
                 loss.backward()
@@ -1351,6 +1444,30 @@ def train_and_eval_negative_dates(
                 fallback_cust_median_gap_days=fallback_cust_gap,
                 fallback_cust_std_gap_days=fallback_cust_std,
             )
+        if multi_horizon_data is not None and getattr(eval_m, "item_horizon_head", None) is not None:
+            ev_full["item_horizon_metrics"] = evaluate_multi_horizon_item_validation(
+                eval_m,
+                va_pos_meta=va_pos_meta,
+                va_neg_meta=neg_va_meta,
+                va_pos_cand38_mm=va_pos_cand38_mm,
+                va_pos_extra5_mm=va_pos_extra5_mm,
+                va_neg_cand38_mm=neg_va_cand38_mm,
+                va_neg_extra5_mm=neg_va_extra5_mm,
+                va_pos_mh=multi_horizon_data["pos_val"],
+                va_neg_mh=multi_horizon_data["neg_val"],
+                prod_inputs_dev=prod_inputs_dev,
+                dev=dev,
+                batch_size=batch_size,
+                va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+                va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+                va_pos_cust_timing4=va_pos_cust_timing4,
+                include_due_delta_features=use_due,
+                use_replenishment_timing_43=use_t43,
+                product_prior_median_gap_days=prod_gap_prior,
+                product_prior_std_gap_days=prod_std_prior,
+                fallback_cust_median_gap_days=fallback_cust_gap,
+                fallback_cust_std_gap_days=fallback_cust_std,
+            )
         ev_full["epoch"] = int(ck["epoch"])
         final_evals[sel_name] = ev_full
 
@@ -1447,6 +1564,11 @@ def _infer_wave2_cfg_from_state(
     eff_cfg["option_a_unseen_head"] = any(
         k.startswith("option_a_head.") or k.startswith("unseen_head.") for k in state
     )
+    if "item_horizon_head.weight" in state:
+        eff_cfg["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
+    else:
+        eff_cfg["num_item_future_horizons"] = 0
+    eff_cfg["num_cust_cycle_horizons"] = 0
     return eff_cfg
 
 
@@ -1628,6 +1750,19 @@ def main() -> None:
         help="Initial bias for next-day Main and Option A output heads (default: -6.0 -> p0 ~ 0.25%).",
     )
     parser.add_argument("--no-init-output-bias", action="store_true")
+    parser.add_argument(
+        "--multi-horizon-cycles",
+        action="store_true",
+        help=(
+            "Separate experiment: add inference-kept disjoint future item horizon heads "
+            "(1_7d, 8_16d, 17_30d, 31_60d) and a training-only Token-0 customer any-buy cycle head "
+            "(1d, 1_7d, 8_16d, 17_30d, 31_60d, 61_90d, 91_180d, 181_360d) with within-customer pairwise loss."
+        ),
+    )
+    parser.add_argument("--item-horizon-bce-weight", type=float, default=0.15)
+    parser.add_argument("--item-horizon-listwise-weight", type=float, default=0.15)
+    parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.5)
+    parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.5)
     parser.add_argument("--recency-half-life", type=float, default=365.0)
     parser.add_argument("--no-recency", action="store_true")
     parser.add_argument("--memory-layers", type=int, default=2)
@@ -1719,6 +1854,7 @@ def main() -> None:
     )
 
     use_due = not bool(args.no_due_delta_features)
+    use_mh = bool(args.multi_horizon_cycles)
     model_cfg = {
         **DEFAULT_NEG_DATES_MODEL_CFG,
         "memory_layers": int(args.memory_layers),
@@ -1727,7 +1863,21 @@ def main() -> None:
         "num_candidate_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
         "num_customer_features": NUM_CUST_11_TIMING_FEATURES if use_due else NUM_CUST_7_FEATURES,
         "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
+        "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if use_mh else 0,
     }
+
+    mh_data: Optional[Dict[str, Any]] = None
+    mh_manifest: Optional[Dict[str, Any]] = None
+    if use_mh:
+        mh_dir, mh_manifest = build_or_load_multi_horizon_cache(
+            shared_meta=shared_meta,
+            tr_pos_meta=tr_meta,
+            va_pos_meta=va_meta,
+            neg_tr_meta=neg_tr_meta,
+            neg_va_meta=neg_va_meta,
+        )
+        mh_data = load_multi_horizon_cache(mh_dir)
 
     if args.eval_checkpoint is not None:
         out_p = args.eval_out or (EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}.json")
@@ -1779,6 +1929,11 @@ def main() -> None:
         tr_pos_cust_timing4=pos_tr_cu4,
         va_pos_cust_timing4=pos_va_cu4,
         calendar_bundle=calendar_bundle,
+        multi_horizon_data=mh_data,
+        item_horizon_bce_weight=args.item_horizon_bce_weight,
+        item_horizon_listwise_weight=args.item_horizon_listwise_weight,
+        cust_cycle_bce_weight=args.cust_cycle_bce_weight,
+        cust_cycle_pair_weight=args.cust_cycle_pair_weight,
         model_cfg=model_cfg,
         gap_priors=gap_priors,
         out_dir=out_dir,
@@ -1807,6 +1962,8 @@ def main() -> None:
     summary["negative_date_cache_manifest"] = neg_manifest
     if cal_manifest is not None:
         summary["returning_calendar_manifest"] = cal_manifest
+    if mh_manifest is not None:
+        summary["multi_horizon_cache_manifest"] = mh_manifest
     evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
     atomic_json(summary, evidence_path, overwrite=True)
     sync_outputs_to_dir(args.sync_dir, (evidence_path,))

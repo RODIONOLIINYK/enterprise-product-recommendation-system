@@ -1,0 +1,721 @@
+"""Disjoint multi-horizon targets, customer cycle head losses, & paired sampler for `v2_full` experiments.
+
+Implements the separate `--multi-horizon-cycles` experiment cleanly without modifying baseline runs:
+  1. **Per-Product Disjoint Horizon Intervals (KEPT at inference):**
+     - `1d` (`Δ = 0`, primary `main_head` / `option_a_head.main_head`)
+     - `1_7d` (`1 <= Δ <= 7`)
+     - `8_16d` (`8 <= Δ <= 16`)
+     - `17_30d` (`17 <= Δ <= 30`)
+     - `31_60d` (`31 <= Δ <= 60`)
+     Each future interval predicts the exact probability of purchase *inside that specific window*
+     (e.g., `17_30d` = bought between day 17 and day 30, disjoint from `1_7d` and `8_16d`).
+  2. **Customer Any-Buy Cycle Head (TRAINING-ONLY, stripped at inference):**
+     Attached to Token 0 (`h_cust`, 128D), predicting 8 disjoint any-buy windows:
+     `1d` (`0..0`), `1_7d` (`1..7`), `8_16d` (`8..16`), `17_30d` (`17..30`),
+     `31_60d` (`31..60`), `61_90d` (`61..90`), `91_180d` (`91..180`), `181_360d` (`181..360`).
+     Supervised with right-censoring masked BCE + within-customer pairwise cycle ranking loss.
+  3. **Zero Split Leakage:**
+     Train targets read ONLY purchases `< TRAIN_CUTOFF_V2` with right-censoring mask
+     `(q_day + hi) < train_cutoff_day`. Validation targets read ONLY `< TEST_START_V2` with
+     `(q_day + hi) < test_start_day`. Held-out Test (`>= TEST_START_V2`) is never accessed.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+import json
+from pathlib import Path
+import time
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+
+from recommender.artifacts import atomic_json, file_digest, json_digest
+from recommender.sequences import PURCHASE_DATE_ORIGIN
+from recommender.shared_data import atomic_torch_save
+
+from .config import PREPARED_ROOT, TEST_START_V2, TRAIN_CUTOFF_V2, load_v2_development_purchases
+from .provenance import input_digest
+from .replenishment_timing import validate_development_events
+
+MULTI_HORIZON_CACHE_VERSION: int = 1
+
+# Per-product future disjoint intervals AFTER 1d (Δ = 0 is the existing primary head).
+ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
+ITEM_FUTURE_HORIZON_BOUNDS: Tuple[Tuple[int, int], ...] = (
+    (1, 7),
+    (8, 16),
+    (17, 30),
+    (31, 60),
+)
+ITEM_ALL_HORIZON_NAMES: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
+NUM_ITEM_FUTURE_HORIZONS: int = len(ITEM_FUTURE_HORIZON_BOUNDS)  # 4
+
+# Customer any-buy disjoint intervals (Token 0 training-only cycle head, removed at inference).
+CUST_CYCLE_HORIZON_NAMES: Tuple[str, ...] = (
+    "1d",
+    "1_7d",
+    "8_16d",
+    "17_30d",
+    "31_60d",
+    "61_90d",
+    "91_180d",
+    "181_360d",
+)
+CUST_CYCLE_HORIZON_BOUNDS: Tuple[Tuple[int, int], ...] = (
+    (0, 0),
+    (1, 7),
+    (8, 16),
+    (17, 30),
+    (31, 60),
+    (61, 90),
+    (91, 180),
+    (181, 360),
+)
+NUM_CUST_CYCLE_HORIZONS: int = len(CUST_CYCLE_HORIZON_BOUNDS)  # 8
+
+
+def build_split_multi_horizon_targets(
+    dev_purchases: pd.DataFrame,
+    universe: Mapping[str, Any],
+    *,
+    customer_ids: Sequence[str],
+    prediction_days: torch.Tensor | np.ndarray,
+    split_end: pd.Timestamp,
+    test_start: pd.Timestamp = TEST_START_V2,
+) -> Dict[str, Any]:
+    """Build compact sparse per-item future horizon CSR targets & dense customer any-buy targets.
+
+    Reads ONLY purchases strictly `< split_end` (`TRAIN_CUTOFF_V2` for train, `TEST_START_V2` for val).
+    A horizon `(lo, hi)` is valid iff `(q_day + hi) < split_end_day` (exact right-censoring).
+    """
+    validate_development_events(dev_purchases, test_start)
+    split_end_ts = pd.Timestamp(split_end).normalize()
+    test_start_ts = pd.Timestamp(test_start).normalize()
+    if split_end_ts > test_start_ts:
+        raise ValueError(f"split_end ({split_end_ts.date()}) exceeds test_start ({test_start_ts.date()}).")
+    split_end_day = int((split_end_ts - PURCHASE_DATE_ORIGIN).days)
+
+    q_days_arr = (
+        prediction_days.detach().cpu().numpy()
+        if isinstance(prediction_days, torch.Tensor)
+        else np.asarray(prediction_days)
+    ).astype(np.int64)
+    n_rows = len(customer_ids)
+    if len(q_days_arr) != n_rows:
+        raise ValueError(f"customer_ids ({n_rows}) and prediction_days ({len(q_days_arr)}) mismatch.")
+    if n_rows > 0 and int(q_days_arr.max()) >= split_end_day:
+        raise ValueError(f"Query day >= split_end ({split_end_ts.date()}).")
+
+    df = dev_purchases[["customer_id", "purchase_date", "product_id"]].copy()
+    df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
+    df = df.loc[df["purchase_date"] < split_end_ts].copy()
+    df["customer_id"] = df["customer_id"].astype(str).str.strip()
+    df["product_id"] = df["product_id"].astype(str).str.strip()
+    df["day"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
+
+    # Sorted unique order days per customer (all paid merchandise lines)
+    cust_order_days: Dict[str, List[int]] = {}
+    if not df.empty:
+        c_days = (
+            df[["customer_id", "day"]]
+            .drop_duplicates()
+            .sort_values(["customer_id", "day"], kind="mergesort")
+        )
+        for cid, grp in c_days.groupby("customer_id", sort=False):
+            cust_order_days[str(cid)] = grp["day"].tolist()
+
+    # Sorted (day, bn_idx) events per customer for fast per-window item extraction
+    by_bn = universe["bn_to_idx"]
+    all_pid_to_bn = universe["all_pid_to_bn"]
+    pid_to_bn_idx = {str(p).strip(): int(by_bn[b]) for p, b in all_pid_to_bn.items() if b in by_bn}
+    df["bn_idx"] = df["product_id"].map(pid_to_bn_idx)
+    df_bn = df.dropna(subset=["bn_idx"]).copy()
+    df_bn["bn_idx"] = df_bn["bn_idx"].astype(np.int64)
+
+    cust_bn_days: Dict[str, List[int]] = {}
+    cust_bn_ids: Dict[str, List[int]] = {}
+    if not df_bn.empty:
+        cb = (
+            df_bn[["customer_id", "day", "bn_idx"]]
+            .drop_duplicates()
+            .sort_values(["customer_id", "day", "bn_idx"], kind="mergesort")
+        )
+        for cid, grp in cb.groupby("customer_id", sort=False):
+            cust_bn_days[str(cid)] = grp["day"].tolist()
+            cust_bn_ids[str(cid)] = grp["bn_idx"].tolist()
+
+    cust_targets = np.zeros((n_rows, NUM_CUST_CYCLE_HORIZONS), dtype=np.bool_)
+    cust_valid = np.zeros((n_rows, NUM_CUST_CYCLE_HORIZONS), dtype=np.bool_)
+    item_valid = np.zeros((n_rows, NUM_ITEM_FUTURE_HORIZONS), dtype=np.bool_)
+
+    csr_indptr = np.zeros((NUM_ITEM_FUTURE_HORIZONS, n_rows + 1), dtype=np.int64)
+    csr_lists: List[List[int]] = [[] for _ in range(NUM_ITEM_FUTURE_HORIZONS)]
+
+    for h_i, (_lo, hi) in enumerate(CUST_CYCLE_HORIZON_BOUNDS):
+        cust_valid[:, h_i] = (q_days_arr + int(hi)) < split_end_day
+    for h_i, (_lo, hi) in enumerate(ITEM_FUTURE_HORIZON_BOUNDS):
+        item_valid[:, h_i] = (q_days_arr + int(hi)) < split_end_day
+
+    for row_i in range(n_rows):
+        cid = str(customer_ids[row_i])
+        qd = int(q_days_arr[row_i])
+
+        # 1. Customer any-buy targets across 8 disjoint intervals
+        odays = cust_order_days.get(cid)
+        if odays:
+            for h_i, (lo, hi) in enumerate(CUST_CYCLE_HORIZON_BOUNDS):
+                if not cust_valid[row_i, h_i]:
+                    continue
+                pos = bisect_left(odays, qd + lo)
+                if pos < len(odays) and odays[pos] <= qd + hi:
+                    cust_targets[row_i, h_i] = True
+
+        # 2. Per-item future disjoint interval targets (CSR)
+        bdays = cust_bn_days.get(cid)
+        if bdays:
+            bids = cust_bn_ids[cid]
+            for h_i, (lo, hi) in enumerate(ITEM_FUTURE_HORIZON_BOUNDS):
+                if item_valid[row_i, h_i]:
+                    l_idx = bisect_left(bdays, qd + lo)
+                    r_idx = bisect_right(bdays, qd + hi)
+                    if r_idx > l_idx:
+                        # Deduplicate bn_idx within the same window
+                        seen = set(bids[l_idx:r_idx])
+                        csr_lists[h_i].extend(sorted(seen))
+                csr_indptr[h_i, row_i + 1] = len(csr_lists[h_i])
+        else:
+            for h_i in range(NUM_ITEM_FUTURE_HORIZONS):
+                csr_indptr[h_i, row_i + 1] = len(csr_lists[h_i])
+
+    csr_indices = [np.asarray(lst, dtype=np.int16) for lst in csr_lists]
+    return {
+        "cust_targets": torch.from_numpy(cust_targets),
+        "cust_valid": torch.from_numpy(cust_valid),
+        "item_valid": torch.from_numpy(item_valid),
+        "item_csr_indptr": torch.from_numpy(csr_indptr),
+        "item_csr_indices": [torch.from_numpy(arr) for arr in csr_indices],
+        "split_end": str(split_end_ts.date()),
+        "cust_horizon_names": list(CUST_CYCLE_HORIZON_NAMES),
+        "item_future_horizon_names": list(ITEM_FUTURE_HORIZON_NAMES),
+    }
+
+
+def build_or_load_multi_horizon_cache(
+    *,
+    shared_meta: Mapping[str, Any],
+    tr_pos_meta: Mapping[str, Any],
+    va_pos_meta: Mapping[str, Any],
+    neg_tr_meta: Mapping[str, Any],
+    neg_va_meta: Mapping[str, Any],
+    dev_purchases: Optional[pd.DataFrame] = None,
+    prepared_root: Path = PREPARED_ROOT,
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    test_start: pd.Timestamp = TEST_START_V2,
+    force: bool = False,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Build or reuse sealed compact multi-horizon targets for pos/neg train & val splits."""
+    if dev_purchases is None:
+        dev_purchases = load_v2_development_purchases()
+    validate_development_events(dev_purchases, test_start)
+
+    identity = json_digest(
+        {
+            "version": MULTI_HORIZON_CACHE_VERSION,
+            "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
+            "test_start": str(pd.Timestamp(test_start).normalize()),
+            "item_bounds": list(ITEM_FUTURE_HORIZON_BOUNDS),
+            "cust_bounds": list(CUST_CYCLE_HORIZON_BOUNDS),
+            "inputs": input_digest(
+                (
+                    dev_purchases,
+                    shared_meta["universe"],
+                    tr_pos_meta["customer_ids"],
+                    tr_pos_meta["prediction_days"],
+                    va_pos_meta["customer_ids"],
+                    va_pos_meta["prediction_days"],
+                    neg_tr_meta["customer_ids"],
+                    neg_tr_meta["prediction_days"],
+                    neg_va_meta["customer_ids"],
+                    neg_va_meta["prediction_days"],
+                )
+            ),
+        }
+    )
+    cache_dir = Path(prepared_root) / "multi_horizon_targets" / identity
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = cache_dir / "manifest.json"
+    expected_files = ("pos_train.pt", "neg_train.pt", "pos_val.pt", "neg_val.pt")
+    if not force and manifest_path.is_file() and all((cache_dir / f).is_file() for f in expected_files):
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("identity") == identity and all(
+            manifest.get("output_sha256", {}).get(f) == file_digest(cache_dir / f) for f in expected_files
+        ):
+            print(f"[v2-mh] Reusing verified multi-horizon targets cache -> {manifest_path}", flush=True)
+            return cache_dir, manifest
+
+    t0 = time.perf_counter()
+    universe = shared_meta["universe"]
+    specs = (
+        ("pos_train.pt", tr_pos_meta, train_cutoff),
+        ("neg_train.pt", neg_tr_meta, train_cutoff),
+        ("pos_val.pt", va_pos_meta, test_start),
+        ("neg_val.pt", neg_va_meta, test_start),
+    )
+    stats: Dict[str, Any] = {}
+    for fname, meta, boundary in specs:
+        payload = build_split_multi_horizon_targets(
+            dev_purchases,
+            universe,
+            customer_ids=meta["customer_ids"],
+            prediction_days=meta["prediction_days"],
+            split_end=boundary,
+            test_start=test_start,
+        )
+        atomic_torch_save(payload, cache_dir / fname)
+        ct = payload["cust_targets"].numpy()
+        cv = payload["cust_valid"].numpy()
+        stats[fname] = {
+            "rows": int(ct.shape[0]),
+            "cust_valid_counts": [int(cv[:, i].sum()) for i in range(NUM_CUST_CYCLE_HORIZONS)],
+            "cust_pos_rates": [
+                round(float(ct[cv[:, i], i].mean()), 4) if int(cv[:, i].sum()) > 0 else None
+                for i in range(NUM_CUST_CYCLE_HORIZONS)
+            ],
+            "item_nnz": [int(len(idx)) for idx in payload["item_csr_indices"]],
+        }
+
+    manifest = {
+        "version": MULTI_HORIZON_CACHE_VERSION,
+        "identity": identity,
+        "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
+        "test_start": str(pd.Timestamp(test_start).normalize()),
+        "item_future_horizons": list(ITEM_FUTURE_HORIZON_NAMES),
+        "cust_cycle_horizons": list(CUST_CYCLE_HORIZON_NAMES),
+        "stats": stats,
+        "output_sha256": {f: file_digest(cache_dir / f) for f in expected_files},
+        "elapsed_seconds": float(time.perf_counter() - t0),
+    }
+    atomic_json(manifest, manifest_path, overwrite=True)
+    print(f"[v2-mh] Built multi-horizon target cache in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
+    return cache_dir, manifest
+
+
+def load_multi_horizon_cache(cache_dir: Path) -> Dict[str, Dict[str, Any]]:
+    cache_dir = Path(cache_dir)
+    return {
+        key: torch.load(cache_dir / f"{key}.pt", map_location="cpu", weights_only=False)
+        for key in ("pos_train", "neg_train", "pos_val", "neg_val")
+    }
+
+
+def materialize_mixed_multi_horizon_batch(
+    *,
+    global_indices: np.ndarray,
+    n_pos: int,
+    pos_mh: Mapping[str, Any],
+    neg_mh: Mapping[str, Any],
+    n_bn: int,
+    dev: torch.device,
+) -> Dict[str, torch.Tensor]:
+    """Materialize `(B, 4, n_bn)` bool item targets + `(B, 8)` customer cycle targets for a mixed batch."""
+    b_size = len(global_indices)
+    is_neg = global_indices >= n_pos
+    pos_sel = np.where(~is_neg)[0]
+    neg_sel = np.where(is_neg)[0]
+    pos_local = global_indices[pos_sel]
+    neg_local = global_indices[neg_sel] - n_pos
+
+    cust_targets = torch.zeros((b_size, NUM_CUST_CYCLE_HORIZONS), dtype=torch.bool)
+    cust_valid = torch.zeros((b_size, NUM_CUST_CYCLE_HORIZONS), dtype=torch.bool)
+    item_valid = torch.zeros((b_size, NUM_ITEM_FUTURE_HORIZONS), dtype=torch.bool)
+    item_targets = torch.zeros((b_size, NUM_ITEM_FUTURE_HORIZONS, n_bn), dtype=torch.bool)
+
+    def _fill(slot_positions: np.ndarray, local_rows: np.ndarray, src: Mapping[str, Any]) -> None:
+        if len(slot_positions) == 0:
+            return
+        row_t = torch.from_numpy(local_rows.astype(np.int64))
+        slot_t = torch.from_numpy(slot_positions.astype(np.int64))
+        cust_targets[slot_t] = src["cust_targets"][row_t]
+        cust_valid[slot_t] = src["cust_valid"][row_t]
+        item_valid[slot_t] = src["item_valid"][row_t]
+        indptr = src["item_csr_indptr"].numpy()
+        indices_list = [arr.numpy() for arr in src["item_csr_indices"]]
+        for h_i in range(NUM_ITEM_FUTURE_HORIZONS):
+            h_indptr = indptr[h_i]
+            h_idx = indices_list[h_i]
+            for s_pos, l_row in zip(slot_positions, local_rows, strict=True):
+                a = int(h_indptr[l_row])
+                b = int(h_indptr[l_row + 1])
+                if b > a:
+                    cols = torch.from_numpy(h_idx[a:b].astype(np.int64))
+                    item_targets[int(s_pos), h_i, cols] = True
+
+    _fill(pos_sel, pos_local, pos_mh)
+    _fill(neg_sel, neg_local, neg_mh)
+
+    return {
+        "mh_cust_targets": cust_targets.to(dev),
+        "mh_cust_valid": cust_valid.to(dev),
+        "mh_item_valid": item_valid.to(dev),
+        "mh_item_targets": item_targets.to(dev),
+    }
+
+
+def iter_paired_pos_neg_indices(
+    pos_customer_ids: Sequence[str],
+    neg_customer_ids: Sequence[str],
+    batch_size: int,
+    generator: torch.Generator,
+) -> Iterator[np.ndarray]:
+    """Yield mixed pos+neg batches while co-locating same-customer (pos, neg) pairs inside batches.
+
+    Preserves 100% exact epoch dataset coverage (zero duplicate rows, zero dropped rows) so
+    within-customer pairwise cycle ranking loss sees dense same-customer contrasts every batch.
+    """
+    n_pos = len(pos_customer_ids)
+    n_neg = len(neg_customer_ids)
+    if n_pos + n_neg == 0:
+        return
+
+    by_cust_pos: Dict[str, List[int]] = defaultdict(list)
+    by_cust_neg: Dict[str, List[int]] = defaultdict(list)
+    for i, c in enumerate(pos_customer_ids):
+        by_cust_pos[str(c)].append(i)
+    for j, c in enumerate(neg_customer_ids):
+        by_cust_neg[str(c)].append(n_pos + j)
+
+    # Shuffle within each customer deterministically using `generator`
+    seed_int = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
+    rng = np.random.default_rng(seed_int)
+
+    pairs: List[Tuple[int, int]] = []
+    singles: List[int] = []
+    all_custs = sorted(set(by_cust_pos.keys()) | set(by_cust_neg.keys()))
+    for c in all_custs:
+        ps = by_cust_pos.get(c, [])
+        ns = by_cust_neg.get(c, [])
+        if len(ps) > 1:
+            rng.shuffle(ps)
+        if len(ns) > 1:
+            rng.shuffle(ns)
+        k = min(len(ps), len(ns))
+        for idx in range(k):
+            pairs.append((ps[idx], ns[idx]))
+        if len(ps) > k:
+            singles.extend(ps[k:])
+        if len(ns) > k:
+            singles.extend(ns[k:])
+
+    # Shuffle pairs and singles, then interleave proportionally into a flat index array
+    if pairs:
+        p_ord = rng.permutation(len(pairs))
+        pairs = [pairs[int(k)] for k in p_ord]
+    if singles:
+        s_ord = rng.permutation(len(singles))
+        singles = [singles[int(k)] for k in s_ord]
+
+    # Build batches of `batch_size`, keeping paired items together inside the same batch
+    ordered: List[int] = []
+    p_ptr = 0
+    s_ptr = 0
+    n_pairs = len(pairs)
+    n_singles = len(singles)
+    total_units = n_pairs + n_singles
+    if total_units > 0:
+        unit_is_pair = np.zeros(total_units, dtype=np.bool_)
+        unit_is_pair[:n_pairs] = True
+        rng.shuffle(unit_is_pair)
+        for is_p in unit_is_pair:
+            if is_p:
+                a, b = pairs[p_ptr]
+                ordered.append(a)
+                ordered.append(b)
+                p_ptr += 1
+            else:
+                ordered.append(singles[s_ptr])
+                s_ptr += 1
+
+    arr = np.asarray(ordered, dtype=np.int64)
+    for start in range(0, len(arr), int(batch_size)):
+        yield arr[start : start + int(batch_size)]
+
+
+def customer_cycle_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    customer_group_ids: torch.Tensor,
+    *,
+    sample_weight: Optional[torch.Tensor] = None,
+    bce_weight: float = 0.5,
+    pairwise_weight: float = 0.5,
+) -> Dict[str, torch.Tensor]:
+    """Compute masked multi-horizon customer any-buy BCE + within-customer pairwise cycle ranking loss.
+
+    All operations are strictly branchless and TPU/bf16 safe (float32 accumulation).
+    """
+    lg = logits.float()
+    tgt = targets.float()
+    vm = valid_mask.bool()
+    b_size = lg.size(0)
+    w = (
+        torch.ones((b_size,), dtype=torch.float32, device=lg.device)
+        if sample_weight is None
+        else sample_weight.to(device=lg.device, dtype=torch.float32)
+    )
+
+    # 1. Right-censoring masked multi-horizon BCE
+    bce_raw = F.binary_cross_entropy_with_logits(lg, tgt, reduction="none")
+    bce_masked = torch.where(vm, bce_raw, torch.zeros_like(bce_raw))
+    w_2d = w[:, None] * vm.float()
+    bce_denom = w_2d.sum()
+    has_bce = bce_denom > 0.0
+    loss_bce = torch.where(has_bce, (w_2d * bce_masked).sum() / torch.where(has_bce, bce_denom, torch.ones_like(bce_denom)), torch.zeros_like(bce_denom))
+
+    # 2. Within-customer pairwise cycle ranking loss: softplus(-(s_i - s_j)) where c_i == c_j, y_i == 1, y_j == 0
+    same_c = (customer_group_ids[:, None] == customer_group_ids[None, :]) & (customer_group_ids[:, None] >= 0)
+    # Shape: (B, B, H)
+    valid_pair = (
+        same_c[:, :, None]
+        & vm[:, None, :]
+        & vm[None, :, :]
+        & (targets[:, None, :].bool())
+        & (~targets[None, :, :].bool())
+    )
+    diff = lg[:, None, :] - lg[None, :, :]
+    pair_loss_mat = F.softplus(-diff)
+    pair_w = (0.5 * (w[:, None] + w[None, :]))[:, :, None] * valid_pair.float()
+    pair_denom = pair_w.sum()
+    has_pair = pair_denom > 0.0
+    loss_pair = torch.where(
+        has_pair,
+        (pair_w * torch.where(valid_pair, pair_loss_mat, torch.zeros_like(pair_loss_mat))).sum()
+        / torch.where(has_pair, pair_denom, torch.ones_like(pair_denom)),
+        torch.zeros_like(pair_denom),
+    )
+
+    total = float(bce_weight) * loss_bce + float(pairwise_weight) * loss_pair
+    return {
+        "loss": total,
+        "cust_cycle_bce": loss_bce,
+        "cust_cycle_pair": loss_pair,
+    }
+
+
+def compute_multi_horizon_item_losses(
+    *,
+    main_horizon_logits: Optional[torch.Tensor],
+    unseen_horizon_logits: Optional[torch.Tensor],
+    item_targets: torch.Tensor,
+    item_valid: torch.Tensor,
+    allowed_bn: torch.Tensor,
+    unseen_bn: torch.Tensor,
+    first_observed: torch.Tensor,
+    horizon_loss_fn: Any,
+    sample_weight: Optional[torch.Tensor] = None,
+    valid_batch_mask: Optional[torch.Tensor] = None,
+    separated_main_targets: bool = True,
+    unseen_head_weight: float = 1.0,
+) -> torch.Tensor:
+    """Compute disjoint future-interval item losses (`1_7d, 8_16d, 17_30d, 31_60d`) on Main & Option A heads.
+
+    Strictly applies right-censoring validity mask `item_valid[:, h]` (`q_day + hi < TRAIN_CUTOFF_V2`).
+    """
+    dev = item_targets.device
+    b_size = item_targets.size(0)
+    w_base = (
+        torch.ones((b_size,), dtype=torch.float32, device=dev)
+        if sample_weight is None
+        else sample_weight.to(device=dev, dtype=torch.float32)
+    )
+    if valid_batch_mask is not None:
+        w_base = torch.where(valid_batch_mask.bool(), w_base, torch.zeros_like(w_base))
+    zeros_w = torch.zeros_like(w_base)
+    returning = ~first_observed.bool()
+    allowed = allowed_bn.bool()
+    unseen = unseen_bn.bool()
+
+    total = torch.zeros((), dtype=torch.float32, device=dev)
+    n_h = item_targets.size(1)
+
+    for h_i in range(n_h):
+        h_valid = item_valid[:, h_i].bool()
+        if valid_batch_mask is not None:
+            h_valid = h_valid & valid_batch_mask.bool()
+        tgt_h = item_targets[:, h_i, :].bool()
+
+        if main_horizon_logits is not None:
+            if separated_main_targets:
+                active_m = h_valid & returning
+                mask_m = allowed & (~(tgt_h & unseen)) & active_m[:, None]
+                y_m = (tgt_h & (~unseen)).float() * mask_m.float()
+                w_m = torch.where(active_m, w_base, zeros_w)
+            else:
+                mask_m = allowed & h_valid[:, None]
+                y_m = tgt_h.float() * mask_m.float()
+                w_m = torch.where(h_valid, w_base, zeros_w)
+            lg_m = main_horizon_logits[:, :, h_i].float()
+            total = total + horizon_loss_fn(lg_m, y_m, candidate_mask=mask_m, sample_weight=w_m)["loss"]
+
+        if unseen_horizon_logits is not None:
+            unseen_m = unseen & allowed
+            y_u = (tgt_h & unseen_m).float()
+            # Supervise Option A on rows with unseen future hits OR valid uncensored rows with zero hits
+            mask_u = unseen_m & h_valid[:, None]
+            w_u = torch.where(h_valid, w_base, zeros_w)
+            lg_u = unseen_horizon_logits[:, :, h_i].float()
+            total = total + float(unseen_head_weight) * horizon_loss_fn(
+                lg_u, y_u * mask_u.float(), candidate_mask=mask_u, sample_weight=w_u
+            )["loss"]
+
+    return total
+
+
+@torch.no_grad()
+def evaluate_multi_horizon_item_validation(
+    model: Any,
+    *,
+    va_pos_meta: Mapping[str, Any],
+    va_neg_meta: Mapping[str, Any],
+    va_pos_cand38_mm: Any,
+    va_pos_extra5_mm: Any,
+    va_neg_cand38_mm: Any,
+    va_neg_extra5_mm: Any,
+    va_pos_mh: Mapping[str, Any],
+    va_neg_mh: Mapping[str, Any],
+    prod_inputs_dev: Mapping[str, Any],
+    dev: torch.device,
+    batch_size: int = 128,
+    va_pos_item_timing2_mm: Optional[Any] = None,
+    va_neg_item_timing2_mm: Optional[Any] = None,
+    va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    include_due_delta_features: bool = True,
+    use_replenishment_timing_43: bool = True,
+    product_prior_median_gap_days: Optional[np.ndarray] = None,
+    product_prior_std_gap_days: Optional[np.ndarray] = None,
+    fallback_cust_median_gap_days: float = 30.0,
+    fallback_cust_std_gap_days: float = 15.0,
+) -> Dict[str, Any]:
+    """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
+    from .confident_metrics import _safe_auc
+    from .negative_dates import build_mixed_wave2_batch
+
+    if getattr(model, "item_horizon_head", None) is None:
+        return {}
+
+    model.eval()
+    v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    n_pos = len(va_pos_meta["customer_ids"])
+    n_neg = len(va_neg_meta["customer_ids"])
+    n_tot = n_pos + n_neg
+    n_bn = int(va_pos_meta["allowed_bn"].shape[1])
+    n_h = NUM_ITEM_FUTURE_HORIZONS
+
+    bce_sum = np.zeros(n_h, dtype=np.float64)
+    brier_sum = np.zeros(n_h, dtype=np.float64)
+    n_items = np.zeros(n_h, dtype=np.int64)
+    pos_prob_sum = np.zeros(n_h, dtype=np.float64)
+    pos_cnt = np.zeros(n_h, dtype=np.int64)
+    neg_prob_sum = np.zeros(n_h, dtype=np.float64)
+    neg_cnt = np.zeros(n_h, dtype=np.int64)
+    date_y_list: List[List[int]] = [[] for _ in range(n_h)]
+    date_s_list: List[List[float]] = [[] for _ in range(n_h)]
+    date_maxp_pos: List[List[float]] = [[] for _ in range(n_h)]
+    date_maxp_neg: List[List[float]] = [[] for _ in range(n_h)]
+
+    all_idx = np.arange(n_tot, dtype=np.int64)
+    for start in range(0, n_tot, int(batch_size)):
+        idx = all_idx[start : start + int(batch_size)]
+        inp, meta_b = build_mixed_wave2_batch(
+            global_indices=idx,
+            pos_meta=va_pos_meta,
+            neg_meta=va_neg_meta,
+            pos_cand38_mm=va_pos_cand38_mm,
+            pos_extra5_mm=va_pos_extra5_mm,
+            neg_cand38_mm=va_neg_cand38_mm,
+            neg_extra5_mm=va_neg_extra5_mm,
+            dev=dev,
+            pos_item_timing2_mm=va_pos_item_timing2_mm,
+            neg_item_timing2_mm=va_neg_item_timing2_mm,
+            pos_cust_timing4=va_pos_cust_timing4,
+            include_due_delta_features=include_due_delta_features,
+            use_replenishment_timing_43=use_replenishment_timing_43,
+            product_prior_median_gap_days=product_prior_median_gap_days,
+            product_prior_std_gap_days=product_prior_std_gap_days,
+            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+            fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+        )
+        mh_b = materialize_mixed_multi_horizon_batch(
+            global_indices=idx, n_pos=n_pos, pos_mh=va_pos_mh, neg_mh=va_neg_mh, n_bn=n_bn, dev=dev
+        )
+        res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+        mh_main = res["item_horizon_logits"]
+        mh_unseen = res["unseen_item_horizon_logits"]
+        if mh_main is None:
+            return {}
+        unseen_m = meta_b["unseen_bn"].bool().unsqueeze(-1)
+        routed = torch.where(unseen_m, mh_unseen, mh_main) if mh_unseen is not None else mh_main
+        allowed = meta_b["allowed_bn"].bool()
+
+        for h_i in range(n_h):
+            hv = mh_b["mh_item_valid"][:, h_i].bool()
+            if not bool(hv.any()):
+                continue
+            lg_h = routed[hv, :, h_i].float()
+            alw_h = allowed[hv]
+            tgt_h = mh_b["mh_item_targets"][hv, h_i, :].bool() & alw_h
+
+            safe_lg = torch.where(alw_h, lg_h, torch.zeros_like(lg_h))
+            probs = torch.sigmoid(safe_lg)
+            bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_h.float(), reduction="none")
+            brier = (probs - tgt_h.float()).pow(2)
+
+            bce_sum[h_i] += float(bce[alw_h].double().sum().item())
+            brier_sum[h_i] += float(brier[alw_h].double().sum().item())
+            n_items[h_i] += int(alw_h.sum().item())
+
+            pos_m = tgt_h & alw_h
+            neg_m = (~tgt_h) & alw_h
+            if bool(pos_m.any()):
+                pos_prob_sum[h_i] += float(probs[pos_m].double().sum().item())
+                pos_cnt[h_i] += int(pos_m.sum().item())
+            if bool(neg_m.any()):
+                neg_prob_sum[h_i] += float(probs[neg_m].double().sum().item())
+                neg_cnt[h_i] += int(neg_m.sum().item())
+
+            # Date-level any-buy inside window [lo, hi] via Noisy-OR S_h = sum softplus(z)
+            s_vec = torch.where(alw_h, F.softplus(safe_lg), torch.zeros_like(safe_lg)).sum(dim=-1)
+            max_p = torch.where(alw_h, probs, torch.zeros_like(probs)).max(dim=-1).values
+            has_any = tgt_h.any(dim=-1)
+            for y_v, s_v, mp_v in zip(has_any.cpu().tolist(), s_vec.cpu().tolist(), max_p.cpu().tolist(), strict=True):
+                date_y_list[h_i].append(1 if y_v else 0)
+                date_s_list[h_i].append(float(s_v))
+                if y_v:
+                    date_maxp_pos[h_i].append(float(mp_v))
+                else:
+                    date_maxp_neg[h_i].append(float(mp_v))
+
+    out: Dict[str, Any] = {}
+    for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+        lo, hi = ITEM_FUTURE_HORIZON_BOUNDS[h_i]
+        ys = np.asarray(date_y_list[h_i], dtype=np.int32)
+        ss = np.asarray(date_s_list[h_i], dtype=np.float64)
+        out[h_name] = {
+            "window_days": [lo, hi],
+            "valid_dates": int(len(ys)),
+            "date_any_buy_rate": float(ys.mean()) if len(ys) > 0 else None,
+            "bce_all": float(bce_sum[h_i] / max(n_items[h_i], 1)) if n_items[h_i] > 0 else None,
+            "brier_all": float(brier_sum[h_i] / max(n_items[h_i], 1)) if n_items[h_i] > 0 else None,
+            "mean_prob_bought_item": float(pos_prob_sum[h_i] / pos_cnt[h_i]) if pos_cnt[h_i] > 0 else None,
+            "mean_prob_unbought_item": float(neg_prob_sum[h_i] / neg_cnt[h_i]) if neg_cnt[h_i] > 0 else None,
+            "bought_item_count": int(pos_cnt[h_i]),
+            "mean_max_prob_buy_window": float(np.mean(date_maxp_pos[h_i])) if date_maxp_pos[h_i] else None,
+            "mean_max_prob_empty_window": float(np.mean(date_maxp_neg[h_i])) if date_maxp_neg[h_i] else None,
+            "window_any_buy_roc_auc": _safe_auc(ys, ss)[0] if len(ys) > 0 else None,
+        }
+    return out
