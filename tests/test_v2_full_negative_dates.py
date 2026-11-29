@@ -1953,3 +1953,191 @@ def test_audit_regressions_all_findings(tmp_path: Path, monkeypatch):
     assert hm0["date_any_buy_rate"] == pytest.approx(0.25)
     assert hm0["pos_window_unbought_valid_dates"] == 1
     assert hm0["pos_window_unbought_max_prob_p95"] is not None
+
+
+def test_rcr_strict_propriety_cust_mlp_timing_and_mh_aux60_disabled(tmp_path: Path):
+    """Verify RCR strict propriety (zero grad at true marginals), 7 cust timing features in MLPs,
+    auto-detection of legacy vs 7-cust-MLP checkpoints, aux_60d disabled in MH mode, and cycle head off."""
+    from recommender.experiments.v2_full.replenishment_timing import (
+        CUST_11_REPLENISHMENT_MLP_INDICES,
+        NUM_CAND_43_TIMING_FEATURES,
+        NUM_CUST_11_TIMING_FEATURES,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        _infer_wave2_cfg_from_state,
+        _make_wave2_model,
+        evaluate_existing_checkpoint_on_neg_dates,
+        train_and_eval_negative_dates,
+    )
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss
+    from recommender.experiments.v2_full.wave2b_models import strip_wave2b_training_aux
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    # 1. Exact strict propriety check on WeightedRankerLoss(listwise_mode="rcr")
+    crit_rcr = WeightedRankerLoss(
+        pos_weight=1.0,
+        bce_weight=0.7,
+        bce_reduction="sum_per_basket",
+        listwise_weight=1.0,
+        listwise_mode="rcr",
+    )
+    # 1a. Auditor's 2-product (0.8, 0.2) counterexample
+    p_true = torch.tensor([0.8, 0.2], dtype=torch.float64)
+    z = torch.logit(p_true).clone().detach().requires_grad_(True)
+    y_pair = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+    w_pair = torch.tensor([0.8, 0.2], dtype=torch.float64)
+    out = crit_rcr(z.unsqueeze(0).expand(2, 2), y_pair, sample_weight=w_pair)
+    out["loss"].backward()
+    assert z.grad is not None and float(z.grad.abs().max().item()) < 1e-12
+
+    # 1b. Correlated multi-item baskets + 40% empty dates
+    Y = torch.tensor(
+        [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0]],
+        dtype=torch.float64,
+    )
+    W = torch.tensor([0.40, 0.20, 0.25, 0.15], dtype=torch.float64)
+    p_marg = (W[:, None] * Y).sum(dim=0)
+    z_m = torch.logit(p_marg).clone().detach().requires_grad_(True)
+    out_m = crit_rcr(z_m.unsqueeze(0).expand_as(Y), Y, sample_weight=W)
+    out_m["loss"].backward()
+    assert z_m.grad is not None and float(z_m.grad.abs().max().item()) < 1e-12
+
+    # 1c. All-empty batch and extreme logits stay finite
+    z_e = torch.tensor([[-50.0, -45.0, -6.0]], dtype=torch.float32, requires_grad=True)
+    out_e = crit_rcr(z_e, torch.zeros_like(z_e))
+    assert torch.isfinite(out_e["loss"]) and float(out_e["list_loss"].item()) == 0.0
+    out_e["loss"].backward()
+    assert z_e.grad is not None and torch.isfinite(z_e.grad).all()
+
+    # 2. Model wiring: 7 customer replenishment features in Main & Option A MLPs + legacy vs new auto-detection
+    n_bn, n_tr_bn, seq_len = 8, 6, 6
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    legacy_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_candidate_features": 42,
+        "num_customer_features": 7,
+        "num_pairwise_bias_features": 42,
+        "cust_mlp_feature_indices": (),
+    }
+    leg_m = _make_wave2_model(sh, legacy_cfg, training_aux=False, seed=42, dev=torch.device("cpu"))
+    assert leg_m.num_cust_mlp_features == 0
+    inferred_leg = _infer_wave2_cfg_from_state(leg_m.state_dict(), DEFAULT_NEG_DATES_MODEL_CFG)
+    assert tuple(inferred_leg["cust_mlp_feature_indices"]) == ()
+    leg_reload = _make_wave2_model(sh, inferred_leg, training_aux=False, seed=42, dev=torch.device("cpu"))
+    leg_reload.load_state_dict(leg_m.state_dict(), strict=True)
+
+    mh_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_candidate_features": NUM_CAND_43_TIMING_FEATURES,
+        "num_customer_features": NUM_CUST_11_TIMING_FEATURES,
+        "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES,
+        "cust_mlp_feature_indices": CUST_11_REPLENISHMENT_MLP_INDICES,
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": 4,
+        "num_cust_cycle_horizons": 0,
+    }
+    new_m = _make_wave2_model(sh, mh_cfg, training_aux=True, seed=42, dev=torch.device("cpu"))
+    assert new_m.num_cust_mlp_features == 7
+    assert new_m.option_a_head is not None and new_m.option_a_head.num_cust_mlp_features == 7
+    assert new_m.aux_60d_head is None and new_m.option_a_head.aux_60d_head is None
+    assert new_m.customer_cycle_head is None
+    inferred_new = _infer_wave2_cfg_from_state(strip_wave2b_training_aux(new_m.state_dict()), {"d_model": 32, "mlp_widths": (64, 32)})
+    assert tuple(inferred_new["cust_mlp_feature_indices"]) == CUST_11_REPLENISHMENT_MLP_INDICES
+    new_reload = _make_wave2_model(sh, inferred_new, training_aux=False, seed=42, dev=torch.device("cpu"))
+    new_reload.load_state_dict(strip_wave2b_training_aux(new_m.state_dict()), strict=True)
+
+    # 3. 1-epoch smoke train + eval with RCR, 7 cust MLP timing features, aux_60d=False, cycle head off
+    tr_base = int((pd.Timestamp("2025-09-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=51)
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=52)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=53)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=54)
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+
+    def _mk_mh(n_r: int):
+        indptr = torch.zeros((4, n_r + 1), dtype=torch.long)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n_r):
+                if (r + h) % 3 == 0:
+                    lst.append((r + h) % n_tr_bn)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_r, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_r, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_r, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    mh_bundle = {"pos_train": _mk_mh(8), "neg_train": _mk_mh(8), "pos_val": _mk_mh(6), "neg_val": _mk_mh(6)}
+    out_dir = tmp_path / "rcr_mh_out"
+    summary = train_and_eval_negative_dates(
+        run_name="rcr_mh_smoke",
+        shared_meta=sh,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        cust_cycle_bce_weight=0.0,
+        cust_cycle_pair_weight=0.0,
+        listwise_mode="rcr",
+        model_cfg=mh_cfg,
+        gap_priors=None,
+        out_dir=out_dir,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        dev=torch.device("cpu"),
+    )
+    assert summary["loss_config"]["listwise_mode"] == "rcr"
+    assert summary["loss_config"]["aux_60d_enabled"] is False
+    ev_rep = evaluate_existing_checkpoint_on_neg_dates(
+        out_dir / "best_calibrated.pt",
+        shared_meta=sh,
+        va_pos_meta=va_p,
+        neg_va_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        neg_va_cand38_mm=va_n_c38,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        model_cfg=mh_cfg,
+        gap_priors=None,
+        dev=torch.device("cpu"),
+        batch_size=8,
+    )
+    assert ev_rep["inferred_feature_dims"]["num_cust_mlp_features"] == 7
+    assert set(ev_rep["evaluation"]["item_horizon_metrics"].keys()) == {"1_7d", "8_16d", "17_30d", "31_60d"}

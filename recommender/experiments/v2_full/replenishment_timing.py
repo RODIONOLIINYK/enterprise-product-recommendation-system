@@ -81,6 +81,24 @@ CUST_11_TIMING_FEATURE_NAMES: Tuple[str, ...] = CUST_7_FEATURE_NAMES + CUST_TIMI
 NUM_CUST_11_TIMING_FEATURES: int = len(CUST_11_TIMING_FEATURE_NAMES)
 assert NUM_CUST_11_TIMING_FEATURES == 11
 
+# The 7 bounded customer replenishment/cadence features from CUST_11 (excluding payment deferral cols 3..6)
+# fed directly into Main & Option A item scoring MLPs so every horizon head (1d..31_60d) directly reads
+# customer-level recency, 30d/90d frequency, cycle due-z, bell-curve peak, gap trend, and cadence confidence.
+CUST_11_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10)
+CUST_11_REPLENISHMENT_MLP_NAMES: Tuple[str, ...] = tuple(
+    CUST_11_TIMING_FEATURE_NAMES[i] for i in CUST_11_REPLENISHMENT_MLP_INDICES
+)
+assert CUST_11_REPLENISHMENT_MLP_NAMES == (
+    "customer_age",
+    "customer_30d_activity",
+    "customer_90d_activity",
+    "cust_due_z_norm",
+    "cust_cycle_peak",
+    "cust_gap_trend",
+    "cust_cadence_conf",
+)
+NUM_CUST_REPLENISHMENT_MLP_FEATURES: int = len(CUST_11_REPLENISHMENT_MLP_INDICES)
+
 ITEM_TIMING_2_NAMES: Tuple[str, ...] = (
     "item_qty_due_z_norm",
     "item_cycle_peak",

@@ -100,6 +100,7 @@ from .negative_dates import (
     slice_split_meta,
 )
 from .replenishment_timing import (
+    CUST_11_REPLENISHMENT_MLP_INDICES,
     NUM_CAND_43_TIMING_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
     assemble_cand_43_timing,
@@ -151,6 +152,7 @@ DEFAULT_NEG_DATES_MODEL_CFG: Dict[str, Any] = {
     "num_candidate_features": NUM_CAND_43_TIMING_FEATURES,
     "num_customer_features": NUM_CUST_11_TIMING_FEATURES,
     "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES,
+    "cust_mlp_feature_indices": CUST_11_REPLENISHMENT_MLP_INDICES,
     "option_a_unseen_head": True,
     "unseen_dropout_cold_prob": 0.0,
     "separated_main_targets": True,
@@ -399,6 +401,11 @@ def _make_wave2_model(
         model_cfg.get("num_customer_features", NUM_CUST_8_FEATURES if use_due else NUM_CUST_7_FEATURES)
     )
     n_bias = int(model_cfg.get("num_pairwise_bias_features", n_cand))
+    cust_mlp_idx = (
+        tuple(int(i) for i in model_cfg.get("cust_mlp_feature_indices", ()))
+        if (use_due and n_cust == NUM_CUST_11_TIMING_FEATURES)
+        else ()
+    )
     return Wave2BE2ERanker(
         product_attr_vocab_sizes={k: len(v) for k, v in enrichment["product_vocabs"].items()},
         num_cities=len(vocabs["city_vocab"]) + 1,
@@ -421,9 +428,10 @@ def _make_wave2_model(
         mlp_widths=tuple(int(w) for w in model_cfg["mlp_widths"]),
         attr_emb_dim=int(model_cfg.get("attr_emb_dim", 16)),
         dropout=float(model_cfg.get("dropout", 0.12)),
-        aux_60d_enabled=training_aux,
+        aux_60d_enabled=training_aux and bool(model_cfg.get("aux_60d_enabled", True)),
         num_item_future_horizons=int(model_cfg.get("num_item_future_horizons", 0)),
         num_cust_cycle_horizons=(int(model_cfg.get("num_cust_cycle_horizons", 0)) if training_aux else 0),
+        cust_mlp_feature_indices=cust_mlp_idx,
         seed=seed,
     ).to(dev)
 
@@ -968,8 +976,8 @@ def train_and_eval_negative_dates(
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
     item_horizon_bce_weight: float = 0.15,
     item_horizon_listwise_weight: float = 0.15,
-    cust_cycle_bce_weight: float = 0.5,
-    cust_cycle_pair_weight: float = 0.5,
+    cust_cycle_bce_weight: float = 0.0,
+    cust_cycle_pair_weight: float = 0.0,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     out_dir: Path,
@@ -985,6 +993,7 @@ def train_and_eval_negative_dates(
     bce_weight: float = 0.7,
     bce_reduction: str = "sum_per_basket",
     listwise_weight: float = 1.0,
+    listwise_mode: str = "rcr",
     confident_fp_weight: float = 0.0,
     confident_fp_gamma: float = 2.0,
     noisy_or_date_weight: float = 0.0,
@@ -1056,6 +1065,7 @@ def train_and_eval_negative_dates(
         listwise_weight=listwise_weight,
         bce_weight=bce_weight,
         bce_reduction=bce_reduction,
+        listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
         noisy_or_date_weight=noisy_or_date_weight,
@@ -1070,6 +1080,7 @@ def train_and_eval_negative_dates(
         listwise_weight=listwise_weight,
         bce_weight=bce_weight,
         bce_reduction=bce_reduction,
+        listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
         noisy_or_date_weight=noisy_or_date_weight,
@@ -1085,13 +1096,19 @@ def train_and_eval_negative_dates(
             bce_weight=item_horizon_bce_weight,
             bce_reduction=bce_reduction,
             listwise_weight=item_horizon_listwise_weight,
+            listwise_mode=listwise_mode,
         ).to(dev)
         if multi_horizon_data is not None
         else None
     )
 
+    use_cust_cycle = (
+        multi_horizon_data is not None
+        and getattr(model, "customer_cycle_head", None) is not None
+        and (float(cust_cycle_bce_weight) > 0.0 or float(cust_cycle_pair_weight) > 0.0)
+    )
     all_tr_cust_group_ids: Optional[np.ndarray] = None
-    if multi_horizon_data is not None:
+    if use_cust_cycle:
         all_cids_tr = list(tr_pos_meta["customer_ids"]) + list(neg_tr_meta["customer_ids"])
         cid_to_gid = {c: i for i, c in enumerate(sorted(set(all_cids_tr)))}
         all_tr_cust_group_ids = np.asarray([cid_to_gid[c] for c in all_cids_tr], dtype=np.int64)
@@ -1120,8 +1137,9 @@ def train_and_eval_negative_dates(
     print(
         f"\n[v2-neg-train] {run_name}: opt={optimizer_cfg} | train_pos={n_pos:,} + train_neg={n_neg:,} | "
         f"val_pos={len(va_pos_meta['customer_ids']):,} + val_neg={len(neg_va_meta['customer_ids']):,} | "
-        f"due_delta_feats={use_due} (cand={model.num_candidate_features}, cust={model.num_customer_features}) | "
-        f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}, "
+        f"due_delta_feats={use_due} (cand={model.num_candidate_features}, cust={model.num_customer_features}, cust_mlp={model.num_cust_mlp_features}) | "
+        f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}({listwise_mode}), "
+        f"aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
         f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
@@ -1143,7 +1161,7 @@ def train_and_eval_negative_dates(
 
         batch_iter = (
             iter_paired_pos_neg_indices(tr_pos_meta["customer_ids"], neg_tr_meta["customer_ids"], batch_size, gen)
-            if multi_horizon_data is not None
+            if use_cust_cycle
             else iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
         )
         for global_idx in batch_iter:
@@ -1185,10 +1203,16 @@ def train_and_eval_negative_dates(
 
             loss_dict = compute_wave2_weighted_separated_losses(
                 main_logits=res["output"].logits,
-                main_aux_60d_logits=res["aux_60d_logits"] if meta_b["aux_60d_bn"] is not None else None,
+                main_aux_60d_logits=(
+                    res["aux_60d_logits"]
+                    if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                    else None
+                ),
                 gen_unseen_logits=res["unseen_logits"] if option_a else None,
                 gen_unseen_aux_60d_logits=(
-                    res["unseen_aux_60d_logits"] if (option_a and meta_b["aux_60d_bn"] is not None) else None
+                    res["unseen_aux_60d_logits"]
+                    if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                    else None
                 ),
                 allowed_bn=meta_b["allowed_bn"],
                 unseen_bn=meta_b["unseen_bn"],
@@ -1244,7 +1268,7 @@ def train_and_eval_negative_dates(
                     unseen_head_weight=unseen_head_weight,
                 )
                 loss = loss + mh_item_loss
-                if res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
+                if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
                     gids_np = all_tr_cust_group_ids[global_idx].copy()
                     if valid_batch_mask is not None:
                         gids_np[real_b:] = -1
@@ -1517,6 +1541,8 @@ def train_and_eval_negative_dates(
             "bce_weight": float(bce_weight),
             "bce_reduction": str(bce_reduction),
             "listwise_weight": float(listwise_weight),
+            "listwise_mode": str(listwise_mode),
+            "aux_60d_enabled": bool(model.aux_60d_enabled),
             "confident_fp_weight": float(confident_fp_weight),
             "confident_fp_gamma": float(confident_fp_gamma),
             "noisy_or_date_weight": float(noisy_or_date_weight),
@@ -1596,6 +1622,30 @@ def _infer_wave2_cfg_from_state(
     else:
         eff_cfg["num_item_future_horizons"] = 0
     eff_cfg["num_cust_cycle_horizons"] = 0
+    mlp_layer_ids = sorted(
+        int(k.split(".")[1])
+        for k in state
+        if k.startswith("mlp_blocks.") and k.endswith(".0.weight") and len(k.split(".")) == 4 and k.split(".")[1].isdigit()
+    )
+    if mlp_layer_ids:
+        eff_cfg["mlp_widths"] = tuple(int(state[f"mlp_blocks.{i}.0.weight"].shape[0]) for i in mlp_layer_ids)
+    if "mlp_blocks.0.0.weight" in state:
+        mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
+        d_m = int(eff_cfg.get("d_model", 128))
+        n_c = int(eff_cfg.get("num_candidate_features", NUM_CAND_42_FEATURES))
+        extra_mlp = mlp_in - (3 * d_m + n_c)
+        if extra_mlp <= 0:
+            eff_cfg["cust_mlp_feature_indices"] = ()
+        else:
+            existing = tuple(int(i) for i in eff_cfg.get("cust_mlp_feature_indices", ()))
+            if len(existing) != extra_mlp:
+                if extra_mlp == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_11_TIMING_FEATURES:
+                    eff_cfg["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
+                else:
+                    raise ValueError(
+                        f"Cannot infer cust_mlp_feature_indices: mlp_in={mlp_in}, 3*d_model+n_cand={3 * d_m + n_c}, "
+                        f"extra_mlp={extra_mlp}, num_customer_features={eff_cfg.get('num_customer_features')}."
+                    )
     return eff_cfg
 
 
@@ -1729,6 +1779,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
         "inferred_feature_dims": {
             "num_candidate_features": model.num_candidate_features,
             "num_customer_features": model.num_customer_features,
+            "num_cust_mlp_features": model.num_cust_mlp_features,
             "d_model": int(eff_cfg.get("d_model", 128)),
             "memory_layers": int(eff_cfg.get("memory_layers", 2)),
             "seq_len": int(eff_cfg.get("seq_len", 32)),
@@ -1792,6 +1843,12 @@ def main() -> None:
     parser.add_argument("--bce-weight", type=float, default=0.7)
     parser.add_argument("--bce-reduction", choices=("sum_per_basket", "mean"), default="sum_per_basket")
     parser.add_argument("--listwise-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--listwise-mode",
+        choices=("rcr", "softmax"),
+        default="rcr",
+        help="Listwise CE mode: 'rcr' (strictly proper Regression-Compatible Listwise CE, Bai et al. CIKM 2023) or legacy 'softmax'.",
+    )
     parser.add_argument("--confident-fp-weight", type=float, default=0.0)
     parser.add_argument("--confident-fp-gamma", type=float, default=2.0)
     parser.add_argument("--noisy-or-date-weight", type=float, default=0.0)
@@ -1814,8 +1871,8 @@ def main() -> None:
     )
     parser.add_argument("--item-horizon-bce-weight", type=float, default=0.15)
     parser.add_argument("--item-horizon-listwise-weight", type=float, default=0.15)
-    parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.5)
-    parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.5)
+    parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.0)
+    parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.0)
     parser.add_argument("--recency-half-life", type=float, default=365.0)
     parser.add_argument("--no-recency", action="store_true")
     parser.add_argument("--memory-layers", type=int, default=2)
@@ -1908,6 +1965,7 @@ def main() -> None:
 
     use_due = not bool(args.no_due_delta_features)
     use_mh = bool(args.multi_horizon_cycles)
+    enable_cust_cycle = use_mh and (float(args.cust_cycle_bce_weight) > 0.0 or float(args.cust_cycle_pair_weight) > 0.0)
     model_cfg = {
         **DEFAULT_NEG_DATES_MODEL_CFG,
         "memory_layers": int(args.memory_layers),
@@ -1916,8 +1974,10 @@ def main() -> None:
         "num_candidate_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
         "num_customer_features": NUM_CUST_11_TIMING_FEATURES if use_due else NUM_CUST_7_FEATURES,
         "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
+        "cust_mlp_feature_indices": CUST_11_REPLENISHMENT_MLP_INDICES if use_due else (),
+        "aux_60d_enabled": not use_mh,
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
-        "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if use_mh else 0,
+        "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if enable_cust_cycle else 0,
     }
 
     mh_data: Optional[Dict[str, Any]] = None
@@ -2009,6 +2069,7 @@ def main() -> None:
         bce_weight=args.bce_weight,
         bce_reduction=args.bce_reduction,
         listwise_weight=args.listwise_weight,
+        listwise_mode=args.listwise_mode,
         confident_fp_weight=args.confident_fp_weight,
         confident_fp_gamma=args.confident_fp_gamma,
         noisy_or_date_weight=args.noisy_or_date_weight,

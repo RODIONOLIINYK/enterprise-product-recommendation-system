@@ -191,12 +191,17 @@ class WeightedRankerLoss(nn.Module):
             `"mean"` averages over valid `(basket, candidate)` entries weighted by `w_b`;
             `"sum_per_basket"` sums valid entries per basket before averaging over valid baskets.
             With `pos_weight=1.0`, BCE alone is a strictly proper scoring rule for marginal probabilities.
-      - Weighted Listwise CE averages over rows with >= 1 valid positive weighted by `w_b`:
-            sum_{b : has_pos(b)} w_b * lw_b / sum_{b : has_pos(b)} w_b
-            Note: combining `bce_weight * loss_bce + listwise_weight * loss_lw` on the SAME logits
-            is an intentional ranking/calibration tradeoff (Listwise CE does not preserve strict
-            marginal propriety on raw sigmoid probabilities when item probabilities are unequal),
-            so raw sigmoid calibration is evaluated empirically alongside OOF Platt calibration.
+      - Weighted Listwise CE (`listwise_mode="softmax"` or `"rcr"`):
+            - `"softmax"` (legacy): standard Softmax Cross-Entropy over positive rows only
+              (`sum_{b : has_pos(b)} w_b * lw_b / sum_{b : has_pos(b)} w_b`). Trades strict
+              raw-logit propriety for Top-10 ranking when combined with BCE on shared logits.
+            - `"rcr"` (Regression-Compatible Listwise CE — Bai et al., CIKM 2023 / arXiv:2211.01494):
+              normalizes sigmoid probabilities `q_i = sigmoid(z_i) / sum_j sigmoid(z_j)` via
+              `log_softmax(logsigmoid(z))` un-normalized over positives and averaged over all
+              valid rows (`-sum_i y_i * log q_i`). Shares the exact unique global minimum
+              `sigmoid(z_i) = p_i*` with `pos_weight=1.0` `sum_per_basket` BCE, making the
+              joint loss mathematically strictly proper on raw logits while preserving listwise
+              ranking gradients.
       - Optional confident false-positive focal penalty (`confident_fp_weight > 0`):
             p^gamma * (-log(1 - p)) on negative valid entries (`y == 0`), sharply penalizing
             high-confidence wrong predictions while leaving low-probability negatives near zero.
@@ -218,6 +223,7 @@ class WeightedRankerLoss(nn.Module):
         *,
         bce_weight: float = 1.0,
         bce_reduction: str = "mean",
+        listwise_mode: str = "softmax",
         confident_fp_weight: float = 0.0,
         confident_fp_gamma: float = 2.0,
         noisy_or_date_weight: float = 0.0,
@@ -230,6 +236,8 @@ class WeightedRankerLoss(nn.Module):
             raise ValueError(
                 f"bce_reduction must be 'mean' or 'sum_per_basket', got {bce_reduction!r}"
             )
+        if listwise_mode not in ("softmax", "rcr"):
+            raise ValueError(f"listwise_mode must be 'softmax' or 'rcr', got {listwise_mode!r}")
         if float(confident_fp_weight) < 0.0:
             raise ValueError(f"confident_fp_weight must be >= 0, got {confident_fp_weight}")
         if float(confident_fp_gamma) < 0.0:
@@ -242,6 +250,7 @@ class WeightedRankerLoss(nn.Module):
         self.listwise_weight = float(listwise_weight)
         self.bce_weight = float(bce_weight)
         self.bce_reduction = str(bce_reduction)
+        self.listwise_mode = str(listwise_mode)
         self.confident_fp_weight = float(confident_fp_weight)
         self.confident_fp_gamma = float(confident_fp_gamma)
         self.noisy_or_date_weight = float(noisy_or_date_weight)
@@ -327,16 +336,25 @@ class WeightedRankerLoss(nn.Module):
         bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
         loss_bce = torch.where(has_bce, bce_num / safe_bce_denom, torch.zeros_like(bce_num)).to(logits.dtype)
 
-        # Listwise Softmax Cross-Entropy (never feeds all -inf into softmax or 0 * -inf; branchless for XLA)
+        # Listwise Cross-Entropy (never feeds all -inf into softmax or 0 * -inf; branchless for XLA)
         row_has_valid = row_has_valid_1d.unsqueeze(-1)
-        softmax_logits = safe_logits.masked_fill(~cmask, -torch.inf)
-        softmax_logits = torch.where(row_has_valid, softmax_logits, torch.zeros_like(softmax_logits))
-        log_probs = F.log_softmax(softmax_logits, dim=-1)
-        log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
-
-        pos_counts = pos_mask.sum(dim=-1, keepdim=True).clamp_min(1)
-        per_row = -((safe_targets / pos_counts) * log_probs).to(acc_dtype).sum(dim=-1)
-        lw_weights = torch.where(row_has_pos, w_acc, torch.zeros_like(w_acc))
+        if self.listwise_mode == "rcr":
+            # Regression-Compatible Listwise CE (Bai et al., CIKM 2023):
+            # q_i = sigmoid(z_i) / sum_j sigmoid(z_j), un-normalized over positives, averaged over all valid rows.
+            log_sig = F.logsigmoid(safe_logits).masked_fill(~cmask, -torch.inf)
+            log_sig = torch.where(row_has_valid, log_sig, torch.zeros_like(log_sig))
+            log_probs = F.log_softmax(log_sig, dim=-1)
+            log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
+            per_row = -(safe_targets * log_probs).to(acc_dtype).sum(dim=-1)
+            lw_weights = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc))
+        else:
+            softmax_logits = safe_logits.masked_fill(~cmask, -torch.inf)
+            softmax_logits = torch.where(row_has_valid, softmax_logits, torch.zeros_like(softmax_logits))
+            log_probs = F.log_softmax(softmax_logits, dim=-1)
+            log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
+            pos_counts = pos_mask.sum(dim=-1, keepdim=True).clamp_min(1)
+            per_row = -((safe_targets / pos_counts) * log_probs).to(acc_dtype).sum(dim=-1)
+            lw_weights = torch.where(row_has_pos, w_acc, torch.zeros_like(w_acc))
         lw_denom = lw_weights.sum()
         has_lw = lw_denom > 0.0
         safe_lw_denom = torch.where(has_lw, lw_denom, torch.ones_like(lw_denom))

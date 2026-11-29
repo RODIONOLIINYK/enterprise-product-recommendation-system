@@ -62,6 +62,7 @@ class OptionAUnseenHead(nn.Module):
         cold_dropout_prob: float = 0.30,
         aux_60d_enabled: bool = True,
         num_item_future_horizons: int = 0,
+        num_cust_mlp_features: int = 0,
     ):
         super().__init__()
         if not (0.0 <= float(cold_dropout_prob) <= 1.0):
@@ -73,12 +74,13 @@ class OptionAUnseenHead(nn.Module):
         self.cold_dropout_prob = float(cold_dropout_prob)
         self.aux_60d_enabled = bool(aux_60d_enabled)
         self.num_item_future_horizons = int(num_item_future_horizons)
+        self.num_cust_mlp_features = int(num_cust_mlp_features)
 
         global_mask = torch.zeros(self.num_non_repeat, dtype=torch.float32)
         global_mask[list(self.global_local_indices)] = 1.0
         self.register_buffer("global_only_mask", global_mask, persistent=False)
 
-        total_in = self.d_model * 3 + self.num_non_repeat
+        total_in = self.d_model * 3 + self.num_non_repeat + self.num_cust_mlp_features
         self.mlp_blocks = nn.ModuleList()
         prev = total_in
         for idx, width in enumerate(mlp_widths):
@@ -140,12 +142,19 @@ class OptionAUnseenHead(nn.Module):
         logits, aux = self.score_masked(v_exp, h_att, unseen_tab, return_aux)
         return (logits, aux) if return_aux else logits
 
-    def score_masked(self, v_exp, h_att, unseen_tab, return_aux):
-        logits, aux_logits, _ = self.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux)
+    def score_masked(self, v_exp, h_att, unseen_tab, return_aux, cust_mlp_feats=None):
+        logits, aux_logits, _ = self.score_masked_with_horizons(
+            v_exp, h_att, unseen_tab, return_aux, cust_mlp_feats=cust_mlp_feats
+        )
         return logits, aux_logits
 
-    def score_masked_with_horizons(self, v_exp, h_att, unseen_tab, return_aux):
-        hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
+    def score_masked_with_horizons(self, v_exp, h_att, unseen_tab, return_aux, cust_mlp_feats=None):
+        if self.num_cust_mlp_features > 0:
+            if cust_mlp_feats is None:
+                raise ValueError("cust_mlp_feats is required when num_cust_mlp_features > 0.")
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab, cust_mlp_feats], dim=-1)
+        else:
+            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
         for block in self.mlp_blocks:
             hidden = block(hidden)
         logits = self.main_head(hidden).squeeze(-1)
@@ -182,7 +191,9 @@ class _Wave2BCandidateAttention(nn.Module):
 
         return z_cand, h_att, attn_w
 
-    def _score_unseen(self, v_exp, features, h_att, memory, k_mask, key_statistics, force_cold_mask, return_aux):
+    def _score_unseen(
+        self, v_exp, features, h_att, memory, k_mask, key_statistics, force_cold_mask, return_aux, cust_mlp_feats=None
+    ):
         head = self.option_a_head
         unseen_tab, cold = head.apply_feature_group_dropout(
             features[..., list(head.non_repeat_indices)], force_cold_mask=force_cold_mask
@@ -198,7 +209,10 @@ class _Wave2BCandidateAttention(nn.Module):
             )
             h_att = h_att.clone()
             h_att[cold] = cold_context
-        return head.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux)
+            if cust_mlp_feats is not None:
+                cust_mlp_feats = cust_mlp_feats.clone()
+                cust_mlp_feats[cold] = 0.0
+        return head.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux, cust_mlp_feats=cust_mlp_feats)
 
 
 class Wave2BE2ERanker(_Wave2BCandidateAttention):
@@ -234,6 +248,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         aux_60d_enabled: bool = True,
         num_item_future_horizons: int = 0,
         num_cust_cycle_horizons: int = 0,
+        cust_mlp_feature_indices: Sequence[int] = (),
         seed: int = 42,
     ):
         super().__init__()
@@ -275,6 +290,13 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         self.aux_60d_enabled = bool(aux_60d_enabled)
         self.num_item_future_horizons = int(num_item_future_horizons)
         self.num_cust_cycle_horizons = int(num_cust_cycle_horizons)
+        self.cust_mlp_feature_indices: Tuple[int, ...] = tuple(int(i) for i in cust_mlp_feature_indices)
+        if any(i < 0 or i >= self.num_customer_features for i in self.cust_mlp_feature_indices):
+            raise ValueError(
+                f"cust_mlp_feature_indices={self.cust_mlp_feature_indices} out of range for "
+                f"num_customer_features={self.num_customer_features}"
+            )
+        self.num_cust_mlp_features = len(self.cust_mlp_feature_indices)
         # When Option A is active, it supersedes the discarded training-only unseen_attn_head
         self.unseen_attn_aux_enabled = bool(unseen_attn_aux_enabled) and not self.option_a_unseen_head_enabled
 
@@ -352,7 +374,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             )
         )
 
-        total_in = self.d_model * 3 + self.num_candidate_features
+        total_in = self.d_model * 3 + self.num_candidate_features + self.num_cust_mlp_features
         self.mlp_blocks = nn.ModuleList()
         prev = total_in
         for idx, width in enumerate(mlp_widths):
@@ -405,6 +427,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 cold_dropout_prob=unseen_dropout_cold_prob,
                 aux_60d_enabled=self.aux_60d_enabled,
                 num_item_future_horizons=self.num_item_future_horizons,
+                num_cust_mlp_features=self.num_cust_mlp_features,
             )
             if self.option_a_unseen_head_enabled
             else None
@@ -534,11 +557,23 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             token_0_weight = attn_w[..., 0]
             history_weights = attn_w[..., 1:].sum(dim=-1)
 
+        cust_mlp: Optional[torch.Tensor] = None
+        if self.num_cust_mlp_features > 0:
+            cust_mlp = (
+                customer_features[:, list(self.cust_mlp_feature_indices)]
+                .to(dtype=z_cand.dtype)
+                .unsqueeze(1)
+                .expand(-1, c_slate, -1)
+            )
+
         hidden = None
         out = None
         item_horizon_logits = None
         if not skip_main_head:
-            hidden = torch.cat([z_cand, h_att, z_cand * h_att, candidate_features], dim=-1)
+            if cust_mlp is not None:
+                hidden = torch.cat([z_cand, h_att, z_cand * h_att, candidate_features, cust_mlp], dim=-1)
+            else:
+                hidden = torch.cat([z_cand, h_att, z_cand * h_att, candidate_features], dim=-1)
             for block in self.mlp_blocks:
                 hidden = block(hidden)
 
@@ -564,7 +599,15 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         unseen_logits = unseen_aux_60d_logits = unseen_item_horizon_logits = None
         if self.option_a_head is not None:
             unseen_logits, unseen_aux_60d_logits, unseen_item_horizon_logits = self._score_unseen(
-                v_exp, candidate_features, h_att, memory, k_mask, key_statistics, force_cold_mask, return_aux
+                v_exp,
+                candidate_features,
+                h_att,
+                memory,
+                k_mask,
+                key_statistics,
+                force_cold_mask,
+                return_aux,
+                cust_mlp_feats=cust_mlp,
             )
             if candidate_mask is not None:
                 unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
