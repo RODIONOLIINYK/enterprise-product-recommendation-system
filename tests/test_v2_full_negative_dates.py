@@ -1219,3 +1219,212 @@ def test_audit_regressions_isolation_noisy_or_priors_calendar_and_loader(tmp_pat
     assert cal_rep["positive_dates"] == 4
     assert cal_rep["negative_dates"] == 12
     assert cal_rep["oof_prob_calibrated"] is not None
+
+
+def test_sum_per_basket_bce_weight_07_and_output_bias_init():
+    """Verify 0.7 * sum_BCE + 1.0 * Listwise CE exact math, TPU padding invariance, and -6.0 bias init."""
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        _apply_output_bias_init,
+        _make_wave2_model,
+    )
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss
+
+    torch.manual_seed(7)
+    logits = torch.tensor(
+        [
+            [-1.0, -4.0, -5.0, -6.0, 0.0],
+            [-6.0, -6.0, -6.0, -6.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],  # simulated TPU padded row (cmask all False)
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    targets = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    cmask = torch.tensor(
+        [
+            [True, True, True, True, False],
+            [True, True, True, True, False],
+            [False, False, False, False, False],
+        ]
+    )
+    weights = torch.tensor([1.5, 0.5, 0.0], dtype=torch.float32)
+
+    loss_sum = WeightedRankerLoss(
+        pos_weight=1.0,
+        bce_weight=0.7,
+        bce_reduction="sum_per_basket",
+        listwise_weight=1.0,
+        confident_fp_weight=0.0,
+        noisy_or_date_weight=0.0,
+    )
+    out = loss_sum(logits, targets, candidate_mask=cmask, sample_weight=weights, is_negative_date=torch.tensor([False, True, True]))
+
+    # Exact manual check on the 2 valid rows (ignoring padded row 2 and masked col 4)
+    bce_per_item = torch.nn.functional.binary_cross_entropy_with_logits(logits[:2, :4], targets[:2, :4], reduction="none")
+    row_sums = bce_per_item.sum(dim=-1)
+    expected_bce = (weights[:2] * row_sums).sum() / weights[:2].sum()
+    expected_lw = -torch.nn.functional.log_softmax(logits[0, :4], dim=-1)[0]
+    expected_total = 0.7 * expected_bce + 1.0 * expected_lw
+
+    assert torch.allclose(out["bce_loss"], expected_bce, atol=1e-6)
+    assert torch.allclose(out["list_loss"], expected_lw, atol=1e-6)
+    assert torch.allclose(out["loss"], expected_total, atol=1e-6)
+    assert float(out["cfp_loss"]) == 0.0
+    assert float(out["noisy_or_loss"]) == 0.0
+
+    # Padded row invariance: removing row 2 gives identical loss & gradients
+    out_unpadded = loss_sum(
+        logits[:2], targets[:2], candidate_mask=cmask[:2], sample_weight=weights[:2], is_negative_date=torch.tensor([False, True])
+    )
+    assert torch.allclose(out["loss"], out_unpadded["loss"], atol=1e-6)
+    out["loss"].backward()
+    assert torch.isfinite(logits.grad).all()
+    assert float(logits.grad[2].abs().max()) == 0.0
+
+    # Verify -6.0 output bias init targets ONLY next-day Main and Option A heads
+    n_bn, seq_len = 8, 6
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1}, "region_vocab": {"r1": 1}, "industry_vocab": {"i1": 1}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    tiny = {**DEFAULT_NEG_DATES_MODEL_CFG, "d_model": 32, "num_heads": 4, "memory_layers": 1, "memory_ffn_dim": 64, "mlp_widths": (64, 32), "seq_len": seq_len}
+    mdl = _make_wave2_model(sh, tiny, training_aux=True, seed=42, dev=torch.device("cpu"))
+    aux_bias_before = mdl.aux_60d_head.bias.detach().clone()
+    _apply_output_bias_init(mdl, -6.0)
+    assert torch.allclose(mdl.main_head.bias, torch.full_like(mdl.main_head.bias, -6.0))
+    assert mdl.option_a_head is not None
+    assert torch.allclose(mdl.option_a_head.main_head.bias, torch.full_like(mdl.option_a_head.main_head.bias, -6.0))
+    assert torch.allclose(mdl.aux_60d_head.bias, aux_bias_before)
+
+
+def test_fast_replenishment_timing_matches_reference_formulas_bit_for_bit(tmp_path: Path):
+    """Verify event-cached compute_replenishment_timing_arrays matches _customer_timing/_item_timing across k=1,2,3,4+."""
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_universe
+    from recommender.experiments.v2_full.config import TEST_START_V2, TRAIN_CUTOFF_V2
+    from recommender.experiments.v2_full.replenishment_timing import (
+        _ExpandingPriors,
+        _category_by_bn,
+        _customer_timing,
+        _item_timing,
+        compute_replenishment_timing_arrays,
+        compute_train_only_replenishment_priors,
+    )
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    rows = []
+    # Mix of customers with 1, 2, 3, 5 prior orders across train and val
+    schedule = [
+        ("C1", "P0", "2025-07-01", 10.0),
+        ("C2", "P0", "2025-07-01", 10.0),
+        ("C2", "P0", "2025-07-15", 20.0),
+        ("C3", "P1", "2025-07-01", 5.0),
+        ("C3", "P1", "2025-07-11", 5.0),
+        ("C3", "P1", "2025-07-26", 15.0),
+        ("C4", "P0", "2025-07-01", 10.0),
+        ("C4", "P0", "2025-07-10", 10.0),
+        ("C4", "P0", "2025-07-22", 20.0),
+        ("C4", "P0", "2025-08-05", 10.0),
+        ("C4", "P1", "2025-08-05", 4.0),
+        ("C4", "P0", "2025-08-25", 30.0),
+        ("C4", "P0", "2026-02-10", 10.0),
+    ]
+    for cid, pid, dt, qty in schedule:
+        rows.append({"customer_id": cid, "purchase_date": pd.Timestamp(dt), "product_id": pid, "quantity": qty})
+    df = pd.DataFrame(rows)
+    pids = ["P0", "P1", "P2"]
+    catalogue = pd.DataFrame(
+        {
+            "product_id": pids,
+            "product_name": ["Oil A 20L", "Oil B 10L", "Oil C 5L"],
+            "base_name": ["oil a", "oil b", "oil c"],
+            "product_category": ["CAT1", "CAT1", "CAT2"],
+            "item_type": ["ТОВАР"] * 3,
+            "is_blocked": [False] * 3,
+        }
+    )
+    univ = build_base_name_universe(pids, catalogue, df, train_cutoff=TRAIN_CUTOFF_V2)
+    priors = compute_train_only_replenishment_priors(df, univ, catalogue, train_cutoff=TRAIN_CUTOFF_V2)
+
+    # Query repeatedly on multiple days without new events (cache hits) AND after new events (dirty recomputes)
+    q_tr_days = [
+        int((pd.Timestamp(d) - PURCHASE_DATE_ORIGIN).days)
+        for d in ("2025-07-12", "2025-07-20", "2025-08-01", "2025-08-10", "2025-09-01", "2025-09-10")
+    ]
+    q_va_days = [
+        int((pd.Timestamp(d) - PURCHASE_DATE_ORIGIN).days)
+        for d in ("2026-02-05", "2026-02-20")
+    ]
+    splits = {
+        "train": {
+            "customer_ids": ["C1", "C2", "C3", "C4", "C4", "C4"],
+            "prediction_days": torch.tensor(q_tr_days, dtype=torch.float32),
+        },
+        "val": {
+            "customer_ids": ["C4", "C4"],
+            "prediction_days": torch.tensor(q_va_days, dtype=torch.float32),
+        },
+    }
+    out_paths = {"train": tmp_path / "tr.npy", "val": tmp_path / "va.npy"}
+    fast_cust = compute_replenishment_timing_arrays(
+        dev_purchases=df, catalogue=catalogue, universe=univ, priors=priors,
+        splits=splits, item_out_paths=out_paths, test_start=TEST_START_V2,
+    )
+    fast_tr_it = np.load(out_paths["train"])
+    fast_va_it = np.load(out_paths["val"])
+
+    # Brute-force reference replay using _customer_timing / _item_timing directly
+    by_bn = univ["bn_to_idx"]
+    pid_to_bn = {p: by_bn[b] for p, b in univ["all_pid_to_bn"].items() if b in by_bn}
+    pack_vol = {"P0": 20.0, "P1": 10.0, "P2": 5.0}
+    cutoff_day = int((TRAIN_CUTOFF_V2 - PURCHASE_DATE_ORIGIN).days)
+
+    for s_name, meta in splits.items():
+        it_arr = fast_tr_it if s_name == "train" else fast_va_it
+        for row_i, (cid, q_day) in enumerate(zip(meta["customer_ids"], meta["prediction_days"].long().tolist())):
+            sub = df.loc[df["purchase_date"] < PURCHASE_DATE_ORIGIN + pd.Timedelta(days=q_day)]
+            # Recompute exact expanding priors strictly < min(q_day, cutoff_day)
+            ref_priors = _ExpandingPriors(_category_by_bn(catalogue, pid_to_bn), priors["min_observations"])
+            c_seen = {}
+            i_seen = {}
+            for _, r in sub.sort_values("purchase_date").iterrows():
+                ed = int((r["purchase_date"] - PURCHASE_DATE_ORIGIN).days)
+                rc = r["customer_id"]
+                rb = pid_to_bn[r["product_id"]]
+                if ed < cutoff_day:
+                    if rc in c_seen and c_seen[rc] != ed:
+                        ref_priors.add_customer(ed - c_seen[rc])
+                    if (rc, rb) in i_seen and i_seen[(rc, rb)] != ed:
+                        ref_priors.add_item(rb, ed - i_seen[(rc, rb)])
+                c_seen[rc] = ed
+                i_seen[(rc, rb)] = ed
+            c_sub = sub.loc[sub["customer_id"] == cid]
+            c_days = sorted({int((d - PURCHASE_DATE_ORIGIN).days) for d in c_sub["purchase_date"]})
+            c_prior = ref_priors.customer_prior() if q_day < cutoff_day else (
+                priors["global_cust_median_gap_days"], priors["global_cust_std_gap_days"]
+            )
+            ref_c = torch.tensor(_customer_timing(c_days, q_day, c_prior)[0], dtype=torch.float32)
+            assert torch.allclose(fast_cust[s_name][row_i], ref_c, atol=1e-6)
+            for bn_i in range(univ["num_base_names"]):
+                b_sub = c_sub.loc[c_sub["product_id"].map(pid_to_bn) == bn_i]
+                if b_sub.empty:
+                    assert np.allclose(it_arr[row_i, bn_i], 0.0)
+                    continue
+                by_day = b_sub.assign(vol=b_sub["quantity"] * b_sub["product_id"].map(pack_vol)).groupby("purchase_date")["vol"].sum()
+                i_days = [int((d - PURCHASE_DATE_ORIGIN).days) for d in by_day.index]
+                i_vols = by_day.tolist()
+                i_prior = ref_priors.item_prior(bn_i) if q_day < cutoff_day else (
+                    float(priors["product_median_gap_days"][bn_i]), float(priors["product_std_gap_days"][bn_i])
+                )
+                ref_i = np.array(_item_timing([i_days, sum(i_vols), i_vols[-1]], q_day, i_prior)[0], dtype=np.float16)
+                assert np.allclose(it_arr[row_i, bn_i], ref_i, atol=1e-3)

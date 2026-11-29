@@ -902,6 +902,19 @@ def _pad_global_indices_for_tpu(
     return np.concatenate([global_indices, np.repeat(global_indices[:1], pad_n)]), real_b
 
 
+def _apply_output_bias_init(model: Wave2BE2ERanker, init_output_bias: Optional[float]) -> None:
+    """Initialize next-day output head biases to the empirical prior log-odds (e.g. -6.0 -> p0 ~ 0.25%)."""
+    if init_output_bias is None:
+        return
+    val = float(init_output_bias)
+    with torch.no_grad():
+        if getattr(model, "main_head", None) is not None and model.main_head.bias is not None:
+            model.main_head.bias.fill_(val)
+        opt_a = getattr(model, "option_a_head", None)
+        if opt_a is not None and getattr(opt_a, "main_head", None) is not None and opt_a.main_head.bias is not None:
+            opt_a.main_head.bias.fill_(val)
+
+
 def train_and_eval_negative_dates(
     *,
     run_name: str = "w2_2mem_neg_dates_cfp",
@@ -937,11 +950,14 @@ def train_and_eval_negative_dates(
     weight_decay: Optional[float] = None,
     nesterov: bool = False,
     pos_weight: float = 1.0,
+    bce_weight: float = 0.7,
+    bce_reduction: str = "sum_per_basket",
     listwise_weight: float = 1.0,
-    confident_fp_weight: float = 1.0,
+    confident_fp_weight: float = 0.0,
     confident_fp_gamma: float = 2.0,
-    noisy_or_date_weight: float = 0.5,
+    noisy_or_date_weight: float = 0.0,
     neg_date_bce_multiplier: float = 1.0,
+    init_output_bias: Optional[float] = -6.0,
     recency_half_life_days: Optional[float] = 365.0,
     recency_min_weight: float = 0.1,
     dev: torch.device,
@@ -991,6 +1007,7 @@ def train_and_eval_negative_dates(
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
     model = _make_wave2_model(shared_meta, model_cfg, training_aux=True, seed=seed, dev=dev)
+    _apply_output_bias_init(model, init_output_bias)
     opt, optimizer_cfg = build_optimizer(
         [p for p in model.parameters() if p.requires_grad],
         optimizer_name=optimizer_name,
@@ -1005,6 +1022,8 @@ def train_and_eval_negative_dates(
     main_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
+        bce_weight=bce_weight,
+        bce_reduction=bce_reduction,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
         noisy_or_date_weight=noisy_or_date_weight,
@@ -1017,6 +1036,8 @@ def train_and_eval_negative_dates(
     unseen_next_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
+        bce_weight=bce_weight,
+        bce_reduction=bce_reduction,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
         noisy_or_date_weight=noisy_or_date_weight,
@@ -1052,9 +1073,10 @@ def train_and_eval_negative_dates(
         f"\n[v2-neg-train] {run_name}: opt={optimizer_cfg} | train_pos={n_pos:,} + train_neg={n_neg:,} | "
         f"val_pos={len(va_pos_meta['customer_ids']):,} + val_neg={len(neg_va_meta['customer_ids']):,} | "
         f"due_delta_feats={use_due} (cand={model.num_candidate_features}, cust={model.num_customer_features}) | "
-        f"pw={pos_weight}, lw={listwise_weight}, cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
+        f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}, "
+        f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
-        f"recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
+        f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
         flush=True,
     )
 
@@ -1353,11 +1375,14 @@ def train_and_eval_negative_dates(
         ),
         "loss_config": {
             "pos_weight": float(pos_weight),
+            "bce_weight": float(bce_weight),
+            "bce_reduction": str(bce_reduction),
             "listwise_weight": float(listwise_weight),
             "confident_fp_weight": float(confident_fp_weight),
             "confident_fp_gamma": float(confident_fp_gamma),
             "noisy_or_date_weight": float(noisy_or_date_weight),
             "neg_date_bce_multiplier": float(neg_date_bce_multiplier),
+            "init_output_bias": None if init_output_bias is None else float(init_output_bias),
             "recency_half_life_days": recency_half_life_days,
             "recency_min_weight": float(recency_min_weight),
         },
@@ -1589,11 +1614,20 @@ def main() -> None:
     )
     parser.add_argument("--no-due-delta-features", action="store_true")
     parser.add_argument("--pos-weight", type=float, default=1.0)
+    parser.add_argument("--bce-weight", type=float, default=0.7)
+    parser.add_argument("--bce-reduction", choices=("sum_per_basket", "mean"), default="sum_per_basket")
     parser.add_argument("--listwise-weight", type=float, default=1.0)
-    parser.add_argument("--confident-fp-weight", type=float, default=1.0)
+    parser.add_argument("--confident-fp-weight", type=float, default=0.0)
     parser.add_argument("--confident-fp-gamma", type=float, default=2.0)
-    parser.add_argument("--noisy-or-date-weight", type=float, default=0.5)
+    parser.add_argument("--noisy-or-date-weight", type=float, default=0.0)
     parser.add_argument("--neg-date-bce-multiplier", type=float, default=1.0)
+    parser.add_argument(
+        "--init-output-bias",
+        type=float,
+        default=-6.0,
+        help="Initial bias for next-day Main and Option A output heads (default: -6.0 -> p0 ~ 0.25%).",
+    )
+    parser.add_argument("--no-init-output-bias", action="store_true")
     parser.add_argument("--recency-half-life", type=float, default=365.0)
     parser.add_argument("--no-recency", action="store_true")
     parser.add_argument("--memory-layers", type=int, default=2)
@@ -1757,11 +1791,14 @@ def main() -> None:
         weight_decay=args.weight_decay,
         nesterov=args.nesterov,
         pos_weight=args.pos_weight,
+        bce_weight=args.bce_weight,
+        bce_reduction=args.bce_reduction,
         listwise_weight=args.listwise_weight,
         confident_fp_weight=args.confident_fp_weight,
         confident_fp_gamma=args.confident_fp_gamma,
         noisy_or_date_weight=args.noisy_or_date_weight,
         neg_date_bce_multiplier=args.neg_date_bce_multiplier,
+        init_output_bias=None if args.no_init_output_bias else float(args.init_output_bias),
         recency_half_life_days=None if args.no_recency else float(args.recency_half_life),
         dev=dev,
         amp=args.amp,

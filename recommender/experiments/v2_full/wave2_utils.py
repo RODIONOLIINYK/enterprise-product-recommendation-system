@@ -210,12 +210,20 @@ class WeightedRankerLoss(nn.Module):
         pos_weight: float = 10.0,
         listwise_weight: float = 1.0,
         *,
+        bce_weight: float = 1.0,
+        bce_reduction: str = "mean",
         confident_fp_weight: float = 0.0,
         confident_fp_gamma: float = 2.0,
         noisy_or_date_weight: float = 0.0,
         neg_date_bce_multiplier: float = 1.0,
     ):
         super().__init__()
+        if float(bce_weight) < 0.0:
+            raise ValueError(f"bce_weight must be >= 0, got {bce_weight}")
+        if bce_reduction not in ("mean", "sum_per_basket"):
+            raise ValueError(
+                f"bce_reduction must be 'mean' or 'sum_per_basket', got {bce_reduction!r}"
+            )
         if float(confident_fp_weight) < 0.0:
             raise ValueError(f"confident_fp_weight must be >= 0, got {confident_fp_weight}")
         if float(confident_fp_gamma) < 0.0:
@@ -226,6 +234,8 @@ class WeightedRankerLoss(nn.Module):
             raise ValueError(f"neg_date_bce_multiplier must be >= 0, got {neg_date_bce_multiplier}")
         self.pos_weight = float(pos_weight)
         self.listwise_weight = float(listwise_weight)
+        self.bce_weight = float(bce_weight)
+        self.bce_reduction = str(bce_reduction)
         self.confident_fp_weight = float(confident_fp_weight)
         self.confident_fp_gamma = float(confident_fp_gamma)
         self.noisy_or_date_weight = float(noisy_or_date_weight)
@@ -300,8 +310,12 @@ class WeightedRankerLoss(nn.Module):
             if self.neg_date_bce_multiplier != 1.0
             else w_acc
         )
-        row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
-        bce_denom = (w_bce * row_valid_count).sum()
+        if self.bce_reduction == "sum_per_basket":
+            bce_row_weights = torch.where(row_has_valid_1d, w_bce, torch.zeros_like(w_bce))
+            bce_denom = bce_row_weights.sum()
+        else:
+            row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
+            bce_denom = (w_bce * row_valid_count).sum()
         has_bce = bce_denom > 0.0
         safe_bce_denom = torch.where(has_bce, bce_denom, torch.ones_like(bce_denom))
         bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
@@ -323,7 +337,7 @@ class WeightedRankerLoss(nn.Module):
         lw_num = (lw_weights * per_row).sum()
         loss_lw = torch.where(has_lw, lw_num / safe_lw_denom, torch.zeros_like(lw_num)).to(logits.dtype)
 
-        total_loss = loss_bce + self.listwise_weight * loss_lw
+        total_loss = self.bce_weight * loss_bce + self.listwise_weight * loss_lw
 
         # Optional asymmetric focal penalty on confident false positives: p^gamma * softplus(z) on y == 0.
         loss_cfp = logits.new_zeros(())

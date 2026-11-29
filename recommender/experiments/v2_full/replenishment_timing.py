@@ -162,40 +162,72 @@ class _GapHistogram(Counter):
 class _ExpandingPriors:
     def __init__(self, categories, min_observations):
         self.categories = categories
-        self.minimum = min_observations
+        self.minimum = int(min_observations)
         self.customers = _GapHistogram()
         self.items = _GapHistogram()
         self.by_category = defaultdict(_GapHistogram)
         self.by_product = defaultdict(_GapHistogram)
-        self.cache = {}
+        self._cust_cache: Optional[Tuple[float, float]] = None
+        self._item_cache: Optional[Tuple[float, float]] = None
+        self._prod_cache: Dict[int, Tuple[float, float]] = {}
+        self._cat_cache: Dict[str, Tuple[float, float]] = {}
+        self._item_total: int = 0
+        self._prod_totals: Dict[int, int] = defaultdict(int)
+        self._cat_totals: Dict[str, int] = defaultdict(int)
 
-    def add_item(self, bn, gap):
+    def add_customer(self, gap: int) -> None:
+        self.customers[gap] += 1
+        self._cust_cache = None
+        if self._item_total < 3:
+            self._item_cache = None
+
+    def add_item(self, bn: int, gap: int) -> None:
         self.items[gap] += 1
+        self._item_total += 1
+        self._item_cache = None
         self.by_product[bn][gap] += 1
-        if bn in self.categories:
-            self.by_category[self.categories[bn]][gap] += 1
+        self._prod_totals[bn] += 1
+        self._prod_cache.pop(bn, None)
+        cat = self.categories.get(bn)
+        if cat is not None:
+            self.by_category[cat][gap] += 1
+            self._cat_totals[cat] += 1
+            self._cat_cache.pop(cat, None)
 
-    def customer_prior(self):
-        if "customer" not in self.cache:
+    def customer_prior(self) -> Tuple[float, float]:
+        if self._cust_cache is None:
             if self.customers:
                 median, _ = self.customers.summary(15)
-                self.cache["customer"] = self.customers.summary(max(median / 2, 10))
+                self._cust_cache = self.customers.summary(max(median / 2, 10))
             else:
-                self.cache["customer"] = (30.0, 15.0)
-        return self.cache["customer"]
+                self._cust_cache = (30.0, 15.0)
+        return self._cust_cache
 
-    def item_prior(self, bn):
-        if bn not in self.cache:
-            if "item" not in self.cache:
-                customer = self.customer_prior()
-                self.cache["item"] = self.items.summary(customer[1]) if self.items else customer
-            prior = self.cache["item"]
-            for hist in (self.by_product[bn], self.by_category[self.categories.get(bn)]):
-                if hist.total() >= self.minimum:
-                    prior = hist.summary(prior[1])
-                    break
-            self.cache[bn] = prior
-        return self.cache[bn]
+    def _global_item_prior(self) -> Tuple[float, float]:
+        if self._item_cache is None:
+            customer = self.customer_prior()
+            self._item_cache = self.items.summary(customer[1]) if self.items else customer
+        return self._item_cache
+
+    def item_prior(self, bn: int) -> Tuple[float, float]:
+        if self._prod_totals.get(bn, 0) >= self.minimum:
+            if self._prod_totals[bn] >= 3:
+                cached = self._prod_cache.get(bn)
+                if cached is None:
+                    cached = self.by_product[bn].summary(15.0)
+                    self._prod_cache[bn] = cached
+                return cached
+            return self.by_product[bn].summary(self._global_item_prior()[1])
+        cat = self.categories.get(bn)
+        if cat is not None and self._cat_totals.get(cat, 0) >= self.minimum:
+            if self._cat_totals[cat] >= 3:
+                cached = self._cat_cache.get(cat)
+                if cached is None:
+                    cached = self.by_category[cat].summary(15.0)
+                    self._cat_cache[cat] = cached
+                return cached
+            return self.by_category[cat].summary(self._global_item_prior()[1])
+        return self._global_item_prior()
 
 
 def _customer_timing(days, query_day, prior):
@@ -499,9 +531,10 @@ def compute_replenishment_timing_arrays(
 
     queries.sort(key=lambda t: t[0])
 
-    # Running strictly-prior per-customer and per-(customer, bn) histories
-    cust_order_days: Dict[str, List[int]] = defaultdict(list)
-    # item_state[cid][bn_idx] = [days_list, vol_sum, last_vol]
+    # Running strictly-prior per-customer and per-(customer, bn) histories with lazy per-event stats caching:
+    # cust_state[cid] = [days_list, dirty, med, raw_std_k2, sigma_ge3, trend, conf]
+    cust_state: Dict[str, List[Any]] = {}
+    # item_state[cid][bn_idx] = [days_list, vol_sum, last_vol, dirty, med, raw_std_k2, sigma_ge3, ratio]
     item_state: Dict[str, Dict[int, List[Any]]] = defaultdict(dict)
 
     ev_ptr = 0
@@ -511,32 +544,117 @@ def compute_replenishment_timing_arrays(
         # Advance purchase stream strictly BEFORE q_day (event_day < q_day)
         while ev_ptr < n_ev_days and event_days_sorted[ev_ptr] < q_day:
             e_day = event_days_sorted[ev_ptr]
-            rolling.cache.clear()
+            is_train_ev = e_day < cutoff_day
             for c_ev in cust_day_events.get(e_day, ()):
-                if e_day < cutoff_day and cust_order_days[c_ev]:
-                    rolling.customers[e_day - cust_order_days[c_ev][-1]] += 1
-                cust_order_days[c_ev].append(e_day)
+                cst = cust_state.get(c_ev)
+                if cst is None:
+                    cust_state[c_ev] = [[e_day], False, 0.0, 0.0, 0.0, 0.0, 0.0]
+                else:
+                    c_days = cst[0]
+                    if is_train_ev:
+                        rolling.add_customer(e_day - c_days[-1])
+                    c_days.append(e_day)
+                    cst[1] = True
             for c_ev, bn_i, c_vol in bn_day_events.get(e_day, ()):
                 st = item_state[c_ev].get(bn_i)
                 if st is None:
-                    item_state[c_ev][bn_i] = [[e_day], float(c_vol), float(c_vol)]
+                    item_state[c_ev][bn_i] = [[e_day], float(c_vol), float(c_vol), False, 0.0, 0.0, 0.0, 1.0]
                 else:
-                    if e_day < cutoff_day:
-                        rolling.add_item(bn_i, e_day - st[0][-1])
-                    st[0].append(e_day)
+                    i_days = st[0]
+                    if is_train_ev:
+                        rolling.add_item(bn_i, e_day - i_days[-1])
+                    i_days.append(e_day)
                     st[1] += float(c_vol)
                     st[2] = float(c_vol)
+                    st[3] = True
             ev_ptr += 1
 
-        # 1. Customer-level timing features (4D)
-        c_days = cust_order_days.get(cid)
-        if c_days:
-            prior = rolling.customer_prior() if q_day < cutoff_day else (fb_cust_med, fb_cust_std)
-            cust_out[s_name][row_i] = _customer_timing(c_days, q_day, prior)[0]
-        for bn_i, state in item_state.get(cid, {}).items():
-            prior = (rolling.item_prior(bn_i) if q_day < cutoff_day
-                     else (prod_med_prior[bn_i], prod_std_prior[bn_i]))
-            item_mms[s_name][row_i, bn_i] = _item_timing(state, q_day, prior)[0]
+        is_train_q = q_day < cutoff_day
+
+        # 1. Customer-level timing features (4D) — recompute median/sigma ONLY when dirty
+        cst = cust_state.get(cid)
+        if cst is not None:
+            c_days = cst[0]
+            n_d = len(c_days)
+            age = q_day - c_days[-1]
+            if n_d == 1:
+                c_med, c_sigma = rolling.customer_prior() if is_train_q else (fb_cust_med, fb_cust_std)
+                c_trend = 0.0
+                c_conf = 0.0
+            else:
+                if cst[1]:
+                    gaps = np.diff(c_days)
+                    k = len(gaps)
+                    med = max(1.0, float(np.median(gaps)))
+                    cst[2] = med
+                    cst[5] = math.tanh((float(gaps[-1]) - med) / max(med, 7.0))
+                    cst[6] = min(1.0, math.log1p(k) / _LOG1P_20)
+                    if k == 2:
+                        cst[3] = float(np.std(gaps.astype(np.float64), ddof=0))
+                    elif k >= 3:
+                        cst[4] = robust_gap_std(gaps, fallback_std=15.0)
+                    cst[1] = False
+                c_med = cst[2]
+                c_trend = cst[5]
+                c_conf = cst[6]
+                if n_d >= 4:
+                    c_sigma = cst[4]
+                else:
+                    fb_s = rolling.customer_prior()[1] if is_train_q else fb_cust_std
+                    fb_s = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, float(fb_s)))
+                    if n_d == 2:
+                        c_sigma = fb_s
+                    else:
+                        c_sigma = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, 0.5 * cst[3] + 0.5 * fb_s))
+            z = (age - c_med) / c_sigma
+            cust_out[s_name][row_i] = (math.tanh(z * 0.5), math.exp(-0.5 * min(z * z, 60.0)), c_trend, c_conf)
+
+        # 2. Item-level timing features (2D) — recompute median/sigma/ratio ONLY when dirty
+        c_items = item_state.get(cid)
+        if c_items:
+            mm_row = item_mms[s_name][row_i]
+            for bn_i, st in c_items.items():
+                i_days = st[0]
+                n_d = len(i_days)
+                age = q_day - i_days[-1]
+                if n_d == 1:
+                    i_med, i_sigma = (
+                        rolling.item_prior(bn_i) if is_train_q else (float(prod_med_prior[bn_i]), float(prod_std_prior[bn_i]))
+                    )
+                    i_ratio = 1.0
+                else:
+                    if st[3]:
+                        gaps = np.diff(i_days)
+                        k = len(gaps)
+                        med = max(1.0, float(np.median(gaps)))
+                        st[4] = med
+                        if k == 2:
+                            st[5] = float(np.std(gaps.astype(np.float64), ddof=0))
+                        elif k >= 3:
+                            st[6] = robust_gap_std(gaps, fallback_std=15.0)
+                        prior_avg = (st[1] - st[2]) / (n_d - 1)
+                        if prior_avg > 1e-6 and st[2] > 1e-6:
+                            st[7] = min(4.0, max(0.25, st[2] / prior_avg))
+                        else:
+                            st[7] = 1.0
+                        st[3] = False
+                    i_med = st[4]
+                    i_ratio = st[7]
+                    if n_d >= 4:
+                        i_sigma = st[6]
+                    else:
+                        fb_s = rolling.item_prior(bn_i)[1] if is_train_q else float(prod_std_prior[bn_i])
+                        fb_s = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, float(fb_s)))
+                        if n_d == 2:
+                            i_sigma = fb_s
+                        else:
+                            i_sigma = min(
+                                MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, 0.5 * st[5] + 0.5 * fb_s)
+                            )
+                z = (age - i_med) / i_sigma
+                qty_z = (age - max(1.0, i_med * i_ratio)) / i_sigma
+                mm_row[bn_i, 0] = math.tanh(qty_z * 0.5)
+                mm_row[bn_i, 1] = math.exp(-0.5 * min(z * z, 60.0))
 
     for mm in item_mms.values():
         mm.flush()
@@ -1099,10 +1217,9 @@ def run_train_only_replenishment_correlation_audit(
     for q_day, cid, is_pos_day, target_bn, allowed_bn in all_q:
         while ev_ptr < len(ev_days) and ev_days[ev_ptr] < q_day:
             ed = ev_days[ev_ptr]
-            rolling.cache.clear()
             for ce in cust_day_ev.get(ed, ()):
                 if c_hist[ce]:
-                    rolling.customers[ed - c_hist[ce][-1]] += 1
+                    rolling.add_customer(ed - c_hist[ce][-1])
                 c_hist[ce].append(ed)
             for ce, bi, cv in bn_day_ev.get(ed, ()):
                 st = i_hist[ce].get(bi)
