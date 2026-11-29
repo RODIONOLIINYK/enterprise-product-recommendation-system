@@ -1393,12 +1393,23 @@ def train_and_eval_negative_dates(
         )
 
     final_evals: Dict[str, Any] = {}
+    eval_by_ckpt_sha: Dict[str, Tuple[str, Dict[str, Any]]] = {}
     for sel_name, fname in (
         ("calibrated", "best_calibrated.pt"),
         ("ndcg", "best_ndcg.pt"),
         ("discovery", "best_discovery.pt"),
     ):
-        ck = torch.load(out_dir / fname, map_location="cpu", weights_only=False)
+        ckpt_path = out_dir / fname
+        ckpt_sha = file_digest(ckpt_path)
+        if ckpt_sha in eval_by_ckpt_sha:
+            prev_sel, prev_ev = eval_by_ckpt_sha[ckpt_sha]
+            print(
+                f"[v2-neg:{run_name}] Reusing identical checkpoint eval for {sel_name} == {prev_sel} (sha256={ckpt_sha[:12]}...)",
+                flush=True,
+            )
+            final_evals[sel_name] = json.loads(json.dumps(prev_ev))
+            continue
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         eval_m = _make_wave2_model(shared_meta, model_cfg, training_aux=False, seed=seed, dev=dev)
         eval_m.load_state_dict(ck["model_state_dict"], strict=True)
         scored = score_combined_pos_neg_validation(
@@ -1470,6 +1481,7 @@ def train_and_eval_negative_dates(
             )
         ev_full["epoch"] = int(ck["epoch"])
         final_evals[sel_name] = ev_full
+        eval_by_ckpt_sha[ckpt_sha] = (sel_name, ev_full)
 
     summary = {
         "run_name": run_name,
