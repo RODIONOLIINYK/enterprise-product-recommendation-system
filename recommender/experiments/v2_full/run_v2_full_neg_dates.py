@@ -4,7 +4,11 @@ Trains `Wave2BE2ERanker` on mixed positive purchase baskets AND completely negat
 dates strictly after each customer's first order and far from real purchases, with signed due-delta
 replenishment timing features (`cust_due_delta_norm` + `item_due_delta_norm`, negative when
 `days_from_last_order < median_days_between_orders`), punishing confident wrong predictions via:
-  1. Calibrated multi-label BCE across positive and all-negative dates (`pos_weight`, default `1.0`).
+  1. Joint multi-label BCE + Listwise Softmax CE (`bce_weight * sum_BCE + listwise_weight * Listwise CE`
+     on shared logits with `pos_weight=1.0` by default): a deliberate ranking/calibration tradeoff
+     (`sum_BCE` alone is strictly proper for marginal probabilities, while `Listwise CE` preserves
+     Top-10 ranking at the cost of strict raw-logit propriety, so raw calibration is evaluated
+     empirically alongside OOF Platt calibration).
   2. Asymmetric focal confident-FP penalty (`p^gamma * softplus(z)` on `y == 0`, un-diluted by `C`).
   3. Exact date-level Noisy-OR NLL on `P(buy any) = 1 - prod_c(1 - p_c)` (equals `sum_c softplus(z_c)`
      on zero-purchase dates, preventing 1/C dilution of single-item false alarms).
@@ -31,6 +35,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -1407,6 +1412,11 @@ def train_and_eval_negative_dates(
                 f"[v2-neg:{run_name}] Reusing identical checkpoint eval for {sel_name} == {prev_sel} (sha256={ckpt_sha[:12]}...)",
                 flush=True,
             )
+            for suffix in ("raw_pos.npz", "prob_cal_pos.npz", "ranking_oof_pos.npz"):
+                src_npz = out_dir / f"predictions_{prev_sel}_{suffix}"
+                dst_npz = out_dir / f"predictions_{sel_name}_{suffix}"
+                if src_npz.is_file():
+                    shutil.copy2(src_npz, dst_npz)
             final_evals[sel_name] = json.loads(json.dumps(prev_ev))
             continue
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -1514,6 +1524,11 @@ def train_and_eval_negative_dates(
             "init_output_bias": None if init_output_bias is None else float(init_output_bias),
             "recency_half_life_days": recency_half_life_days,
             "recency_min_weight": float(recency_min_weight),
+            "multi_horizon_cycles": multi_horizon_data is not None,
+            "item_horizon_bce_weight": float(item_horizon_bce_weight),
+            "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
+            "cust_cycle_bce_weight": float(cust_cycle_bce_weight),
+            "cust_cycle_pair_weight": float(cust_cycle_pair_weight),
         },
         "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
         "split_counts": {
@@ -1598,6 +1613,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     neg_va_item_timing2_mm: Optional[np.ndarray] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
+    multi_horizon_data: Optional[Mapping[str, Any]] = None,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     neg_manifest: Optional[Mapping[str, Any]] = None,
@@ -1676,6 +1692,30 @@ def evaluate_existing_checkpoint_on_neg_dates(
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
         )
+    if multi_horizon_data is not None and getattr(model, "item_horizon_head", None) is not None:
+        ev["item_horizon_metrics"] = evaluate_multi_horizon_item_validation(
+            model,
+            va_pos_meta=va_pos_meta,
+            va_neg_meta=neg_va_meta,
+            va_pos_cand38_mm=va_pos_cand38_mm,
+            va_pos_extra5_mm=va_pos_extra5_mm,
+            va_neg_cand38_mm=neg_va_cand38_mm,
+            va_neg_extra5_mm=neg_va_extra5_mm,
+            va_pos_mh=multi_horizon_data["pos_val"],
+            va_neg_mh=multi_horizon_data["neg_val"],
+            prod_inputs_dev=prod_inputs_dev,
+            dev=dev,
+            batch_size=batch_size,
+            va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+            va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+            va_pos_cust_timing4=va_pos_cust_timing4,
+            include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
+            use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+            product_prior_median_gap_days=prod_gap_prior,
+            product_prior_std_gap_days=prod_std_prior,
+            fallback_cust_median_gap_days=fallback_cust_gap,
+            fallback_cust_std_gap_days=fallback_cust_std,
+        )
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(neg_va_meta["customer_ids"])
     val_stats = ((neg_manifest or {}).get("sampling_stats") or {}).get("val") or {}
@@ -1693,6 +1733,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
             "memory_layers": int(eff_cfg.get("memory_layers", 2)),
             "seq_len": int(eff_cfg.get("seq_len", 32)),
             "option_a_unseen_head": bool(eff_cfg.get("option_a_unseen_head", True)),
+            "num_item_future_horizons": int(eff_cfg.get("num_item_future_horizons", 0)),
         },
         "evaluation": ev,
     }
@@ -1881,7 +1922,13 @@ def main() -> None:
 
     mh_data: Optional[Dict[str, Any]] = None
     mh_manifest: Optional[Dict[str, Any]] = None
-    if use_mh:
+    need_mh_cache = use_mh
+    if not need_mh_cache and args.eval_checkpoint is not None and args.eval_checkpoint.is_file():
+        _ck_peek = torch.load(args.eval_checkpoint, map_location="cpu", weights_only=False)
+        _st_peek = _ck_peek["model_state_dict"] if isinstance(_ck_peek, Mapping) and "model_state_dict" in _ck_peek else _ck_peek
+        if isinstance(_st_peek, Mapping) and "item_horizon_head.weight" in _st_peek:
+            need_mh_cache = True
+    if need_mh_cache:
         mh_dir, mh_manifest = build_or_load_multi_horizon_cache(
             shared_meta=shared_meta,
             tr_pos_meta=tr_meta,
@@ -1906,6 +1953,7 @@ def main() -> None:
             neg_va_item_timing2_mm=neg_va_it2,
             va_pos_cust_timing4=pos_va_cu4,
             calendar_bundle=calendar_bundle,
+            multi_horizon_data=mh_data,
             model_cfg=model_cfg,
             gap_priors=gap_priors,
             neg_manifest=neg_manifest,

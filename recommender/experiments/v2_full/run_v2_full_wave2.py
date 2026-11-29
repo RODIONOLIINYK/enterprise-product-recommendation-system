@@ -417,9 +417,11 @@ def compute_wave2_weighted_separated_losses(
         Same conflict-free mask for `0.3 * L_aux60d`.
       - Option A Head: `unseen_m = allowed & unseen`, real unseen positives only
         (`L_unseen_next + 0.3 * L_unseen_60d`), weighted by `unseen_head_weight`.
-        When `include_all_negative_in_unseen=True`, all-negative date rows (where `target_bn` is
-        all zero, or `is_negative_date` is True) ALSO supervise `Option A` with all-zero targets
-        so `Option A` is directly penalized for confident wrong predictions on empty dates.
+        When `include_all_negative_in_unseen=True`, ALL rows with eligible unseen candidates
+        (including repeat-only positive dates and all-negative dates) supervise `Option A`
+        unconditional BCE with all-zero targets when no unseen item was bought (matching the
+        future-horizon Option A heads), while Listwise CE remains masked strictly to rows with
+        at least one unseen positive.
       - When `sample_weight` is provided (`w2_recency_hl365`), the exact per-basket weight slice is
         passed into every `WeightedRankerLoss` call.
       - When `static_shapes=True` (automatic on TPU/XLA), avoids all dynamic boolean row slicing
@@ -514,8 +516,11 @@ def compute_wave2_weighted_separated_losses(
             y_u_next = (target & unseen_m).float()
             valid_un = y_u_next.sum(dim=-1) > 0
             if include_all_negative_in_unseen:
-                all_neg_row = neg_date_mask if is_negative_date is not None else ~target.any(dim=-1)
-                valid_un = valid_un | (all_neg_row & unseen_m.any(dim=-1))
+                # In negative-date calibration mode, supervise Option A BCE on ALL rows with eligible
+                # unseen items (including repeat-only positive dates and empty dates) so 1d matches
+                # future multi-horizon unconditional supervision; Listwise CE still runs only when
+                # y_u_next has >= 1 positive item.
+                valid_un = unseen_m.any(dim=-1)
             u_next_mask = unseen_m & valid_un[:, None]
             w_un = torch.where(valid_un, base_w, zeros_w)
             u_lg_in = gen_unseen_logits.float()
@@ -623,8 +628,8 @@ def compute_wave2_weighted_separated_losses(
         y_u_next = (target & unseen_m).float()
         valid_un = y_u_next.sum(dim=-1) > 0
         if include_all_negative_in_unseen:
-            all_neg_row = neg_date_mask if is_negative_date is not None else ~target.any(dim=-1)
-            valid_un = valid_un | (all_neg_row & unseen_m.any(dim=-1))
+            # Align 1d Option A unconditional BCE supervision with future horizons across all valid rows.
+            valid_un = unseen_m.any(dim=-1)
         u_lg_parts: List[torch.Tensor] = []
         u_y_parts: List[torch.Tensor] = []
         u_m_parts: List[torch.Tensor] = []

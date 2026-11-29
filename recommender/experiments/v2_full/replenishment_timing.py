@@ -601,13 +601,13 @@ def compute_replenishment_timing_arrays(
                     c_sigma = cst[4]
                 else:
                     fb_s = rolling.customer_prior()[1] if is_train_q else fb_cust_std
-                    fb_s = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, float(fb_s)))
+                    fb_c = float(np.clip(fb_s, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
                     if n_d == 2:
-                        c_sigma = fb_s
+                        c_sigma = fb_c
                     else:
-                        c_sigma = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, 0.5 * cst[3] + 0.5 * fb_s))
+                        c_sigma = float(np.clip(0.5 * cst[3] + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
             z = (age - c_med) / c_sigma
-            cust_out[s_name][row_i] = (math.tanh(z * 0.5), math.exp(-0.5 * min(z * z, 60.0)), c_trend, c_conf)
+            cust_out[s_name][row_i] = (math.tanh(z / 2), math.exp(-0.5 * min(z * z, 60)), c_trend, c_conf)
 
         # 2. Item-level timing features (2D) — recompute median/sigma/ratio ONLY when dirty
         c_items = item_state.get(cid)
@@ -618,8 +618,9 @@ def compute_replenishment_timing_arrays(
                 n_d = len(i_days)
                 age = q_day - i_days[-1]
                 if n_d == 1:
+                    # Preserve exact scalar dtype of prod_med_prior[bn_i] / prod_std_prior[bn_i] for byte parity
                     i_med, i_sigma = (
-                        rolling.item_prior(bn_i) if is_train_q else (float(prod_med_prior[bn_i]), float(prod_std_prior[bn_i]))
+                        rolling.item_prior(bn_i) if is_train_q else (prod_med_prior[bn_i], prod_std_prior[bn_i])
                     )
                     i_ratio = 1.0
                 else:
@@ -643,18 +644,17 @@ def compute_replenishment_timing_arrays(
                     if n_d >= 4:
                         i_sigma = st[6]
                     else:
-                        fb_s = rolling.item_prior(bn_i)[1] if is_train_q else float(prod_std_prior[bn_i])
-                        fb_s = min(MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, float(fb_s)))
+                        fb_s = rolling.item_prior(bn_i)[1] if is_train_q else prod_std_prior[bn_i]
+                        fb_c = float(np.clip(fb_s, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
                         if n_d == 2:
-                            i_sigma = fb_s
+                            i_sigma = fb_c
                         else:
-                            i_sigma = min(
-                                MAX_ROBUST_GAP_STD_DAYS, max(MIN_ROBUST_GAP_STD_DAYS, 0.5 * st[5] + 0.5 * fb_s)
+                            i_sigma = float(
+                                np.clip(0.5 * st[5] + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS)
                             )
                 z = (age - i_med) / i_sigma
                 qty_z = (age - max(1.0, i_med * i_ratio)) / i_sigma
-                mm_row[bn_i, 0] = math.tanh(qty_z * 0.5)
-                mm_row[bn_i, 1] = math.exp(-0.5 * min(z * z, 60.0))
+                mm_row[bn_i] = (math.tanh(qty_z / 2), math.exp(-0.5 * min(z * z, 60)))
 
     for mm in item_mms.values():
         mm.flush()

@@ -415,41 +415,43 @@ def evaluate_confident_predictions(
         "neg_date_top10_prob_mean": neg_date_top10_mean,
         "neg_date_expected_false_buys_mean": neg_date_exp_buys,
         # Worst-case wrong confidence on NOT-purchased products (across ALL dates & specifically on real order dates)
+        "unbought_valid_dates": int(date_has_unbought.sum()),
+        "pos_date_unbought_valid_dates": int((valid_pos_d & date_has_unbought).sum()),
         "unbought_max_prob_mean": (
-            float(np.mean(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else 0.0
+            float(np.mean(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else None
         ),
         "unbought_max_prob_p95": (
             float(np.percentile(date_unbought_max_prob[date_has_unbought], 95))
             if bool(date_has_unbought.any())
-            else 0.0
+            else None
         ),
         "unbought_max_prob_max": (
-            float(np.max(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else 0.0
+            float(np.max(date_unbought_max_prob[date_has_unbought])) if bool(date_has_unbought.any()) else None
         ),
         "unbought_fp_rate@0.5": (
             float((date_unbought_max_prob[date_has_unbought] >= 0.5).mean())
             if bool(date_has_unbought.any())
-            else 0.0
+            else None
         ),
         "unbought_fp_rate@0.8": (
             float((date_unbought_max_prob[date_has_unbought] >= 0.8).mean())
             if bool(date_has_unbought.any())
-            else 0.0
+            else None
         ),
         "pos_date_unbought_max_prob_mean": (
             float(np.mean(date_unbought_max_prob[valid_pos_d & date_has_unbought]))
             if bool((valid_pos_d & date_has_unbought).any())
-            else 0.0
+            else None
         ),
         "pos_date_unbought_max_prob_p95": (
             float(np.percentile(date_unbought_max_prob[valid_pos_d & date_has_unbought], 95))
             if bool((valid_pos_d & date_has_unbought).any())
-            else 0.0
+            else None
         ),
         "pos_date_unbought_max_prob_max": (
             float(np.max(date_unbought_max_prob[valid_pos_d & date_has_unbought]))
             if bool((valid_pos_d & date_has_unbought).any())
-            else 0.0
+            else None
         ),
         # Calibration & overconfidence
         "ece_15": ece,

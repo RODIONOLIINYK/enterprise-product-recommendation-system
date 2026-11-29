@@ -1424,10 +1424,10 @@ def test_fast_replenishment_timing_matches_reference_formulas_bit_for_bit(tmp_pa
                 i_days = [int((d - PURCHASE_DATE_ORIGIN).days) for d in by_day.index]
                 i_vols = by_day.tolist()
                 i_prior = ref_priors.item_prior(bn_i) if q_day < cutoff_day else (
-                    float(priors["product_median_gap_days"][bn_i]), float(priors["product_std_gap_days"][bn_i])
+                    priors["product_median_gap_days"][bn_i], priors["product_std_gap_days"][bn_i]
                 )
                 ref_i = np.array(_item_timing([i_days, sum(i_vols), i_vols[-1]], q_day, i_prior)[0], dtype=np.float16)
-                assert np.allclose(it_arr[row_i, bn_i], ref_i, atol=1e-3)
+                assert np.array_equal(it_arr[row_i, bn_i].view(np.uint16), ref_i.view(np.uint16))
 
 
 def test_multi_horizon_disjoint_intervals_cycle_head_and_inference_stripping(tmp_path: Path):
@@ -1633,3 +1633,323 @@ def test_multi_horizon_disjoint_intervals_cycle_head_and_inference_stripping(tmp
     c1d = summary["selections"]["calibrated"]["raw_combined"]["confident_prediction_metrics"]
     assert 0.0 <= c1d["unbought_max_prob_mean"] <= c1d["unbought_max_prob_max"] <= 1.0
     assert 0.0 <= c1d["pos_date_unbought_max_prob_p95"] <= 1.0
+
+    # Low #1: summary loss_config records multi-horizon weights
+    lc = summary["loss_config"]
+    assert lc["multi_horizon_cycles"] is True
+    for k in ("item_horizon_bce_weight", "item_horizon_listwise_weight", "cust_cycle_bce_weight", "cust_cycle_pair_weight"):
+        assert k in lc and isinstance(lc[k], float)
+
+    # Medium #4: checkpoint SHA deduplication still materializes all selection-specific NPZs
+    mh_out = tmp_path / "mh_out"
+    for sel_name in ("calibrated", "ndcg", "discovery"):
+        for suffix in ("raw_pos", "prob_cal_pos", "ranking_oof_pos"):
+            assert (mh_out / f"predictions_{sel_name}_{suffix}.npz").is_file()
+
+    # Medium #7: evaluate_existing_checkpoint_on_neg_dates regenerates item_horizon_metrics
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import evaluate_existing_checkpoint_on_neg_dates
+
+    ev_rep = evaluate_existing_checkpoint_on_neg_dates(
+        mh_out / "best_calibrated.pt",
+        shared_meta=sh,
+        va_pos_meta=va_p,
+        neg_va_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        neg_va_cand38_mm=va_n_c38,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        model_cfg=mh_cfg,
+        gap_priors=None,
+        dev=torch.device("cpu"),
+        batch_size=8,
+    )
+    assert ev_rep["inferred_feature_dims"]["num_item_future_horizons"] == 4
+    ev_ihm = ev_rep["evaluation"].get("item_horizon_metrics")
+    assert ev_ihm is not None and set(ev_ihm.keys()) == {"1_7d", "8_16d", "17_30d", "31_60d"}
+
+
+def test_audit_regressions_all_findings(tmp_path: Path, monkeypatch):
+    """Regression suite locking down every High/Medium/Low finding from the pre-launch audit."""
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_universe
+    from recommender.experiments.v2_full import negative_dates as nd_mod
+    from recommender.experiments.v2_full.confident_metrics import evaluate_confident_predictions
+    from recommender.experiments.v2_full.config import TEST_START_V2, TRAIN_CUTOFF_V2
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_CUST_CYCLE_HORIZONS,
+        build_or_load_multi_horizon_cache,
+        build_split_multi_horizon_targets,
+        customer_cycle_loss,
+        evaluate_multi_horizon_item_validation,
+        iter_paired_pos_neg_indices,
+    )
+    from recommender.experiments.v2_full.replenishment_timing import (
+        _item_timing,
+        compute_replenishment_timing_arrays,
+        compute_train_only_replenishment_priors,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import DEFAULT_NEG_DATES_MODEL_CFG, _make_wave2_model
+    from recommender.experiments.v2_full.run_v2_full_wave2 import compute_wave2_weighted_separated_losses
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    # High #1: Exact float16 bit-for-bit parity on gaps=[187, 189, 48], age=16, 2 packs same day, min_obs in {1, 2, 3}
+    t0 = pd.Timestamp("2024-01-01")
+    d1 = t0 + pd.Timedelta(days=187)
+    d2 = d1 + pd.Timedelta(days=189)
+    d3 = d2 + pd.Timedelta(days=48)
+    val_q = pd.Timestamp("2026-02-15")
+    val_prev = val_q - pd.Timedelta(days=16)
+    purch = pd.DataFrame(
+        [
+            {"customer_id": "C_TRAIN", "purchase_date": t0, "product_id": "P_20", "quantity": 1.0},
+            {"customer_id": "C_TRAIN", "purchase_date": d1, "product_id": "P_20", "quantity": 1.0},
+            {"customer_id": "C_TRAIN", "purchase_date": d2, "product_id": "P_20", "quantity": 1.0},
+            {"customer_id": "C_TRAIN", "purchase_date": d3, "product_id": "P_20", "quantity": 1.0},
+            # Validation customer with 2 pack sizes on the same prior day, age=16 at val_q
+            {"customer_id": "C_VAL", "purchase_date": val_prev, "product_id": "P_20", "quantity": 1.0},
+            {"customer_id": "C_VAL", "purchase_date": val_prev, "product_id": "P_200", "quantity": 1.0},
+        ]
+    )
+    cat = pd.DataFrame(
+        {
+            "product_id": ["P_20", "P_200"],
+            "product_name": ["Oil X 20L", "Oil X 200L"],
+            "base_name": ["oil x", "oil x"],
+            "product_category": ["CAT", "CAT"],
+            "item_type": ["ТОВАР", "ТОВАР"],
+            "is_blocked": [False, False],
+        }
+    )
+    univ = build_base_name_universe(["P_20", "P_200"], cat, purch, train_cutoff=TRAIN_CUTOFF_V2)
+    q_day_val = int((val_q - PURCHASE_DATE_ORIGIN).days)
+    for min_obs in (1, 2, 3):
+        priors = compute_train_only_replenishment_priors(
+            purch, univ, cat, train_cutoff=TRAIN_CUTOFF_V2, min_observations=min_obs
+        )
+        out_npy = tmp_path / f"it_minobs_{min_obs}.npy"
+        compute_replenishment_timing_arrays(
+            dev_purchases=purch,
+            catalogue=cat,
+            universe=univ,
+            priors=priors,
+            splits={
+                "val": {
+                    "customer_ids": ["C_VAL"],
+                    "prediction_days": torch.tensor([float(q_day_val)], dtype=torch.float32),
+                }
+            },
+            item_out_paths={"val": out_npy},
+            test_start=TEST_START_V2,
+        )
+        got = np.load(out_npy)
+        ref_prior = (priors["product_median_gap_days"][0], priors["product_std_gap_days"][0])
+        prev_day = int((val_prev - PURCHASE_DATE_ORIGIN).days)
+        ref = np.array(_item_timing([[prev_day], 220.0, 220.0], q_day_val, ref_prior)[0], dtype=np.float16)
+        assert np.array_equal(got[0, 0].view(np.uint16), ref.view(np.uint16))
+        assert int(got[0, 0, 1].view(np.uint16)) == 10358
+
+    # High #3: train_cutoff override past TRAIN_CUTOFF_V2 is rejected before cache lookup or construction
+    with pytest.raises(ValueError, match="exceeds TRAIN_CUTOFF_V2"):
+        build_or_load_multi_horizon_cache(
+            shared_meta={"universe": univ},
+            tr_pos_meta={"customer_ids": ["C_TRAIN"], "prediction_days": torch.tensor([100.0])},
+            va_pos_meta={"customer_ids": ["C_VAL"], "prediction_days": torch.tensor([float(q_day_val)])},
+            neg_tr_meta={"customer_ids": [], "prediction_days": torch.zeros(0)},
+            neg_va_meta={"customer_ids": [], "prediction_days": torch.zeros(0)},
+            dev_purchases=purch,
+            prepared_root=tmp_path / "mh_guard",
+            train_cutoff=pd.Timestamp("2026-02-10"),
+            test_start=TEST_START_V2,
+        )
+    with pytest.raises(ValueError, match="exceeds TEST_START_V2"):
+        build_split_multi_horizon_targets(
+            purch,
+            univ,
+            customer_ids=["C_TRAIN"],
+            prediction_days=torch.tensor([100.0]),
+            split_end=pd.Timestamp("2026-07-05"),
+            test_start=pd.Timestamp("2026-07-10"),
+        )
+
+    # Medium #1: Option A unconditional BCE supervises repeat-only positive dates when include_all_negative_in_unseen=True
+    crit = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0)
+    for use_static in (False, True):
+        main_lg = torch.zeros((1, 4), requires_grad=True)
+        opt_lg = torch.zeros((1, 4), requires_grad=True)
+        # Row 0: repeat-only positive date (item 0 is repeat & bought; items 1,2,3 are unseen & NOT bought)
+        tgt = torch.tensor([[True, False, False, False]])
+        alw = torch.ones((1, 4), dtype=torch.bool)
+        unseen_m = torch.tensor([[False, True, True, True]])
+        out_loss = compute_wave2_weighted_separated_losses(
+            main_logits=main_lg,
+            main_aux_60d_logits=None,
+            gen_unseen_logits=opt_lg,
+            gen_unseen_aux_60d_logits=None,
+            allowed_bn=alw,
+            unseen_bn=unseen_m,
+            target_bn=tgt,
+            aux_60d_bn=tgt,
+            full_window=torch.tensor([False]),
+            first_observed=torch.tensor([False]),
+            main_loss_fn=crit,
+            main_aux_loss_fn=crit,
+            unseen_next_loss_fn=crit,
+            unseen_60d_loss_fn=crit,
+            unseen_head_weight=1.0,
+            separated_main_targets=True,
+            static_shapes=use_static,
+            is_negative_date=torch.tensor([False]),
+            include_all_negative_in_unseen=True,
+        )
+        assert out_loss["loss"] is not None
+        out_loss["loss"].backward()
+        assert opt_lg.grad is not None
+        assert float(opt_lg.grad[0, 0].abs().item()) == 0.0  # repeat item masked out of Option A
+        assert bool((opt_lg.grad[0, 1:].abs() > 0.0).all())  # unseen items receive BCE gradient on repeat-only pos date!
+
+    # Medium #2: Paired sampler never splits designated (pos, neg) pairs across batch boundaries
+    pos_c = [f"C{i % 140}" for i in range(220)]
+    neg_c = [f"C{i}" for i in range(140)]
+    batches = list(iter_paired_pos_neg_indices(pos_c, neg_c, batch_size=128, generator=torch.Generator().manual_seed(42)))
+    flat = np.concatenate(batches)
+    assert sorted(flat.tolist()) == list(range(360))
+    # Every customer in C0..C139 has at least one pos and one neg; at least one pair per matched customer must share a batch
+    for cid_i in range(140):
+        cid = f"C{cid_i}"
+        in_same_batch = any(
+            any(idx < 220 and pos_c[idx] == cid for idx in b)
+            and any(idx >= 220 and neg_c[idx - 220] == cid for idx in b)
+            for b in batches
+        )
+        assert in_same_batch, f"Matched customer {cid} pair was split across batches!"
+    # Odd batch size also preserves 100% coverage & zero split pairs
+    batches_odd = list(iter_paired_pos_neg_indices(["A", "B", "C", "D"], ["A", "B", "E"], batch_size=3, generator=torch.Generator().manual_seed(7)))
+    assert sorted(np.concatenate(batches_odd).tolist()) == list(range(7))
+    for cid in ("A", "B"):
+        assert any(
+            any(idx < 4 and ["A", "B", "C", "D"][idx] == cid for idx in b)
+            and any(idx >= 4 and ["A", "B", "E"][idx - 4] == cid for idx in b)
+            for b in batches_odd
+        )
+
+    # Medium #3: -inf logit on a masked padded row produces finite loss & 0.0 (non-NaN) gradient in float32 & bf16
+    for dt in (torch.float32, torch.bfloat16):
+        lg = torch.tensor(
+            [[0.5] * NUM_CUST_CYCLE_HORIZONS, [-0.5] * NUM_CUST_CYCLE_HORIZONS, [float("-inf")] * NUM_CUST_CYCLE_HORIZONS],
+            dtype=dt,
+            requires_grad=True,
+        )
+        tg = torch.tensor(
+            [[True] * NUM_CUST_CYCLE_HORIZONS, [False] * NUM_CUST_CYCLE_HORIZONS, [False] * NUM_CUST_CYCLE_HORIZONS],
+            dtype=torch.bool,
+        )
+        vm = torch.tensor(
+            [[True] * NUM_CUST_CYCLE_HORIZONS, [True] * NUM_CUST_CYCLE_HORIZONS, [False] * NUM_CUST_CYCLE_HORIZONS],
+            dtype=torch.bool,
+        )
+        gids = torch.tensor([0, 0, -1], dtype=torch.long)
+        res = customer_cycle_loss(lg, tg, vm, gids, bce_weight=0.5, pairwise_weight=0.5)
+        assert torch.isfinite(res["loss"])
+        res["loss"].backward()
+        assert lg.grad is not None and torch.isfinite(lg.grad).all()
+        assert float(lg.grad[2].abs().max().item()) == 0.0
+
+    # Medium #5: 1 MiB child exception in _run_extra5_and_timing_parallel propagates cleanly without deadlock
+    monkeypatch.setattr(nd_mod, "_resolve_safe_fork_workers", lambda *a, **kw: 2)
+    monkeypatch.setattr(nd_mod, "compute_extra_cand_5_arrays", lambda **kw: (_ for _ in ()).throw(RuntimeError("E" * (1024 * 1024))))
+    monkeypatch.setattr(nd_mod, "compute_replenishment_timing_arrays", lambda **kw: {"train": torch.zeros((1, 4))})
+    with pytest.raises(RuntimeError, match="truncated"):
+        nd_mod._run_extra5_and_timing_parallel(
+            dev_purchases=purch,
+            comm_dev_raw=pd.DataFrame(),
+            catalogue=cat,
+            universe=univ,
+            reg_map={},
+            ind_map={},
+            gap_priors={},
+            neg_metas={"train": {"customer_ids": ["C0"]}},
+            extra_paths={"train": tmp_path / "e5.npy"},
+            timing_paths={"train": tmp_path / "t2.npy"},
+            test_start=TEST_START_V2,
+        )
+
+    # Low #2: Empty unbought cohort returns None (not 0.0) and unbought_valid_dates == 0
+    m_empty = evaluate_confident_predictions(
+        logits=np.array([[2.0, 2.0]], dtype=np.float32),
+        target_bn=np.array([[True, True]], dtype=bool),
+        allowed_bn=np.array([[True, True]], dtype=bool),
+        is_negative_date=np.array([False], dtype=bool),
+    )
+    assert m_empty["unbought_valid_dates"] == 0
+    assert m_empty["pos_date_unbought_valid_dates"] == 0
+    assert m_empty["unbought_max_prob_mean"] is None
+    assert m_empty["unbought_fp_rate@0.5"] is None
+    assert m_empty["pos_date_unbought_max_prob_p95"] is None
+
+    # Medium #6: Fully masked row excluded from future-window denominator & pos_window_unbought_max_prob_p95 reported
+    n_bn, n_tr_bn, seq_len = 6, 4, 4
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=3, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=41)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=2, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=42)
+    for m in (va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    # Mask ALL candidates on row 0 of va_n to verify exclusion from window_any_buy_roc_auc / date_any_buy_rate
+    va_n["allowed_bn"][0] = False
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    mh_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_item_future_horizons": 4,
+        "num_cust_cycle_horizons": 0,
+    }
+    mdl = _make_wave2_model(sh, mh_cfg, training_aux=False, seed=42, dev=torch.device("cpu"))
+    def _mk_mh(n_r: int, pos_row: bool):
+        indptr = torch.zeros((4, n_r + 1), dtype=torch.long)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n_r):
+                if pos_row and r == 0:
+                    lst.append(0)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_r, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_r, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_r, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    ev_mh = evaluate_multi_horizon_item_validation(
+        mdl,
+        va_pos_meta=va_p,
+        va_neg_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        va_neg_cand38_mm=va_n_c38,
+        va_neg_extra5_mm=va_n_e5,
+        va_pos_mh=_mk_mh(3, pos_row=True),
+        va_neg_mh=_mk_mh(2, pos_row=False),
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=torch.device("cpu"),
+        batch_size=4,
+    )
+    hm0 = ev_mh["1_7d"]
+    assert hm0["eligible_target_denominator"] == "query_day_eligible_items_only"
+    # 5 total rows, 1 fully masked -> 4 valid dates for window buy rate (1 positive out of 4 = 0.25)
+    assert hm0["date_any_buy_rate"] == pytest.approx(0.25)
+    assert hm0["pos_window_unbought_valid_dates"] == 1
+    assert hm0["pos_window_unbought_max_prob_p95"] is not None

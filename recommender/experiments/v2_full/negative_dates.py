@@ -955,9 +955,18 @@ def _build_split_cand38_memmap(
         )
         try:
             ctx = mp.get_context("fork")
-            with ctx.Pool(processes=workers) as pool:
-                for start_i, end_i, cust_chunk in pool.imap_unordered(_cand38_fork_worker, bounds_list):
+            pool = ctx.Pool(processes=workers)
+            try:
+                async_tasks = [pool.apply_async(_cand38_fork_worker, (b,)) for b in bounds_list]
+                for task in async_tasks:
+                    start_i, end_i, cust_chunk = task.get(timeout=3600.0)
                     cust_11[start_i:end_i] = cust_chunk
+                pool.close()
+                pool.join()
+            except BaseException:
+                pool.terminate()
+                pool.join()
+                raise
         finally:
             _FORK_CAND38_CTX.clear()
         print(
@@ -1019,10 +1028,15 @@ def _run_extra5_and_timing_parallel(
                 )
                 err_q.put(None)
             except BaseException as exc:  # pragma: no cover
-                err_q.put(f"{type(exc).__name__}: {exc}")
+                msg = f"{type(exc).__name__}: {exc}"
+                if len(msg) > 4096:
+                    msg = msg[:4096] + "... [truncated]"
+                err_q.put(msg)
 
         p = ctx.Process(target=_extra_proc)
         p.start()
+        err: Optional[str] = None
+        got_msg = False
         try:
             neg_cust_timing = compute_replenishment_timing_arrays(
                 dev_purchases=dev_purchases,
@@ -1033,9 +1047,35 @@ def _run_extra5_and_timing_parallel(
                 item_out_paths=timing_paths,
                 test_start=test_start,
             )
+            # Drain error queue BEFORE join() so even large child error payloads can never deadlock the pipe.
+            deadline = time.perf_counter() + 3600.0
+            while True:
+                try:
+                    err = err_q.get(timeout=0.5)
+                    got_msg = True
+                    break
+                except Exception:
+                    if not p.is_alive():
+                        break
+                    if time.perf_counter() > deadline:
+                        p.terminate()
+                        raise TimeoutError("Parallel extra_cand_5 builder timed out after 3600s.")
+            if not got_msg:
+                try:
+                    err = err_q.get_nowait()
+                    got_msg = True
+                except Exception:
+                    pass
+        except BaseException:
+            if p.is_alive():
+                p.terminate()
+            raise
         finally:
-            p.join()
-        err = err_q.get() if not err_q.empty() else None
+            p.join(timeout=10.0)
+            if p.is_alive():
+                p.kill()
+                p.join()
+            err_q.close()
         if p.exitcode != 0 or err is not None:
             raise RuntimeError(f"Parallel extra_cand_5 builder failed (exit={p.exitcode}): {err}")
         return neg_cust_timing

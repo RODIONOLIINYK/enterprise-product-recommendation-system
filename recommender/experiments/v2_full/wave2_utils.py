@@ -187,10 +187,16 @@ class WeightedRankerLoss(nn.Module):
     """Per-basket weighted Multi-Label BCE + Listwise Softmax Cross-Entropy Loss.
 
     Exact generalization of `recommender.ranker.RankerLoss`:
-      - Weighted BCE averages over valid `(basket, candidate)` entries weighted by `w_b`:
-            sum_b w_b * sum_{c in valid(b)} bce_{b,c} / sum_b (w_b * |valid(b)|)
+      - Weighted BCE (`bce_reduction="mean"` or `"sum_per_basket"`):
+            `"mean"` averages over valid `(basket, candidate)` entries weighted by `w_b`;
+            `"sum_per_basket"` sums valid entries per basket before averaging over valid baskets.
+            With `pos_weight=1.0`, BCE alone is a strictly proper scoring rule for marginal probabilities.
       - Weighted Listwise CE averages over rows with >= 1 valid positive weighted by `w_b`:
             sum_{b : has_pos(b)} w_b * lw_b / sum_{b : has_pos(b)} w_b
+            Note: combining `bce_weight * loss_bce + listwise_weight * loss_lw` on the SAME logits
+            is an intentional ranking/calibration tradeoff (Listwise CE does not preserve strict
+            marginal propriety on raw sigmoid probabilities when item probabilities are unequal),
+            so raw sigmoid calibration is evaluated empirically alongside OOF Platt calibration.
       - Optional confident false-positive focal penalty (`confident_fp_weight > 0`):
             p^gamma * (-log(1 - p)) on negative valid entries (`y == 0`), sharply penalizing
             high-confidence wrong predictions while leaving low-probability negatives near zero.

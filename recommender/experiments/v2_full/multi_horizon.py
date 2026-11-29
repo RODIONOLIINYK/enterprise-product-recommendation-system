@@ -93,11 +93,13 @@ def build_split_multi_horizon_targets(
     Reads ONLY purchases strictly `< split_end` (`TRAIN_CUTOFF_V2` for train, `TEST_START_V2` for val).
     A horizon `(lo, hi)` is valid iff `(q_day + hi) < split_end_day` (exact right-censoring).
     """
-    validate_development_events(dev_purchases, test_start)
     split_end_ts = pd.Timestamp(split_end).normalize()
     test_start_ts = pd.Timestamp(test_start).normalize()
+    if test_start_ts > TEST_START_V2:
+        raise ValueError(f"test_start ({test_start_ts.date()}) exceeds TEST_START_V2 ({TEST_START_V2.date()}).")
     if split_end_ts > test_start_ts:
         raise ValueError(f"split_end ({split_end_ts.date()}) exceeds test_start ({test_start_ts.date()}).")
+    validate_development_events(dev_purchases, test_start_ts)
     split_end_day = int((split_end_ts - PURCHASE_DATE_ORIGIN).days)
 
     q_days_arr = (
@@ -219,9 +221,19 @@ def build_or_load_multi_horizon_cache(
     force: bool = False,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed compact multi-horizon targets for pos/neg train & val splits."""
+    train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
+    test_start_ts = pd.Timestamp(test_start).normalize()
+    if train_cutoff_ts > TRAIN_CUTOFF_V2:
+        raise ValueError(
+            f"train_cutoff ({train_cutoff_ts.date()}) exceeds TRAIN_CUTOFF_V2 ({TRAIN_CUTOFF_V2.date()})."
+        )
+    if test_start_ts > TEST_START_V2:
+        raise ValueError(f"test_start ({test_start_ts.date()}) exceeds TEST_START_V2 ({TEST_START_V2.date()}).")
+    if train_cutoff_ts > test_start_ts:
+        raise ValueError(f"train_cutoff ({train_cutoff_ts.date()}) exceeds test_start ({test_start_ts.date()}).")
     if dev_purchases is None:
         dev_purchases = load_v2_development_purchases()
-    validate_development_events(dev_purchases, test_start)
+    validate_development_events(dev_purchases, test_start_ts)
 
     identity = json_digest(
         {
@@ -411,7 +423,7 @@ def iter_paired_pos_neg_indices(
         if len(ns) > k:
             singles.extend(ns[k:])
 
-    # Shuffle pairs and singles, then interleave proportionally into a flat index array
+    # Shuffle pairs and singles, then pack atomic 2-row units so designated pairs NEVER cross batch boundaries.
     if pairs:
         p_ord = rng.permutation(len(pairs))
         pairs = [pairs[int(k)] for k in p_ord]
@@ -419,30 +431,68 @@ def iter_paired_pos_neg_indices(
         s_ord = rng.permutation(len(singles))
         singles = [singles[int(k)] for k in s_ord]
 
-    # Build batches of `batch_size`, keeping paired items together inside the same batch
-    ordered: List[int] = []
+    b_sz = int(batch_size)
+    if b_sz >= 2 and b_sz % 2 == 0:
+        # Pair up singles into 2-element blocks so every unit has length 2 -> cutting every even batch_size
+        # never splits a designated pair, and every non-final batch has exact size `batch_size`.
+        units: List[Tuple[int, int]] = list(pairs)
+        n_s_pairs = len(singles) // 2
+        for k in range(n_s_pairs):
+            units.append((singles[2 * k], singles[2 * k + 1]))
+        leftover_single = singles[2 * n_s_pairs :]
+        if units:
+            u_ord = rng.permutation(len(units))
+            ordered: List[int] = []
+            for u_idx in u_ord:
+                a, b = units[int(u_idx)]
+                ordered.append(a)
+                ordered.append(b)
+            ordered.extend(leftover_single)
+        else:
+            ordered = list(leftover_single)
+        arr = np.asarray(ordered, dtype=np.int64)
+        for start in range(0, len(arr), b_sz):
+            yield arr[start : start + b_sz]
+        return
+
+    # General fallback for odd batch_size (keeps pairs intact whenever b_sz >= 2)
     p_ptr = 0
     s_ptr = 0
     n_pairs = len(pairs)
     n_singles = len(singles)
-    total_units = n_pairs + n_singles
-    if total_units > 0:
-        unit_is_pair = np.zeros(total_units, dtype=np.bool_)
-        unit_is_pair[:n_pairs] = True
-        rng.shuffle(unit_is_pair)
-        for is_p in unit_is_pair:
-            if is_p:
-                a, b = pairs[p_ptr]
-                ordered.append(a)
-                ordered.append(b)
-                p_ptr += 1
-            else:
-                ordered.append(singles[s_ptr])
+    cur: List[int] = []
+    while p_ptr < n_pairs or s_ptr < n_singles:
+        rem_slots = b_sz - len(cur)
+        if rem_slots == 0:
+            yield np.asarray(cur, dtype=np.int64)
+            cur = []
+            rem_slots = b_sz
+        if rem_slots == 1:
+            if s_ptr < n_singles:
+                cur.append(singles[s_ptr])
                 s_ptr += 1
-
-    arr = np.asarray(ordered, dtype=np.int64)
-    for start in range(0, len(arr), int(batch_size)):
-        yield arr[start : start + int(batch_size)]
+            elif b_sz >= 2:
+                yield np.asarray(cur, dtype=np.int64)
+                cur = []
+            else:
+                a, b = pairs[p_ptr]
+                p_ptr += 1
+                yield np.asarray([a], dtype=np.int64)
+                yield np.asarray([b], dtype=np.int64)
+            continue
+        rem_p = n_pairs - p_ptr
+        rem_s = n_singles - s_ptr
+        pick_pair = rem_p > 0 and (rem_s == 0 or float(rng.random()) < (rem_p / float(rem_p + rem_s)))
+        if pick_pair:
+            a, b = pairs[p_ptr]
+            p_ptr += 1
+            cur.append(a)
+            cur.append(b)
+        else:
+            cur.append(singles[s_ptr])
+            s_ptr += 1
+    if cur:
+        yield np.asarray(cur, dtype=np.int64)
 
 
 def customer_cycle_loss(
@@ -462,6 +512,8 @@ def customer_cycle_loss(
     lg = logits.float()
     tgt = targets.float()
     vm = valid_mask.bool()
+    # Sanitize invalid/masked slots BEFORE BCE and pairwise subtraction so -inf never creates -inf - (-inf) NaN gradients
+    safe_lg = torch.where(vm, lg, torch.zeros_like(lg))
     b_size = lg.size(0)
     w = (
         torch.ones((b_size,), dtype=torch.float32, device=lg.device)
@@ -470,7 +522,7 @@ def customer_cycle_loss(
     )
 
     # 1. Right-censoring masked multi-horizon BCE
-    bce_raw = F.binary_cross_entropy_with_logits(lg, tgt, reduction="none")
+    bce_raw = F.binary_cross_entropy_with_logits(safe_lg, tgt, reduction="none")
     bce_masked = torch.where(vm, bce_raw, torch.zeros_like(bce_raw))
     w_2d = w[:, None] * vm.float()
     bce_denom = w_2d.sum()
@@ -487,7 +539,7 @@ def customer_cycle_loss(
         & (targets[:, None, :].bool())
         & (~targets[None, :, :].bool())
     )
-    diff = lg[:, None, :] - lg[None, :, :]
+    diff = safe_lg[:, None, :] - safe_lg[None, :, :]
     pair_loss_mat = F.softplus(-diff)
     pair_w = (0.5 * (w[:, None] + w[None, :]))[:, :, None] * valid_pair.float()
     pair_denom = pair_w.sum()
@@ -635,6 +687,7 @@ def evaluate_multi_horizon_item_validation(
     date_maxp_pos: List[List[float]] = [[] for _ in range(n_h)]
     date_maxp_neg: List[List[float]] = [[] for _ in range(n_h)]
     unbought_maxp: List[List[float]] = [[] for _ in range(n_h)]
+    pos_win_unbought_maxp: List[List[float]] = [[] for _ in range(n_h)]
 
     all_idx = np.arange(n_tot, dtype=np.int64)
     for start in range(0, n_tot, int(batch_size)):
@@ -701,13 +754,17 @@ def evaluate_multi_horizon_item_validation(
                 neg_cfp80[h_i] += int((neg_probs >= 0.8).sum().item())
 
             # Per-query worst wrong confidence on NOT-bought products inside this window
-            has_unb = neg_m.any(dim=-1)
+            has_elig_row = alw_h.any(dim=-1)
+            has_any = tgt_h.any(dim=-1) & has_elig_row
+            has_unb = neg_m.any(dim=-1) & has_elig_row
             unb_mp = torch.where(neg_m, probs, torch.full_like(probs, -1.0)).max(dim=-1).values
             if bool(has_unb.any()):
                 unbought_maxp[h_i].extend(float(x) for x in unb_mp[has_unb].cpu().tolist())
+            pos_has_unb = has_unb & has_any
+            if bool(pos_has_unb.any()):
+                pos_win_unbought_maxp[h_i].extend(float(x) for x in unb_mp[pos_has_unb].cpu().tolist())
 
-            # Per-window Recall@10 & NDCG@10 over uncensored queries that have >= 1 bought item in [lo, hi]
-            has_any = tgt_h.any(dim=-1)
+            # Per-window Recall@10 & NDCG@10 over uncensored queries that have >= 1 eligible bought item in [lo, hi]
             if bool(has_any.any()):
                 k_eff = min(10, lg_h.size(1))
                 ranked_lg = torch.where(alw_h[has_any], lg_h[has_any], torch.full_like(lg_h[has_any], -torch.inf))
@@ -721,16 +778,22 @@ def evaluate_multi_horizon_item_validation(
                 ndcg10_sum[h_i] += float((dcg / np.maximum(idcg, 1e-12)).sum())
                 rank_cnt[h_i] += int(has_any.sum().item())
 
-            # Date-level any-buy inside window [lo, hi] via Noisy-OR S_h = sum softplus(z)
-            s_vec = torch.where(alw_h, F.softplus(safe_lg), torch.zeros_like(safe_lg)).sum(dim=-1)
-            max_p = torch.where(alw_h, probs, torch.zeros_like(probs)).max(dim=-1).values
-            for y_v, s_v, mp_v in zip(has_any.cpu().tolist(), s_vec.cpu().tolist(), max_p.cpu().tolist(), strict=True):
-                date_y_list[h_i].append(1 if y_v else 0)
-                date_s_list[h_i].append(float(s_v))
-                if y_v:
-                    date_maxp_pos[h_i].append(float(mp_v))
-                else:
-                    date_maxp_neg[h_i].append(float(mp_v))
+            # Date-level any-buy inside window [lo, hi] via Noisy-OR S_h = sum softplus(z); exclude fully masked rows
+            if bool(has_elig_row.any()):
+                s_vec = torch.where(alw_h[has_elig_row], F.softplus(safe_lg[has_elig_row]), torch.zeros_like(safe_lg[has_elig_row])).sum(dim=-1)
+                max_p = torch.where(alw_h[has_elig_row], probs[has_elig_row], torch.zeros_like(probs[has_elig_row])).max(dim=-1).values
+                for y_v, s_v, mp_v in zip(
+                    has_any[has_elig_row].cpu().tolist(),
+                    s_vec.cpu().tolist(),
+                    max_p.cpu().tolist(),
+                    strict=True,
+                ):
+                    date_y_list[h_i].append(1 if y_v else 0)
+                    date_s_list[h_i].append(float(s_v))
+                    if y_v:
+                        date_maxp_pos[h_i].append(float(mp_v))
+                    else:
+                        date_maxp_neg[h_i].append(float(mp_v))
 
     out: Dict[str, Any] = {}
     for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
@@ -738,8 +801,10 @@ def evaluate_multi_horizon_item_validation(
         ys = np.asarray(date_y_list[h_i], dtype=np.int32)
         ss = np.asarray(date_s_list[h_i], dtype=np.float64)
         unb_arr = np.asarray(unbought_maxp[h_i], dtype=np.float64)
+        pos_unb_arr = np.asarray(pos_win_unbought_maxp[h_i], dtype=np.float64)
         out[h_name] = {
             "window_days": [lo, hi],
+            "eligible_target_denominator": "query_day_eligible_items_only",
             "valid_dates": int(len(ys)),
             "window_buy_queries": int(rank_cnt[h_i]),
             "date_any_buy_rate": float(ys.mean()) if len(ys) > 0 else None,
@@ -750,9 +815,14 @@ def evaluate_multi_horizon_item_validation(
             "mean_prob_bought_item": float(pos_prob_sum[h_i] / pos_cnt[h_i]) if pos_cnt[h_i] > 0 else None,
             "mean_prob_unbought_item": float(neg_prob_sum[h_i] / neg_cnt[h_i]) if neg_cnt[h_i] > 0 else None,
             "unbought_bce_mean": float(neg_bce_sum[h_i] / neg_cnt[h_i]) if neg_cnt[h_i] > 0 else None,
+            "unbought_valid_dates": int(len(unb_arr)),
             "unbought_max_prob_mean": float(unb_arr.mean()) if len(unb_arr) > 0 else None,
             "unbought_max_prob_p95": float(np.percentile(unb_arr, 95)) if len(unb_arr) > 0 else None,
             "unbought_max_prob_max": float(unb_arr.max()) if len(unb_arr) > 0 else None,
+            "pos_window_unbought_valid_dates": int(len(pos_unb_arr)),
+            "pos_window_unbought_max_prob_mean": float(pos_unb_arr.mean()) if len(pos_unb_arr) > 0 else None,
+            "pos_window_unbought_max_prob_p95": float(np.percentile(pos_unb_arr, 95)) if len(pos_unb_arr) > 0 else None,
+            "pos_window_unbought_max_prob_max": float(pos_unb_arr.max()) if len(pos_unb_arr) > 0 else None,
             "unbought_fp_rate@0.5": float((unb_arr >= 0.5).mean()) if len(unb_arr) > 0 else None,
             "unbought_fp_rate@0.8": float((unb_arr >= 0.8).mean()) if len(unb_arr) > 0 else None,
             "unbought_cfp_count@0.5": int(neg_cfp50[h_i]),
