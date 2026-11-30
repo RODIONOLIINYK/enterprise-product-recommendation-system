@@ -2433,3 +2433,93 @@ def test_repeat_rich_44_cust14_causality_and_end_to_end_smoke(tmp_path: Path):
     assert dims["num_customer_features"] == 14
     assert dims["num_cust_mlp_features"] == 10
     assert dims["num_item_future_horizons"] == 4
+
+
+def test_repeat_rich_cache_builder_import_priors_identity_and_unmapped_order_parity(tmp_path: Path, monkeypatch):
+    """Regression test for P1 ImportError, P2 stale priors cache identity, and P2 unmapped order-day parity."""
+    from recommender.experiments.v2_full import replenishment_timing as rt_mod
+    from recommender.experiments.v2_full.demo_engine import V2FullLiveDemoEngine
+    from recommender.experiments.v2_full.replenishment_timing import (
+        build_or_load_repeat_rich_cache,
+        load_repeat_rich_cache,
+    )
+
+    items_csv = tmp_path / "items.csv"
+    catalogue = pd.DataFrame(
+        {
+            "product_id": ["P0", "P1"],
+            "product_name": ["Oil A 20L", "Oil B 20L"],
+            "base_name": ["oil a", "oil b"],
+            "product_category": ["CAT1", "CAT1"],
+            "item_type": ["ТОВАР", "ТОВАР"],
+            "is_blocked": [False, False],
+        }
+    )
+    catalogue.to_csv(items_csv, index=False)
+    monkeypatch.setattr(rt_mod, "load_product_catalogue", lambda _p: catalogue)
+
+    # C1: single-order customer (depends directly on global_cust_median_gap_days prior!)
+    # C2: 1 mapped order-day (P0) + 2 unmapped order-days (P_UNMAPPED) -> last_10_ord_share for P0 MUST be 1/3!
+    dev_df = pd.DataFrame(
+        [
+            {"customer_id": "C1", "purchase_date": pd.Timestamp("2025-10-01"), "product_id": "P0", "quantity": 1.0},
+            {"customer_id": "C2", "purchase_date": pd.Timestamp("2025-10-01"), "product_id": "P0", "quantity": 1.0},
+            {"customer_id": "C2", "purchase_date": pd.Timestamp("2025-10-10"), "product_id": "P_UNMAPPED", "quantity": 1.0},
+            {"customer_id": "C2", "purchase_date": pd.Timestamp("2025-10-20"), "product_id": "P_UNMAPPED", "quantity": 1.0},
+        ]
+    )
+    univ = build_base_name_universe(["P0", "P1"], catalogue, dev_df, train_cutoff=TRAIN_CUTOFF_V2)
+    sh = {"universe": univ}
+    q_ts = pd.Timestamp("2026-03-01")  # Val date (>= TRAIN_CUTOFF_V2) so frozen priors are used directly
+    q_day = int((q_ts - PURCHASE_DATE_ORIGIN).days)
+    splits = {
+        "pos_val": {
+            "customer_ids": ["C1", "C2"],
+            "prediction_days": torch.tensor([q_day, q_day], dtype=torch.float32),
+            "allowed_bn": torch.ones((2, 2), dtype=torch.bool),
+        }
+    }
+    priors_a = {
+        "train_cutoff": str(TRAIN_CUTOFF_V2),
+        "min_observations": 5,
+        "global_cust_median_gap_days": 15.0,
+        "global_cust_std_gap_days": 15.0,
+        "product_median_gap_days": np.array([20.0, 20.0], dtype=np.float32),
+        "product_std_gap_days": np.array([10.0, 10.0], dtype=np.float32),
+    }
+    priors_b = {**priors_a, "global_cust_median_gap_days": 45.0}
+
+    # P1: Calling build_or_load_repeat_rich_cache directly must NOT raise ImportError
+    dir_a, man_a = build_or_load_repeat_rich_cache(
+        shared_meta=sh, priors=priors_a, splits=splits,
+        prepared_root=tmp_path, raw_items_path=items_csv, dev_purchases=dev_df,
+    )
+    cust_a, item_a = load_repeat_rich_cache(dir_a, ["pos_val"])
+    assert float(cust_a["pos_val"][0, 0]) == pytest.approx(15.0 / 30.0, rel=1e-4)  # 0.50
+    assert float(item_a["pos_val"][1, 0]) == pytest.approx(1.0 / 3.0, abs=1e-3)   # C2: 1 mapped / 3 total orders
+
+    # P2: Changing priors MUST change cache identity and recompute regularity -> 45 / 60 = 0.75
+    dir_b, man_b = build_or_load_repeat_rich_cache(
+        shared_meta=sh, priors=priors_b, splits=splits,
+        prepared_root=tmp_path, raw_items_path=items_csv, dev_purchases=dev_df,
+    )
+    assert man_b["identity"] != man_a["identity"]
+    cust_b, _ = load_repeat_rich_cache(dir_b, ["pos_val"])
+    assert float(cust_b["pos_val"][0, 0]) == pytest.approx(45.0 / 60.0, rel=1e-4)  # 0.75
+
+    # P2: Demo engine must count ALL order-days (including unmapped items) matching repeat_rich_v1 cache (1/3)
+    eng = object.__new__(V2FullLiveDemoEngine)
+    eng.catalogue = catalogue
+    eng.universe = univ
+    eng.dev_purchases = dev_df.copy()
+    eng.company_map = {}
+    eng.customer_ids = ["C1", "C2"]
+    eng.n_cases = 2
+    eng.n_bn = 2
+    eng._fb_cust_med = 15.0
+    eng._fb_cust_std = 15.0
+    eng._prod_med_prior = np.array([20.0, 20.0], dtype=np.float32)
+    eng._prod_std_prior = np.array([10.0, 10.0], dtype=np.float32)
+    eng._init_live_inference_indices()
+    _, _, _, demo_l10, _, _ = eng._compute_live_timing_for_query("C2", q_day, q_ts, allowed_row=np.ones(2, dtype=bool))
+    assert float(demo_l10[0]) == pytest.approx(float(item_a["pos_val"][1, 0]), abs=1e-3)

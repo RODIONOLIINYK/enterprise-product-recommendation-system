@@ -121,15 +121,18 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
 
 
 def _robust_gap_std(gaps: np.ndarray, fallback_std: float = 15.0) -> float:
-    if gaps.size < 2:
-        return float(np.clip(fallback_std, 3.0, 180.0))
-    arr = np.clip(gaps.astype(np.float64), 1.0, 365.0)
-    if arr.size >= 4:
-        q25, q75 = np.percentile(arr, [25, 75])
-        iqr_std = float((q75 - q25) / _IQR_TO_STD)
-        if iqr_std > 1e-6:
-            return float(np.clip(iqr_std, 3.0, 180.0))
-    return float(np.clip(float(np.std(arr, ddof=1)), 3.0, 180.0))
+    """Exact mirror of `replenishment_timing.robust_gap_std` (zero external imports)."""
+    fb = float(np.clip(fallback_std, 3.0, 180.0))
+    arr = np.asarray(gaps, dtype=np.float64)
+    k = arr.size
+    if k < 2:
+        return fb
+    raw_std = float(np.std(arr, ddof=0))
+    if k == 2:
+        return float(np.clip(0.5 * raw_std + 0.5 * fb, 3.0, 180.0))
+    q25, q75 = np.percentile(arr, [25.0, 75.0])
+    sigma_iqr = float((q75 - q25) / _IQR_TO_STD)
+    return float(np.clip(min(raw_std, 1.5 * sigma_iqr), 3.0, 180.0))
 
 
 def _standalone_cust_timing(
@@ -655,8 +658,11 @@ class LiveTestInferenceEngine:
         self.cal_a = float(self.meta["calibration"]["a"])
         self.cal_b = float(self.meta["calibration"]["b"])
 
-        # Auto-detect checkpoint generation (42D/7D legacy vs 43D/11D+7MLP vs +4 future item horizons)
+        # Auto-detect checkpoint generation (42D/7D legacy vs 43D/11D+7MLP vs 44D/14D+10MLP vs +4 future item horizons)
         ck = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
+        self._ck_gap_priors: Optional[Mapping[str, Any]] = (
+            ck.get("gap_priors") if isinstance(ck, Mapping) and isinstance(ck.get("gap_priors"), Mapping) else None
+        )
         raw_state = _strip_training_aux(ck["model_state_dict"])
         self.eff_arch = _infer_standalone_arch(raw_state, self.payload["arch"])
         self.model = StandaloneWave2BE2ERanker(self.eff_arch).to(self.dev)
@@ -727,7 +733,11 @@ class LiveTestInferenceEngine:
             if prev is None or pred_days[i] >= pred_days[prev]:
                 self._cust_latest_case_idx[cid] = i
 
-        # Compute empirical customer & per-product gap priors from cust_bn_hist
+        # Compute company directory counts and STRICTLY pre-query causal gap priors:
+        # 1. Prefer frozen train-only `gap_priors` stored inside the checkpoint (zero future leakage).
+        # 2. Otherwise compute empirical priors strictly from purchases BEFORE the earliest evaluation case
+        #    (`prior_cutoff_day`), so no future purchase after a historical query can ever leak into priors.
+        prior_cutoff_day = int(pred_days.min()) if len(pred_days) > 0 else 0
         all_cust_gaps: List[float] = []
         prod_gaps: Dict[int, List[float]] = {}
         cust_ord_counts: Dict[str, int] = {}
@@ -735,37 +745,51 @@ class LiveTestInferenceEngine:
         for cid, (h_days, h_bns, _h_qtys) in p["cust_bn_hist"].items():
             if len(h_days) == 0:
                 continue
-            uniq_d = np.unique(h_days)
-            cust_ord_counts[cid] = int(len(uniq_d))
-            cust_last_day[cid] = int(uniq_d[-1])
+            uniq_all = np.unique(h_days)
+            cust_ord_counts[cid] = int(len(uniq_all))
+            cust_last_day[cid] = int(uniq_all[-1])
+            stop_prior = int(h_days.searchsorted(prior_cutoff_day, side="left"))
+            if stop_prior <= 0:
+                continue
+            sub_d = h_days[:stop_prior]
+            sub_b = h_bns[:stop_prior]
+            uniq_d = np.unique(sub_d)
             if len(uniq_d) >= 2:
-                all_cust_gaps.extend(np.clip(np.diff(uniq_d), 1, 365).astype(np.float64).tolist())
+                all_cust_gaps.extend(np.diff(uniq_d).astype(np.float64).tolist())
             by_bn: Dict[int, List[int]] = {}
-            for d_v, b_v in zip(h_days.tolist(), h_bns.tolist()):
+            for d_v, b_v in zip(sub_d.tolist(), sub_b.tolist()):
                 lst = by_bn.setdefault(int(b_v), [])
                 if not lst or lst[-1] != int(d_v):
                     lst.append(int(d_v))
             for b_v, d_list in by_bn.items():
                 if len(d_list) >= 2:
-                    prod_gaps.setdefault(b_v, []).extend(
-                        np.clip(np.diff(np.asarray(d_list, dtype=np.float64)), 1.0, 365.0).tolist()
-                    )
+                    prod_gaps.setdefault(b_v, []).extend(np.diff(np.asarray(d_list, dtype=np.float64)).tolist())
 
-        if all_cust_gaps:
-            g_arr = np.asarray(all_cust_gaps, dtype=np.float64)
-            self._fb_cust_med = float(np.clip(np.median(g_arr), 1.0, 365.0))
-            self._fb_cust_std = _robust_gap_std(g_arr, fallback_std=15.0)
+        if (
+            self._ck_gap_priors is not None
+            and "product_median_gap_days" in self._ck_gap_priors
+            and "product_std_gap_days" in self._ck_gap_priors
+        ):
+            self._fb_cust_med = float(self._ck_gap_priors.get("global_cust_median_gap_days", 30.0))
+            self._fb_cust_std = float(self._ck_gap_priors.get("global_cust_std_gap_days", 15.0))
+            self._bn_prior_med = np.asarray(self._ck_gap_priors["product_median_gap_days"], dtype=np.float32)
+            self._bn_prior_std = np.asarray(self._ck_gap_priors["product_std_gap_days"], dtype=np.float32)
         else:
-            self._fb_cust_med = 30.0
-            self._fb_cust_std = 15.0
+            if all_cust_gaps:
+                g_arr = np.asarray(all_cust_gaps, dtype=np.float64)
+                self._fb_cust_med = float(max(1.0, float(np.median(g_arr))))
+                self._fb_cust_std = _robust_gap_std(g_arr, fallback_std=15.0)
+            else:
+                self._fb_cust_med = 30.0
+                self._fb_cust_std = 15.0
 
-        self._bn_prior_med = np.full(self.n_bn, self._fb_cust_med, dtype=np.float32)
-        self._bn_prior_std = np.full(self.n_bn, self._fb_cust_std, dtype=np.float32)
-        for b_v, g_list in prod_gaps.items():
-            if 0 <= b_v < self.n_bn and g_list:
-                arr = np.asarray(g_list, dtype=np.float64)
-                self._bn_prior_med[b_v] = float(np.clip(np.median(arr), 1.0, 365.0))
-                self._bn_prior_std[b_v] = _robust_gap_std(arr, fallback_std=self._fb_cust_std)
+            self._bn_prior_med = np.full(self.n_bn, self._fb_cust_med, dtype=np.float32)
+            self._bn_prior_std = np.full(self.n_bn, self._fb_cust_std, dtype=np.float32)
+            for b_v, g_list in prod_gaps.items():
+                if 0 <= b_v < self.n_bn and g_list:
+                    arr = np.asarray(g_list, dtype=np.float64)
+                    self._bn_prior_med[b_v] = float(max(1.0, float(np.median(arr))))
+                    self._bn_prior_std[b_v] = _robust_gap_std(arr, fallback_std=self._fb_cust_std)
 
         # Build deduplicated company directory sorted by order volume descending
         directory: List[Dict[str, Any]] = []
@@ -919,6 +943,11 @@ class LiveTestInferenceEngine:
             cand_in[:, 4] = item_t2[:, 0]
             cand_in[:, 5:42] = cand_42_np[:, 5:42]
             cand_in[:, 42] = item_t2[:, 1]
+        elif self.num_candidate_features == 43:
+            # Legacy 43D/8D due-delta checkpoint: keep cand_42 intact and append item due-delta as col 42
+            cand_in = np.empty((self.n_bn, 43), dtype=np.float32)
+            cand_in[:, :42] = cand_42_np
+            cand_in[:, 42] = item_t2[:, 0]
         else:
             cand_in = cand_42_np.astype(np.float32, copy=False)
 

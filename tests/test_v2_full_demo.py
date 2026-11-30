@@ -459,3 +459,142 @@ def test_standalone_live_demo_auto_detects_44d_14d_10mlp():
     assert mdl.num_cust_mlp_features == 10
     assert mdl.option_a_head.num_cust_mlp_features == 10
     assert len(mdl.option_a_head.non_repeat_indices) == 37  # col 43 strictly excluded from Option A!
+
+
+def test_standalone_live_demo_causal_priors_and_43d8d_warmup(tmp_path: Path):
+    """Regression test for P1 future-purchase prior leakage and 43D/8D standalone warmup compatibility."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import (
+        CUST_14_REPLENISHMENT_MLP_INDICES,
+        LiveTestInferenceEngine,
+        StandaloneWave2BE2ERanker,
+    )
+
+    n_bn, n_skus, seq_len = 4, 4, 4
+    base_arch = {
+        "product_attr_vocab_sizes": {
+            "category": 2, "subcategory": 2, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2,
+        },
+        "num_cities": 4,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 8,
+        "d_model": 16,
+        "num_heads": 2,
+        "memory_layers": 1,
+        "memory_ffn_dim": 32,
+        "max_seq_len": seq_len,
+        "mlp_widths": (32, 16),
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+        "pure_v_query": True,
+    }
+
+    def _make_bundle(path: Path, extra_future_other_cust: bool) -> None:
+        h_hist = {
+            # C1 has 1 prior order at day 100 -> relies directly on customer gap prior!
+            "C1": (np.array([100], dtype=np.int64), np.array([0], dtype=np.int64), np.array([1.0], dtype=np.float32)),
+            # C2 has pre-query orders at days 10, 40, 70 (30d gap); optionally add huge future orders at days 500..510
+            "C2": (
+                np.array([10, 40, 70, 500, 502, 504, 506, 508, 510] if extra_future_other_cust else [10, 40, 70], dtype=np.int64),
+                np.array([0, 0, 0, 0, 0, 0, 0, 0, 0] if extra_future_other_cust else [0, 0, 0], dtype=np.int64),
+                np.ones(9 if extra_future_other_cust else 3, dtype=np.float32),
+            ),
+        }
+        packed_bn = np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1)
+        packed_un = np.packbits(np.array([[0, 1, 1, 1]], dtype=np.uint8), axis=1)
+        packed_sku = np.packbits(np.ones((1, n_skus), dtype=np.uint8), axis=1)
+        payload = {
+            "meta": {
+                "num_cases": 1,
+                "num_formulations": n_bn,
+                "num_skus": n_skus,
+                "calibration": {"a": 1.0, "b": 0.0},
+            },
+            "arch": base_arch,
+            "prod_inputs": {
+                "text_embedding": torch.zeros((n_bn, 1024), dtype=torch.float32),
+                "demand_features": torch.zeros((n_bn, 8), dtype=torch.float32),
+                "attr_ids": {k: torch.zeros((n_bn,), dtype=torch.long) for k in base_arch["product_attr_vocab_sizes"]},
+            },
+            "flags": {
+                "trained_c": np.array([True]),
+                "trained_p": np.array([True]),
+                "trained_cp": np.array([True]),
+                "first_observed": np.array([False]),
+                "has_new_ret": np.array([False]),
+            },
+            "bn_meta": [{"nm": f"bn{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+            "sku_labels": [f"SKU{i}" for i in range(n_skus)],
+            "sku_cont": ["20L"] * n_skus,
+            "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+            "sku_sale_days": {i: np.array([10], dtype=np.int64) for i in range(n_skus)},
+            "companies": {
+                "C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""},
+                "C2": {"nm": "Comp 2", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""},
+            },
+            "customer_ids": ["C1"],
+            "dates_str": ["2020-05-10"],
+            "prediction_days": torch.tensor([130], dtype=torch.float32),
+            "target_bn_lists": [[0]],
+            "new_target_bn_lists": [[]],
+            "sku_target_lists": [[0]],
+            "unmodeled_targets": [[]],
+            "allowed_bn_packed": packed_bn,
+            "unseen_bn_packed": packed_un,
+            "sku_allowed_packed": packed_sku,
+            "cust_text_idx": torch.tensor([0], dtype=torch.long),
+            "cust_text_table": torch.zeros((1, 1024), dtype=torch.float32),
+            "city_id": torch.tensor([1], dtype=torch.long),
+            "region_id": torch.tensor([1], dtype=torch.long),
+            "industry_id": torch.tensor([1], dtype=torch.long),
+            "cust_7": torch.zeros((1, 7), dtype=torch.float32),
+            "sequence": torch.zeros((1, seq_len, 9), dtype=torch.float32),
+            "attention_mask": torch.tensor([[1, 0, 0, 0]], dtype=torch.long),
+            "seq_product_ids": torch.tensor([[1, 0, 0, 0]], dtype=torch.long),
+            "seq_purchase_dates": torch.tensor([[100.0 / 365.25, 0.0, 0.0, 0.0]], dtype=torch.float32),
+            "cand_42_embedded": torch.zeros((1, n_bn, 42), dtype=torch.float16),
+            "cust_bn_hist": h_hist,
+            "cust_sku_hist": {"C1": (np.array([100], dtype=np.int64), np.array([0], dtype=np.int64))},
+            "cust_fin": torch.zeros((1, 3), dtype=torch.int32),
+            "cust_stats": torch.zeros((1, 4), dtype=torch.int32),
+        }
+        with gzip.open(path, "wb") as gz:
+            torch.save(payload, gz)
+
+    # 1. P1 causality: future purchases for C2 after query day 130 MUST NOT change C1's CUST_14 extras!
+    b_no_fut = tmp_path / "b_no_fut.pt.gz"
+    b_with_fut = tmp_path / "b_with_fut.pt.gz"
+    _make_bundle(b_no_fut, extra_future_other_cust=False)
+    _make_bundle(b_with_fut, extra_future_other_cust=True)
+
+    arch_44 = {
+        **base_arch,
+        "num_candidate_features": 44,
+        "num_customer_features": 14,
+        "num_pairwise_bias_features": 44,
+        "num_item_future_horizons": 4,
+        "cust_mlp_feature_indices": CUST_14_REPLENISHMENT_MLP_INDICES,
+    }
+    ckpt_44 = tmp_path / "ckpt_44.pt"
+    torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_44).state_dict()}, ckpt_44)
+
+    eng_a = LiveTestInferenceEngine(checkpoint_path=ckpt_44, bundle_path=b_no_fut)
+    eng_b = LiveTestInferenceEngine(checkpoint_path=ckpt_44, bundle_path=b_with_fut)
+    _, _, ce3_a, _, _, _, _, _ = eng_a._compute_timing_and_waits("C1", 130, allowed=np.ones(n_bn, dtype=bool))
+    _, _, ce3_b, _, _, _, _, _ = eng_b._compute_timing_and_waits("C1", 130, allowed=np.ones(n_bn, dtype=bool))
+    assert np.allclose(ce3_a, ce3_b, atol=1e-7)
+
+    # 2. Legacy 43D/8D checkpoint must pass standalone initialization & warmup cleanly!
+    arch_43_8 = {
+        **base_arch,
+        "num_candidate_features": 43,
+        "num_customer_features": 8,
+        "num_pairwise_bias_features": 43,
+        "num_item_future_horizons": 0,
+        "cust_mlp_feature_indices": (),
+    }
+    ckpt_43_8 = tmp_path / "ckpt_43_8.pt"
+    torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_43_8).state_dict()}, ckpt_43_8)
+    eng_43_8 = LiveTestInferenceEngine(checkpoint_path=ckpt_43_8, bundle_path=b_no_fut)
+    assert eng_43_8.num_candidate_features == 43 and eng_43_8.num_customer_features == 8

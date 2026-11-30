@@ -562,8 +562,10 @@ class V2FullLiveDemoEngine:
         df["bn_i"] = df["product_id"].map(lambda p: pid_to_bn_vol.get(str(p).strip(), (-1, 1.0))[0]).astype(np.int64)
         df["cvol"] = df["quantity"] * df["product_id"].map(lambda p: pid_to_bn_vol.get(str(p).strip(), (-1, 1.0))[1])
 
-        # Per-customer distinct order days & per-(customer, bn) daily canonical volumes + raw quantities
+        # Per-customer distinct order days across ALL dev paid lines (matching replenishment_timing.py)
         self._cust_order_days: Dict[str, np.ndarray] = {}
+        for cid, grp_all in df.groupby("customer_id", sort=False):
+            self._cust_order_days[str(cid)] = np.unique(grp_all["day_i"].to_numpy(dtype=np.int64))
         self._cust_bn_daily: Dict[str, Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
         self._cust_seq_events: Dict[str, Tuple[np.ndarray, List[Tuple[int, int, float]]]] = {}
 
@@ -575,7 +577,6 @@ class V2FullLiveDemoEngine:
             bns_arr = grp["bn_i"].to_numpy(dtype=np.int64)
             qty_arr = grp["quantity"].to_numpy(dtype=np.float64)
             cvol_arr = grp["cvol"].to_numpy(dtype=np.float64)
-            self._cust_order_days[cid_s] = np.unique(days_arr)
             self._cust_seq_events[cid_s] = (
                 days_arr,
                 [(int(d), int(b), float(q)) for d, b, q in zip(days_arr, bns_arr, qty_arr)],

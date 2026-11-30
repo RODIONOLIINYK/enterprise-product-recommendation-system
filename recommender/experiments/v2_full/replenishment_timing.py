@@ -1309,8 +1309,6 @@ def build_or_load_repeat_rich_cache(
     force: bool = False,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed `repeat_rich_v1` sidecar cache (`cust_extra_3` + `item_last10`) without touching `v3`."""
-    from .prepare_v2_full import validate_development_events
-
     prepared_root = Path(prepared_root)
     if dev_purchases is None:
         dev_purchases = load_v2_development_purchases()
@@ -1327,6 +1325,16 @@ def build_or_load_repeat_rich_cache(
         )
         for s_name in split_names
     }
+    priors_digest = input_digest(
+        (
+            str(priors.get("train_cutoff")),
+            int(priors.get("min_observations", 5)),
+            float(priors["global_cust_median_gap_days"]),
+            float(priors["global_cust_std_gap_days"]),
+            np.asarray(priors["product_median_gap_days"], dtype=np.float64),
+            np.asarray(priors["product_std_gap_days"], dtype=np.float64),
+        )
+    )
     identity = json_digest(
         {
             "version": REPEAT_RICH_CACHE_VERSION,
@@ -1335,6 +1343,7 @@ def build_or_load_repeat_rich_cache(
             "num_base_names": int(shared_meta["universe"]["num_base_names"]),
             "base_names": list(shared_meta["universe"]["base_names"]),
             "items_sha256": items_sha,
+            "priors_digest": priors_digest,
             "splits": split_digests,
             "dev_purchases_digest": input_digest((dev_purchases, shared_meta["universe"])),
         }
