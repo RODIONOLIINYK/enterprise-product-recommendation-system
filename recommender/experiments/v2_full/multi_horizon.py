@@ -569,6 +569,7 @@ def compute_multi_horizon_item_losses(
     unseen_bn: torch.Tensor,
     first_observed: torch.Tensor,
     horizon_loss_fn: Any,
+    unseen_horizon_loss_fn: Optional[Any] = None,
     sample_weight: Optional[torch.Tensor] = None,
     valid_batch_mask: Optional[torch.Tensor] = None,
     separated_main_targets: bool = True,
@@ -621,7 +622,8 @@ def compute_multi_horizon_item_losses(
             mask_u = unseen_m & h_valid[:, None]
             w_u = torch.where(h_valid, w_base, zeros_w)
             lg_u = unseen_horizon_logits[:, :, h_i].float()
-            total = total + float(unseen_head_weight) * horizon_loss_fn(
+            eff_unseen_loss_fn = horizon_loss_fn if unseen_horizon_loss_fn is None else unseen_horizon_loss_fn
+            total = total + float(unseen_head_weight) * eff_unseen_loss_fn(
                 lg_u, y_u * mask_u.float(), candidate_mask=mask_u, sample_weight=w_u
             )["loss"]
 
@@ -646,8 +648,13 @@ def evaluate_multi_horizon_item_validation(
     va_pos_item_timing2_mm: Optional[Any] = None,
     va_neg_item_timing2_mm: Optional[Any] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    va_pos_item_last10_mm: Optional[Any] = None,
+    va_neg_item_last10_mm: Optional[Any] = None,
+    va_pos_cust_extra3: Optional[torch.Tensor] = None,
+    va_neg_cust_extra3: Optional[torch.Tensor] = None,
     include_due_delta_features: bool = True,
     use_replenishment_timing_43: bool = True,
+    use_repeat_rich_44: bool = False,
     product_prior_median_gap_days: Optional[np.ndarray] = None,
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
@@ -704,8 +711,13 @@ def evaluate_multi_horizon_item_validation(
             pos_item_timing2_mm=va_pos_item_timing2_mm,
             neg_item_timing2_mm=va_neg_item_timing2_mm,
             pos_cust_timing4=va_pos_cust_timing4,
+            pos_item_last10_mm=va_pos_item_last10_mm,
+            neg_item_last10_mm=va_neg_item_last10_mm,
+            pos_cust_extra3=va_pos_cust_extra3,
+            neg_cust_extra3=va_neg_cust_extra3,
             include_due_delta_features=include_due_delta_features,
             use_replenishment_timing_43=use_replenishment_timing_43,
+            use_repeat_rich_44=use_repeat_rich_44,
             product_prior_median_gap_days=product_prior_median_gap_days,
             product_prior_std_gap_days=product_prior_std_gap_days,
             fallback_cust_median_gap_days=fallback_cust_median_gap_days,

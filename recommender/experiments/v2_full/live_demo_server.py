@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import Counter
 from datetime import date as dt_date, timedelta
 import gzip
@@ -53,10 +54,12 @@ PURCHASE_ORIGIN = dt_date(2020, 1, 1)
 CAND_42_NON_REPEAT_INDICES: Tuple[int, ...] = tuple(range(5, 42))
 UNSEEN_37_GLOBAL_LOCAL_INDICES: Tuple[int, ...] = (3, 13, 14, 15, 16, 17, 18)
 CUST_11_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10)
+CUST_14_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10, 11, 12, 13)
 ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
 HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
 _IQR_TO_STD: float = 1.3489795003921634
 _LOG1P_20: float = math.log1p(20.0)
+_LOG1P_50: float = math.log1p(50.0)
 
 
 def _strip_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -106,6 +109,8 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
         extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
         if extra <= 0:
             eff["cust_mlp_feature_indices"] = ()
+        elif extra == len(CUST_14_REPLENISHMENT_MLP_INDICES) and int(eff.get("num_customer_features", 7)) == 14:
+            eff["cust_mlp_feature_indices"] = CUST_14_REPLENISHMENT_MLP_INDICES
         elif extra == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff.get("num_customer_features", 7)) == 11:
             eff["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
         else:
@@ -129,9 +134,9 @@ def _robust_gap_std(gaps: np.ndarray, fallback_std: float = 15.0) -> float:
 
 def _standalone_cust_timing(
     prior_order_days: Sequence[int], query_day: int, fallback_med: float = 30.0, fallback_std: float = 15.0
-) -> Tuple[np.ndarray, Optional[float]]:
+) -> Tuple[np.ndarray, Optional[float], float]:
     if not prior_order_days:
-        return np.zeros(4, dtype=np.float32), None
+        return np.zeros(4, dtype=np.float32), None, float(fallback_std)
     age = float(max(0, int(query_day) - int(prior_order_days[-1])))
     n_gaps = max(0, len(prior_order_days) - 1)
     if n_gaps == 0:
@@ -155,6 +160,7 @@ def _standalone_cust_timing(
             dtype=np.float32,
         ),
         med,
+        std,
     )
 
 
@@ -658,7 +664,8 @@ class LiveTestInferenceEngine:
         self.model.eval()
         self.num_candidate_features = int(self.model.num_candidate_features)
         self.num_customer_features = int(self.model.num_customer_features)
-        self.use_timing_43 = self.num_candidate_features == 43
+        self.use_repeat_rich_44 = self.num_candidate_features == 44 and self.num_customer_features == 14
+        self.use_timing_43 = self.num_candidate_features in (43, 44) and self.num_customer_features in (11, 14)
         self.has_multi_horizon = self.model.num_item_future_horizons >= len(ITEM_FUTURE_HORIZON_NAMES)
         self.num_cust_mlp_features = int(self.model.num_cust_mlp_features)
 
@@ -789,12 +796,25 @@ class LiveTestInferenceEngine:
         self._company_directory = directory
 
     def _compute_timing_and_waits(
-        self, cid: str, query_day: int
-    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]], Dict[int, Tuple[int, float, int, float]], np.ndarray]:
-        """Compute strictly causal customer/item timing features, wait indicators, and repeat stats `< query_day`."""
+        self, cid: str, query_day: int, allowed: Optional[np.ndarray] = None
+    ) -> Tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        Dict[str, Any],
+        Dict[int, Dict[str, Any]],
+        Dict[int, Tuple[int, float, int, float]],
+        np.ndarray,
+    ]:
+        """Compute strictly causal customer/item timing, `cust_extra_3`, `item_last10`, & wait indicators `< query_day`."""
         item_t2 = np.zeros((self.n_bn, 2), dtype=np.float32)
+        item_last10 = np.zeros((self.n_bn,), dtype=np.float32)
         item_waits: Dict[int, Dict[str, Any]] = {}
         bn_live: Dict[int, Tuple[int, float, int, float]] = {}
+        c_reg = 0.0
+        max_peak = 0.0
+        sum_peak = 0.0
 
         h_entry = self.payload["cust_bn_hist"].get(cid)
         if h_entry is not None:
@@ -810,9 +830,13 @@ class LiveTestInferenceEngine:
             sub_q = h_qtys[:stop]
             uniq_d = np.unique(sub_d)
             prior_odays = uniq_d.tolist()
-            cust_t4, cust_med = _standalone_cust_timing(
+            cust_t4, cust_med, cust_std = _standalone_cust_timing(
                 prior_odays, query_day, fallback_med=self._fb_cust_med, fallback_std=self._fb_cust_std
             )
+            if cust_med is not None:
+                c_reg = float(cust_med / (cust_med + max(3.0, cust_std)))
+            last10_start = int(prior_odays[-10] if len(prior_odays) >= 10 else prior_odays[0])
+            last10_denom = float(min(10, len(prior_odays)))
             cust_wait = _wait_indicator_uk(
                 query_day=query_day,
                 last_day=int(uniq_d[-1]),
@@ -840,6 +864,13 @@ class LiveTestInferenceEngine:
                 )
                 item_t2[bi, 0] = float(due_z)
                 item_t2[bi, 1] = float(peak)
+                cnt_last10 = len(p_days) - bisect_left(p_days, last10_start)
+                if cnt_last10 > 0:
+                    item_last10[bi] = min(1.0, cnt_last10 / last10_denom)
+                if allowed is None or bool(allowed[bi]):
+                    if peak > max_peak:
+                        max_peak = float(peak)
+                    sum_peak += float(peak)
                 delta_d = max(0, query_day - int(p_days[-1]))
                 med_g = (
                     float(np.clip(np.median(np.diff(p_days)), 1.0, 365.0))
@@ -860,12 +891,29 @@ class LiveTestInferenceEngine:
                 query_day=query_day, last_day=None, expected_cycle_days=None, is_new_entity=True
             )
 
-        return cust_t4, item_t2, cust_wait, item_waits, bn_live, uniq_d
+        cust_extra_3 = np.asarray(
+            [c_reg, max_peak, min(1.0, math.log1p(sum_peak) / _LOG1P_50)],
+            dtype=np.float32,
+        )
+        return cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits, bn_live, uniq_d
 
     def _assemble_model_inputs(
-        self, cand_42_np: np.ndarray, cust_7_np: np.ndarray, cust_t4: np.ndarray, item_t2: np.ndarray
+        self,
+        cand_42_np: np.ndarray,
+        cust_7_np: np.ndarray,
+        cust_t4: np.ndarray,
+        item_t2: np.ndarray,
+        cust_extra_3: Optional[np.ndarray] = None,
+        item_last10: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        if self.use_timing_43 and self.num_candidate_features == 43:
+        if self.use_repeat_rich_44 and self.num_candidate_features == 44:
+            cand_in = np.empty((self.n_bn, 44), dtype=np.float32)
+            cand_in[:, :4] = cand_42_np[:, :4]
+            cand_in[:, 4] = item_t2[:, 0]
+            cand_in[:, 5:42] = cand_42_np[:, 5:42]
+            cand_in[:, 42] = item_t2[:, 1]
+            cand_in[:, 43] = item_last10 if item_last10 is not None else 0.0
+        elif self.use_timing_43 and self.num_candidate_features == 43:
             cand_in = np.empty((self.n_bn, 43), dtype=np.float32)
             cand_in[:, :4] = cand_42_np[:, :4]
             cand_in[:, 4] = item_t2[:, 0]
@@ -874,7 +922,10 @@ class LiveTestInferenceEngine:
         else:
             cand_in = cand_42_np.astype(np.float32, copy=False)
 
-        if self.num_customer_features == 11:
+        if self.num_customer_features == 14:
+            ce3 = cust_extra_3 if cust_extra_3 is not None else np.zeros(3, dtype=np.float32)
+            cust_in = np.concatenate([cust_7_np, cust_t4, ce3], axis=-1).astype(np.float32)
+        elif self.num_customer_features == 11:
             cust_in = np.concatenate([cust_7_np, cust_t4], axis=-1).astype(np.float32)
         elif self.num_customer_features == 8:
             cust_in = np.concatenate([cust_7_np, cust_t4[:1]], axis=-1).astype(np.float32)
@@ -1079,7 +1130,9 @@ class LiveTestInferenceEngine:
             allowed = self._unpack_bool(p["allowed_bn_packed"][self._latest_case_idx], self.n_bn)
             sku_allowed = self._unpack_bool(p["sku_allowed_packed"][self._latest_case_idx], self.n_skus)
 
-            cust_t4, item_t2, cust_wait, item_waits, bn_live, uniq_d = self._compute_timing_and_waits(cid, query_day)
+            cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits, bn_live, uniq_d = (
+                self._compute_timing_and_waits(cid, query_day, allowed=allowed)
+            )
             unseen = np.ones(self.n_bn, dtype=bool)
             tot_qty = sum(v[1] for v in bn_live.values())
             log50 = math.log1p(50.0)
@@ -1106,7 +1159,9 @@ class LiveTestInferenceEngine:
                 cust_7_np[1] = 0.0
                 cust_7_np[2] = 0.0
 
-            cand_in, cust_in = self._assemble_model_inputs(cand_42_np, cust_7_np, cust_t4, item_t2)
+            cand_in, cust_in = self._assemble_model_inputs(
+                cand_42_np, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
+            )
             seq, att_mask, seq_pids, seq_dates = self._build_live_sequence(cid, query_day, self.model.max_seq_len)
 
             if in_cases:
@@ -1318,8 +1373,12 @@ class LiveTestInferenceEngine:
             region_id = p["region_id"][i : i + 1].long()
             industry_id = p["industry_id"][i : i + 1].long()
             cust_7_np = p["cust_7"][i].float().numpy()
-            cust_t4, item_t2, cust_wait, item_waits, _bn_live, _uniq_d = self._compute_timing_and_waits(cid, q_day)
-            cand_in, cust_in = self._assemble_model_inputs(cand_42_np, cust_7_np, cust_t4, item_t2)
+            cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits, _bn_live, _uniq_d = (
+                self._compute_timing_and_waits(cid, q_day, allowed=allowed)
+            )
+            cand_in, cust_in = self._assemble_model_inputs(
+                cand_42_np, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
+            )
             seq = p["sequence"][i : i + 1].float()
             att_mask = p["attention_mask"][i : i + 1].long()
             seq_pids = p["seq_product_ids"][i : i + 1].long()

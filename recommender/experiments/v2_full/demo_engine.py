@@ -10,6 +10,7 @@ Strictly zero held-out Test (`>= 2026-07-01`) access.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 import json
 import math
@@ -57,7 +58,9 @@ from .multi_horizon import ITEM_FUTURE_HORIZON_NAMES
 from .replenishment_timing import (
     CAND_43_TIMING_FEATURE_NAMES,
     NUM_CAND_43_TIMING_FEATURES,
+    NUM_CAND_44_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
+    NUM_CUST_14_TIMING_FEATURES,
     _build_pid_to_bn_and_pack_vol,
     _customer_timing,
     _item_timing,
@@ -392,6 +395,7 @@ class V2FullLiveDemoEngine:
         n_demand = int(self.shared_meta["prod_inputs"]["demand_features"].shape[1])
 
         self.use_timing_43 = bool(eff_arch.get("use_replenishment_timing_43", False))
+        self.use_repeat_rich_44 = bool(eff_arch.get("use_repeat_rich_44", False))
         self.num_candidate_features = int(eff_arch.get("num_candidate_features", NUM_CAND_42_FEATURES))
         self.num_customer_features = int(eff_arch.get("num_customer_features", NUM_CUST_7_FEATURES))
         self.num_item_future_horizons = int(eff_arch.get("num_item_future_horizons", 0))
@@ -628,9 +632,13 @@ class V2FullLiveDemoEngine:
         self._company_directory = directory
 
     def _compute_live_timing_for_query(
-        self, cid: str, query_day: int, as_of_date: pd.Timestamp
-    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
-        """Compute exact `cust_timing_4`, `item_timing_2`, customer wait indicator, and per-item wait map strictly < query_day."""
+        self,
+        cid: str,
+        query_day: int,
+        as_of_date: pd.Timestamp,
+        allowed_row: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
+        """Compute exact `cust_timing_4`, `item_timing_2`, `cust_extra_3`, `item_last10`, & wait indicators `< query_day`."""
         odays_all = self._cust_order_days.get(cid)
         if odays_all is not None:
             stop = int(odays_all.searchsorted(query_day, side="left"))
@@ -638,8 +646,19 @@ class V2FullLiveDemoEngine:
         else:
             prior_odays = []
 
-        cust_t4_tuple, _ = _customer_timing(prior_odays, query_day, (self._fb_cust_med, self._fb_cust_std))
-        cust_t4 = np.asarray(cust_t4_tuple, dtype=np.float32)
+        if prior_odays:
+            cust_t4_tuple, c_med_val, c_sig_val = _customer_timing(
+                prior_odays, query_day, (self._fb_cust_med, self._fb_cust_std)
+            )
+            cust_t4 = np.asarray(cust_t4_tuple, dtype=np.float32)
+            c_reg = float(c_med_val / (c_med_val + c_sig_val))
+            last10_start = int(prior_odays[-10] if len(prior_odays) >= 10 else prior_odays[0])
+            last10_denom = float(min(10, len(prior_odays)))
+        else:
+            cust_t4 = np.zeros(4, dtype=np.float32)
+            c_reg = 0.0
+            last10_start = 0
+            last10_denom = 1.0
 
         if len(prior_odays) >= 2:
             c_med = float(np.clip(np.median(np.diff(prior_odays)), 1.0, 365.0))
@@ -656,7 +675,10 @@ class V2FullLiveDemoEngine:
         )
 
         item_t2 = np.zeros((self.n_bn, 2), dtype=np.float32)
+        item_last10 = np.zeros((self.n_bn,), dtype=np.float32)
         item_waits: Dict[int, Dict[str, Any]] = {}
+        max_peak = 0.0
+        sum_peak = 0.0
         bn_map = self._cust_bn_daily.get(cid, {})
         for bn_i, (d_arr, _q_arr, v_arr) in bn_map.items():
             stop = int(d_arr.searchsorted(query_day, side="left"))
@@ -667,9 +689,18 @@ class V2FullLiveDemoEngine:
             sum_v = float(p_vols.sum())
             last_v = float(p_vols[-1])
             prior = (self._prod_med_prior[bn_i], self._prod_std_prior[bn_i])
-            it_pair, _ = _item_timing([p_days, sum_v, last_v], query_day, prior)
+            it_pair, *_ = _item_timing([p_days, sum_v, last_v], query_day, prior)
             item_t2[bn_i, 0] = float(it_pair[0])
-            item_t2[bn_i, 1] = float(it_pair[1])
+            peak = float(it_pair[1])
+            item_t2[bn_i, 1] = peak
+            if prior_odays:
+                cnt_last10 = len(p_days) - bisect_left(p_days, last10_start)
+                if cnt_last10 > 0:
+                    item_last10[bn_i] = min(1.0, cnt_last10 / last10_denom)
+            if allowed_row is None or bool(allowed_row[bn_i]):
+                if peak > max_peak:
+                    max_peak = peak
+                sum_peak += peak
 
             if len(p_days) >= 2:
                 i_med = float(np.clip(np.median(np.diff(p_days)), 1.0, 365.0))
@@ -684,7 +715,11 @@ class V2FullLiveDemoEngine:
                 expected_cycle_days=eff_cycle,
                 is_new_entity=False,
             )
-        return cust_t4, item_t2, cust_wait, item_waits
+        cust_extra_3 = np.asarray(
+            [c_reg, max_peak, min(1.0, math.log1p(sum_peak) / math.log1p(50.0))],
+            dtype=np.float32,
+        )
+        return cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits
 
     def _assemble_model_inputs_for_timing(
         self,
@@ -692,9 +727,18 @@ class V2FullLiveDemoEngine:
         cust_7: np.ndarray,
         cust_t4: np.ndarray,
         item_t2: np.ndarray,
+        cust_extra_3: Optional[np.ndarray] = None,
+        item_last10: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Assemble `(cand_in, cust_in)` matching loaded checkpoint dimensions (`42D/7D` or `43D/11D`)."""
-        if self.use_timing_43 and self.num_candidate_features == NUM_CAND_43_TIMING_FEATURES:
+        """Assemble `(cand_in, cust_in)` matching loaded checkpoint dims (`42D/7D`, `43D/11D`, or `44D/14D`)."""
+        if self.use_repeat_rich_44 and self.num_candidate_features == NUM_CAND_44_FEATURES:
+            cand_in = np.empty((self.n_bn, NUM_CAND_44_FEATURES), dtype=np.float32)
+            cand_in[:, :4] = cand_42[:, :4]
+            cand_in[:, 4] = item_t2[:, 0]
+            cand_in[:, 5:42] = cand_42[:, 5:42]
+            cand_in[:, 42] = item_t2[:, 1]
+            cand_in[:, 43] = item_last10 if item_last10 is not None else 0.0
+        elif self.use_timing_43 and self.num_candidate_features == NUM_CAND_43_TIMING_FEATURES:
             cand_in = np.empty((self.n_bn, NUM_CAND_43_TIMING_FEATURES), dtype=np.float32)
             cand_in[:, :4] = cand_42[:, :4]
             cand_in[:, 4] = item_t2[:, 0]
@@ -703,7 +747,10 @@ class V2FullLiveDemoEngine:
         else:
             cand_in = cand_42.astype(np.float32, copy=False)
 
-        if self.num_customer_features == NUM_CUST_11_TIMING_FEATURES:
+        if self.num_customer_features == NUM_CUST_14_TIMING_FEATURES:
+            ce3 = cust_extra_3 if cust_extra_3 is not None else np.zeros(3, dtype=np.float32)
+            cust_in = np.concatenate([cust_7, cust_t4, ce3], axis=-1).astype(np.float32)
+        elif self.num_customer_features == NUM_CUST_11_TIMING_FEATURES:
             cust_in = np.concatenate([cust_7, cust_t4], axis=-1).astype(np.float32)
         elif self.num_customer_features == 8:
             cust_in = np.concatenate([cust_7, cust_t4[:1]], axis=-1).astype(np.float32)
@@ -819,7 +866,9 @@ class V2FullLiveDemoEngine:
             sku_allowed_row = self.sku_allowed_np[self._latest_val_idx].copy()
 
             # Recompute live repeat stats & replenishment timing strictly < query_day
-            cust_t4, item_t2, cust_wait, item_waits = self._compute_live_timing_for_query(cid, query_day, as_of_ts)
+            cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits = self._compute_live_timing_for_query(
+                cid, query_day, as_of_ts, allowed_row=allowed_row
+            )
             unseen_row = np.ones(self.n_bn, dtype=bool)
             bn_map = self._cust_bn_daily.get(cid, {})
             tot_qty = 0.0
@@ -869,7 +918,9 @@ class V2FullLiveDemoEngine:
                 cust_7[1] = 0.0
                 cust_7[2] = 0.0
 
-            cand_in, cust_in = self._assemble_model_inputs_for_timing(cand_42, cust_7, cust_t4, item_t2)
+            cand_in, cust_in = self._assemble_model_inputs_for_timing(
+                cand_42, cust_7, cust_t4, item_t2, cust_extra_3, item_last10
+            )
             seq_d = self._build_live_sequence(cid, query_day, seq_len=self.ranker.max_seq_len)
 
             comp = self.company_map.get(cid, {})
@@ -1177,8 +1228,12 @@ class V2FullLiveDemoEngine:
             cust_11_t = self.val_meta["tabular_features"][idx : idx + 1].float()
             cust_7_np = prune_cust_7(cust_11_t).squeeze(0).numpy()
             cust_11_np = cust_11_t.squeeze(0).numpy()
-            cust_t4, item_t2, cust_wait, item_waits = self._compute_live_timing_for_query(cid, q_day, date)
-            cand_in, cust_in = self._assemble_model_inputs_for_timing(cand_42, cust_7_np, cust_t4, item_t2)
+            cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits = self._compute_live_timing_for_query(
+                cid, q_day, date, allowed_row=allowed_row
+            )
+            cand_in, cust_in = self._assemble_model_inputs_for_timing(
+                cand_42, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
+            )
             t_feat_ms = 1000.0 * (time.perf_counter() - t_feat0)
 
             # 2. Live single-stage E2E Wave2BE2ERanker forward pass over ALL 1,141 formulations

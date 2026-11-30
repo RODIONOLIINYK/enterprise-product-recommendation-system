@@ -95,14 +95,20 @@ from .provenance import input_digest
 from .prepare_v2_full import ensure_company_text_embeddings, load_prepared_metadata
 from .replenishment_timing import (
     NUM_CAND_43_TIMING_FEATURES,
+    NUM_CAND_44_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
+    NUM_CUST_14_TIMING_FEATURES,
     assemble_cand_43_timing,
+    assemble_cand_44_repeat_rich,
     build_cust_11_timing_features,
+    build_cust_14_timing_features,
     compute_replenishment_timing_arrays,
     compute_train_only_replenishment_priors,
     validate_development_events,
     REPLENISHMENT_TIMING_CACHE_VERSION,
+    fallback_cust_extra_3_from_inputs,
     fallback_cust_timing_4_from_sequence,
+    fallback_item_last10_from_sequence,
     fallback_item_timing_2_from_cand42,
 )
 
@@ -1515,8 +1521,13 @@ def build_mixed_wave2_batch(
     neg_item_timing2_mm: Optional[np.ndarray] = None,
     pos_cust_timing4: Optional[torch.Tensor] = None,
     neg_cust_timing4: Optional[torch.Tensor] = None,
+    pos_item_last10_mm: Optional[np.ndarray] = None,
+    neg_item_last10_mm: Optional[np.ndarray] = None,
+    pos_cust_extra3: Optional[torch.Tensor] = None,
+    neg_cust_extra3: Optional[torch.Tensor] = None,
     include_due_delta_features: bool = True,
     use_replenishment_timing_43: bool = True,
+    use_repeat_rich_44: bool = False,
     product_prior_median_gap_days: Optional[np.ndarray] = None,
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
@@ -1548,7 +1559,10 @@ def build_mixed_wave2_batch(
     n_bn = int(pos_meta["allowed_bn"].shape[1])
     seq_len = int(pos_meta["attention_mask"].shape[1])
     text_dim = int(pos_meta["text_embedding"].shape[1])
-    if include_due_delta_features and use_replenishment_timing_43:
+    if include_due_delta_features and use_repeat_rich_44:
+        cand_dim = NUM_CAND_44_FEATURES
+        cust_dim = NUM_CUST_14_TIMING_FEATURES
+    elif include_due_delta_features and use_replenishment_timing_43:
         cand_dim = NUM_CAND_43_TIMING_FEATURES
         cust_dim = NUM_CUST_11_TIMING_FEATURES
     elif include_due_delta_features:
@@ -1587,6 +1601,8 @@ def build_mixed_wave2_batch(
         e5_mm: np.ndarray,
         it2_mm: Optional[np.ndarray],
         cu4_t: Optional[torch.Tensor],
+        l10_mm: Optional[np.ndarray],
+        ce3_t: Optional[torch.Tensor],
         w_vec: Optional[torch.Tensor],
     ) -> None:
         if len(dst_np) == 0:
@@ -1596,7 +1612,7 @@ def build_mixed_wave2_batch(
         c42 = assemble_cand_42(c38_mm[src_np], e5_mm[src_np])
         med_gap_t = meta.get("cust_median_gap_days")
         med_gap_slice = med_gap_t[src_t] if med_gap_t is not None else None
-        if include_due_delta_features and use_replenishment_timing_43:
+        if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
             if it2_mm is not None:
                 it2_slice = np.asarray(it2_mm[src_np], dtype=np.float32)
             else:
@@ -1607,7 +1623,7 @@ def build_mixed_wave2_batch(
                     fallback_cust_median_gap_days=fallback_cust_median_gap_days,
                     fallback_cust_std_gap_days=fallback_cust_std_gap_days,
                 )
-            cand_out[dst_np] = assemble_cand_43_timing(c42, it2_slice)
+            c43 = assemble_cand_43_timing(c42, it2_slice)
             eff_cu4 = cu4_t if cu4_t is not None else meta.get("cust_timing_4")
             if eff_cu4 is not None:
                 cu4_slice = eff_cu4[src_t]
@@ -1620,7 +1636,37 @@ def build_mixed_wave2_batch(
                     fallback_cust_median_gap_days=fallback_cust_median_gap_days,
                     fallback_cust_std_gap_days=fallback_cust_std_gap_days,
                 )
-            cust_feats[dst_t] = build_cust_11_timing_features(meta["tabular_features"][src_t], cu4_slice)
+            if use_repeat_rich_44:
+                if l10_mm is not None:
+                    l10_slice = np.asarray(l10_mm[src_np], dtype=np.float32)
+                else:
+                    l10_slice = fallback_item_last10_from_sequence(
+                        meta["seq_product_ids"][src_t],
+                        meta["seq_purchase_dates"][src_t],
+                        meta["attention_mask"][src_t],
+                        n_bn=n_bn,
+                    )
+                cand_out[dst_np] = assemble_cand_44_repeat_rich(c43, l10_slice)
+                eff_ce3 = ce3_t if ce3_t is not None else meta.get("cust_extra_3")
+                if eff_ce3 is not None:
+                    ce3_slice = eff_ce3[src_t]
+                else:
+                    ce3_slice = fallback_cust_extra_3_from_inputs(
+                        meta["prediction_days"][src_t],
+                        meta["seq_purchase_dates"][src_t],
+                        meta["attention_mask"][src_t],
+                        it2_slice[..., 1],
+                        allowed_bn=meta["allowed_bn"][src_t],
+                        cust_median_gap_days=med_gap_slice,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                    )
+                cust_feats[dst_t] = build_cust_14_timing_features(
+                    meta["tabular_features"][src_t], cu4_slice, ce3_slice
+                )
+            else:
+                cand_out[dst_np] = c43
+                cust_feats[dst_t] = build_cust_11_timing_features(meta["tabular_features"][src_t], cu4_slice)
         elif include_due_delta_features:
             cand_out[dst_np] = append_item_due_delta_feature(
                 c42,
@@ -1661,11 +1707,11 @@ def build_mixed_wave2_batch(
 
     _fill(
         pos_pos, p_rows, pos_meta, pos_cand38_mm, pos_extra5_mm,
-        pos_item_timing2_mm, pos_cust_timing4, pos_sample_weights,
+        pos_item_timing2_mm, pos_cust_timing4, pos_item_last10_mm, pos_cust_extra3, pos_sample_weights,
     )
     _fill(
         neg_pos, n_rows, neg_meta, neg_cand38_mm, neg_extra5_mm,
-        neg_item_timing2_mm, neg_cust_timing4, neg_sample_weights,
+        neg_item_timing2_mm, neg_cust_timing4, neg_item_last10_mm, neg_cust_extra3, neg_sample_weights,
     )
 
     model_inputs = {

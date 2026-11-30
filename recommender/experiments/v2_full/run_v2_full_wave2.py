@@ -406,6 +406,7 @@ def compute_wave2_weighted_separated_losses(
     syn_valid_batch_mask: Optional[torch.Tensor] = None,
     is_negative_date: Optional[torch.Tensor] = None,
     include_all_negative_in_unseen: bool = False,
+    unseen_zero_target_bce_mask: bool = False,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Compute per-basket weighted Main + Option A losses (conflict-free separated when enabled).
 
@@ -454,6 +455,14 @@ def compute_wave2_weighted_separated_losses(
         if is_negative_date is None:
             return {}
         return {"is_negative_date": flags, "include_date_loss": False}
+
+    def unseen_date_kwargs(flags):
+        if unseen_zero_target_bce_mask:
+            # Downweight ALL zero-unseen baskets (both repeat-only positive orders and negative dates)
+            # via `empty_date = ~row_has_pos` inside WeightedRankerLoss, while keeping date-level
+            # Noisy-OR strictly in `routed_date_loss` above.
+            return {"is_negative_date": None, "include_date_loss": False}
+        return date_kwargs(flags)
 
     routed_date_loss = None
     if is_negative_date is not None and main_loss_fn.noisy_or_date_weight:
@@ -546,7 +555,7 @@ def compute_wave2_weighted_separated_losses(
                 u_dates = torch.cat([u_dates, torch.zeros_like(s_valid)])
                 u_w_in = torch.cat([u_w_in, s_w_in], dim=0)
             l_u_next = unseen_next_loss_fn(
-                u_lg_in, u_y_in, candidate_mask=u_m_in, sample_weight=u_w_in, **date_kwargs(u_dates)
+                u_lg_in, u_y_in, candidate_mask=u_m_in, sample_weight=u_w_in, **unseen_date_kwargs(u_dates)
             )["loss"]
             l_opt_a = l_u_next
 
@@ -666,7 +675,7 @@ def compute_wave2_weighted_separated_losses(
                 torch.cat(u_y_parts, dim=0),
                 candidate_mask=torch.cat(u_m_parts, dim=0),
                 sample_weight=comb_w,
-                **date_kwargs(u_dates),
+                **unseen_date_kwargs(u_dates),
             )["loss"]
             l_opt_a = l_u_next
 

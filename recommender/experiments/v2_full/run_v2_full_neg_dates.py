@@ -101,14 +101,23 @@ from .negative_dates import (
 )
 from .replenishment_timing import (
     CUST_11_REPLENISHMENT_MLP_INDICES,
+    CUST_14_REPLENISHMENT_MLP_INDICES,
     NUM_CAND_43_TIMING_FEATURES,
+    NUM_CAND_44_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
+    NUM_CUST_14_TIMING_FEATURES,
     assemble_cand_43_timing,
+    assemble_cand_44_repeat_rich,
     build_cust_11_timing_features,
+    build_cust_14_timing_features,
     build_or_load_positive_timing_cache,
+    build_or_load_repeat_rich_cache,
+    fallback_cust_extra_3_from_inputs,
     fallback_cust_timing_4_from_sequence,
+    fallback_item_last10_from_sequence,
     fallback_item_timing_2_from_cand42,
     load_positive_timing_cache,
+    load_repeat_rich_cache,
     run_train_only_replenishment_correlation_audit,
 )
 from .prepare_v2_full import load_prepared_metadata, prepare_v2_full_dataset
@@ -403,7 +412,7 @@ def _make_wave2_model(
     n_bias = int(model_cfg.get("num_pairwise_bias_features", n_cand))
     cust_mlp_idx = (
         tuple(int(i) for i in model_cfg.get("cust_mlp_feature_indices", ()))
-        if (use_due and n_cust == NUM_CUST_11_TIMING_FEATURES)
+        if (use_due and n_cust in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES))
         else ()
     )
     return Wave2BE2ERanker(
@@ -448,14 +457,17 @@ def _score_split_with_due_delta(
     batch_size: int = 128,
     item_timing2_mm: Optional[np.ndarray] = None,
     cust_timing4: Optional[torch.Tensor] = None,
+    item_last10_mm: Optional[np.ndarray] = None,
+    cust_extra3: Optional[torch.Tensor] = None,
     include_due_delta_features: bool = True,
     use_replenishment_timing_43: bool = True,
+    use_repeat_rich_44: bool = False,
     product_prior_median_gap_days: Optional[np.ndarray] = None,
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
-    """Score one split using `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or legacy `cand_42 + CUST_7`."""
+    """Score one split using `cand_44 + CUST_14`, `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or `cand_42 + CUST_7`."""
     model.eval()
     on_tpu = is_tpu_device(dev)
     v_bn = model.precompute_product_vectors(prod_inputs_dev)
@@ -466,6 +478,7 @@ def _score_split_with_due_delta(
     n_bn = int(split_meta["allowed_bn"].shape[1])
     med_gap_all = split_meta.get("cust_median_gap_days")
     eff_cu4_all = cust_timing4 if cust_timing4 is not None else split_meta.get("cust_timing_4")
+    eff_ce3_all = cust_extra3 if cust_extra3 is not None else split_meta.get("cust_extra_3")
     main_chunks: List[torch.Tensor] = []
     unseen_chunks: List[torch.Tensor] = []
     item_dd_all = np.empty((n_rows, n_bn), dtype=np.float16)
@@ -485,8 +498,22 @@ def _score_split_with_due_delta(
                 fallback_cust_std_gap_days=fallback_cust_std_gap_days,
             )
         item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
-        if include_due_delta_features and use_replenishment_timing_43:
-            buf_cand = assemble_cand_43_timing(buf_cand42, buf_it2)
+        if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
+            buf_c43 = assemble_cand_43_timing(buf_cand42, buf_it2)
+            if use_repeat_rich_44:
+                if item_last10_mm is not None:
+                    buf_l10 = np.asarray(item_last10_mm[s0:s1], dtype=np.float32)
+                else:
+                    chunk_rows = torch.arange(s0, s1, dtype=torch.long)
+                    buf_l10 = fallback_item_last10_from_sequence(
+                        split_meta["seq_product_ids"][chunk_rows],
+                        split_meta["seq_purchase_dates"][chunk_rows],
+                        split_meta["attention_mask"][chunk_rows],
+                        n_bn=n_bn,
+                    )
+                buf_cand = assemble_cand_44_repeat_rich(buf_c43, buf_l10)
+            else:
+                buf_cand = buf_c43
         elif include_due_delta_features:
             buf_cand = append_item_due_delta_feature(
                 buf_cand42,
@@ -504,7 +531,7 @@ def _score_split_with_due_delta(
             real_b = int(len(rows))
             if on_tpu and real_b < int(batch_size):
                 rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, int(batch_size))
-            if include_due_delta_features and use_replenishment_timing_43:
+            if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
                 if eff_cu4_all is not None:
                     cu4_slice = eff_cu4_all[rows]
                 else:
@@ -516,7 +543,24 @@ def _score_split_with_due_delta(
                         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
                         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
                     )
-                cust_f = build_cust_11_timing_features(split_meta["tabular_features"][rows], cu4_slice)
+                if use_repeat_rich_44:
+                    if eff_ce3_all is not None:
+                        ce3_slice = eff_ce3_all[rows]
+                    else:
+                        peak_slice = cand_slice[..., 42]
+                        ce3_slice = fallback_cust_extra_3_from_inputs(
+                            split_meta["prediction_days"][rows],
+                            split_meta["seq_purchase_dates"][rows],
+                            split_meta["attention_mask"][rows],
+                            peak_slice,
+                            allowed_bn=split_meta["allowed_bn"][rows],
+                            cust_median_gap_days=med_gap_all[rows] if med_gap_all is not None else None,
+                            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                            fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                        )
+                    cust_f = build_cust_14_timing_features(split_meta["tabular_features"][rows], cu4_slice, ce3_slice)
+                else:
+                    cust_f = build_cust_11_timing_features(split_meta["tabular_features"][rows], cu4_slice)
             elif include_due_delta_features:
                 cust_f = build_cust_8_with_due_delta(
                     split_meta["tabular_features"][rows],
@@ -583,24 +627,37 @@ def score_combined_pos_neg_validation(
     va_neg_item_timing2_mm: Optional[np.ndarray] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
     va_neg_cust_timing4: Optional[torch.Tensor] = None,
+    va_pos_item_last10_mm: Optional[np.ndarray] = None,
+    va_neg_item_last10_mm: Optional[np.ndarray] = None,
+    va_pos_cust_extra3: Optional[torch.Tensor] = None,
+    va_neg_cust_extra3: Optional[torch.Tensor] = None,
     include_due_delta_features: Optional[bool] = None,
     use_replenishment_timing_43: Optional[bool] = None,
+    use_repeat_rich_44: Optional[bool] = None,
     product_prior_median_gap_days: Optional[np.ndarray] = None,
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
 ) -> Dict[str, Any]:
     """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
+    use_rr44 = (
+        (
+            model.num_candidate_features == NUM_CAND_44_FEATURES
+            and model.num_customer_features == NUM_CUST_14_TIMING_FEATURES
+        )
+        if use_repeat_rich_44 is None
+        else bool(use_repeat_rich_44)
+    )
     use_t43 = (
         (
-            model.num_candidate_features == NUM_CAND_43_TIMING_FEATURES
-            and model.num_customer_features == NUM_CUST_11_TIMING_FEATURES
+            model.num_candidate_features in (NUM_CAND_43_TIMING_FEATURES, NUM_CAND_44_FEATURES)
+            and model.num_customer_features in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES)
         )
         if use_replenishment_timing_43 is None
         else bool(use_replenishment_timing_43)
     )
     use_due = (
-        (model.num_candidate_features == NUM_CAND_43_FEATURES)
+        (model.num_candidate_features in (NUM_CAND_43_FEATURES, NUM_CAND_44_FEATURES))
         if include_due_delta_features is None
         else bool(include_due_delta_features)
     )
@@ -614,8 +671,11 @@ def score_combined_pos_neg_validation(
         batch_size=batch_size,
         item_timing2_mm=va_pos_item_timing2_mm,
         cust_timing4=va_pos_cust_timing4,
+        item_last10_mm=va_pos_item_last10_mm,
+        cust_extra3=va_pos_cust_extra3,
         include_due_delta_features=use_due,
         use_replenishment_timing_43=use_t43,
+        use_repeat_rich_44=use_rr44,
         product_prior_median_gap_days=product_prior_median_gap_days,
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
@@ -631,8 +691,11 @@ def score_combined_pos_neg_validation(
         batch_size=batch_size,
         item_timing2_mm=va_neg_item_timing2_mm,
         cust_timing4=va_neg_cust_timing4,
+        item_last10_mm=va_neg_item_last10_mm,
+        cust_extra3=va_neg_cust_extra3,
         include_due_delta_features=use_due,
         use_replenishment_timing_43=use_t43,
+        use_repeat_rich_44=use_rr44,
         product_prior_median_gap_days=product_prior_median_gap_days,
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
@@ -833,6 +896,7 @@ def evaluate_on_returning_calendar(
     batch_size: int = 128,
     include_due_delta_features: bool = True,
     use_replenishment_timing_43: bool = True,
+    use_repeat_rich_44: bool = False,
     product_prior_median_gap_days: Optional[np.ndarray] = None,
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
@@ -853,8 +917,11 @@ def evaluate_on_returning_calendar(
         dev=dev,
         batch_size=batch_size,
         item_timing2_mm=calendar_bundle.get("neg_va_item_timing2_mm"),
+        item_last10_mm=calendar_bundle.get("neg_va_item_last10_mm"),
+        cust_extra3=calendar_bundle.get("neg_va_cust_extra3"),
         include_due_delta_features=include_due_delta_features,
         use_replenishment_timing_43=use_replenishment_timing_43,
+        use_repeat_rich_44=use_repeat_rich_44,
         product_prior_median_gap_days=product_prior_median_gap_days,
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
@@ -972,6 +1039,14 @@ def train_and_eval_negative_dates(
     neg_va_item_timing2_mm: Optional[np.ndarray] = None,
     tr_pos_cust_timing4: Optional[torch.Tensor] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    tr_pos_item_last10_mm: Optional[np.ndarray] = None,
+    va_pos_item_last10_mm: Optional[np.ndarray] = None,
+    neg_tr_item_last10_mm: Optional[np.ndarray] = None,
+    neg_va_item_last10_mm: Optional[np.ndarray] = None,
+    tr_pos_cust_extra3: Optional[torch.Tensor] = None,
+    va_pos_cust_extra3: Optional[torch.Tensor] = None,
+    neg_tr_cust_extra3: Optional[torch.Tensor] = None,
+    neg_va_cust_extra3: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
     item_horizon_bce_weight: float = 0.15,
@@ -998,6 +1073,7 @@ def train_and_eval_negative_dates(
     confident_fp_gamma: float = 2.0,
     noisy_or_date_weight: float = 0.0,
     neg_date_bce_multiplier: float = 1.0,
+    opt_a_zero_unseen_bce_weight: float = 1.0,
     init_output_bias: Optional[float] = -6.0,
     recency_half_life_days: Optional[float] = 365.0,
     recency_min_weight: float = 0.1,
@@ -1016,12 +1092,19 @@ def train_and_eval_negative_dates(
     on_tpu = is_tpu_device(dev)
     use_bf16 = bool(amp and supports_native_bf16(dev))
     use_due = bool(model_cfg.get("include_due_delta_features", True))
+    use_rr44 = bool(
+        model_cfg.get(
+            "use_repeat_rich_44",
+            model_cfg.get("num_candidate_features") == NUM_CAND_44_FEATURES
+            and model_cfg.get("num_customer_features") == NUM_CUST_14_TIMING_FEATURES,
+        )
+    )
     use_t43 = bool(
         model_cfg.get(
             "use_replenishment_timing_43",
-            model_cfg.get("num_customer_features") == NUM_CUST_11_TIMING_FEATURES,
+            model_cfg.get("num_customer_features") in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES),
         )
-    )
+    ) or use_rr44
     prod_gap_prior = (
         np.asarray(gap_priors["product_median_gap_days"], dtype=np.float32)
         if (gap_priors is not None and "product_median_gap_days" in gap_priors)
@@ -1075,6 +1158,8 @@ def train_and_eval_negative_dates(
         pos_weight=max(1.0, min(5.0, pos_weight)),
         listwise_weight=listwise_weight,
     ).to(dev)
+    opt_a_zero_unseen_w = float(opt_a_zero_unseen_bce_weight)
+    use_opt_a_zero_mask = opt_a_zero_unseen_w != 1.0
     unseen_next_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
@@ -1084,7 +1169,7 @@ def train_and_eval_negative_dates(
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
         noisy_or_date_weight=noisy_or_date_weight,
-        neg_date_bce_multiplier=neg_date_bce_multiplier,
+        neg_date_bce_multiplier=(opt_a_zero_unseen_w if use_opt_a_zero_mask else neg_date_bce_multiplier),
     ).to(dev)
     unseen_60d_loss_fn = WeightedRankerLoss(
         pos_weight=max(1.0, min(5.0, pos_weight)),
@@ -1100,6 +1185,18 @@ def train_and_eval_negative_dates(
         ).to(dev)
         if multi_horizon_data is not None
         else None
+    )
+    unseen_item_horizon_loss_fn = (
+        WeightedRankerLoss(
+            pos_weight=pos_weight,
+            bce_weight=item_horizon_bce_weight,
+            bce_reduction=bce_reduction,
+            listwise_weight=item_horizon_listwise_weight,
+            listwise_mode=listwise_mode,
+            neg_date_bce_multiplier=opt_a_zero_unseen_w,
+        ).to(dev)
+        if (multi_horizon_data is not None and use_opt_a_zero_mask)
+        else item_horizon_loss_fn
     )
 
     use_cust_cycle = (
@@ -1142,6 +1239,7 @@ def train_and_eval_negative_dates(
         f"aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
+        f"optA_zero_unseen_w={opt_a_zero_unseen_w}, repeat_rich_44={use_rr44}, "
         f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
         flush=True,
     )
@@ -1189,8 +1287,13 @@ def train_and_eval_negative_dates(
                 pos_item_timing2_mm=tr_pos_item_timing2_mm,
                 neg_item_timing2_mm=neg_tr_item_timing2_mm,
                 pos_cust_timing4=tr_pos_cust_timing4,
+                pos_item_last10_mm=tr_pos_item_last10_mm,
+                neg_item_last10_mm=neg_tr_item_last10_mm,
+                pos_cust_extra3=tr_pos_cust_extra3,
+                neg_cust_extra3=neg_tr_cust_extra3,
                 include_due_delta_features=use_due,
                 use_replenishment_timing_43=use_t43,
+                use_repeat_rich_44=use_rr44,
                 product_prior_median_gap_days=prod_gap_prior,
                 product_prior_std_gap_days=prod_std_prior,
                 fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1239,6 +1342,7 @@ def train_and_eval_negative_dates(
                 valid_batch_mask=valid_batch_mask,
                 is_negative_date=meta_b["is_negative_date"],
                 include_all_negative_in_unseen=True,
+                unseen_zero_target_bce_mask=use_opt_a_zero_mask,
             )
             loss = loss_dict["loss"]
             assert loss is not None
@@ -1262,6 +1366,7 @@ def train_and_eval_negative_dates(
                     unseen_bn=meta_b["unseen_bn"],
                     first_observed=meta_b["first_observed"],
                     horizon_loss_fn=item_horizon_loss_fn,
+                    unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
                     sample_weight=meta_b["sample_weight"],
                     valid_batch_mask=valid_batch_mask,
                     separated_main_targets=separated_main,
@@ -1332,8 +1437,13 @@ def train_and_eval_negative_dates(
             va_pos_item_timing2_mm=va_pos_item_timing2_mm,
             va_neg_item_timing2_mm=neg_va_item_timing2_mm,
             va_pos_cust_timing4=va_pos_cust_timing4,
+            va_pos_item_last10_mm=va_pos_item_last10_mm,
+            va_neg_item_last10_mm=neg_va_item_last10_mm,
+            va_pos_cust_extra3=va_pos_cust_extra3,
+            va_neg_cust_extra3=neg_va_cust_extra3,
             include_due_delta_features=use_due,
             use_replenishment_timing_43=use_t43,
+            use_repeat_rich_44=use_rr44,
             product_prior_median_gap_days=prod_gap_prior,
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1460,8 +1570,13 @@ def train_and_eval_negative_dates(
             va_pos_item_timing2_mm=va_pos_item_timing2_mm,
             va_neg_item_timing2_mm=neg_va_item_timing2_mm,
             va_pos_cust_timing4=va_pos_cust_timing4,
+            va_pos_item_last10_mm=va_pos_item_last10_mm,
+            va_neg_item_last10_mm=neg_va_item_last10_mm,
+            va_pos_cust_extra3=va_pos_cust_extra3,
+            va_neg_cust_extra3=neg_va_cust_extra3,
             include_due_delta_features=use_due,
             use_replenishment_timing_43=use_t43,
+            use_repeat_rich_44=use_rr44,
             product_prior_median_gap_days=prod_gap_prior,
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1484,6 +1599,7 @@ def train_and_eval_negative_dates(
                 batch_size=batch_size,
                 include_due_delta_features=use_due,
                 use_replenishment_timing_43=use_t43,
+                use_repeat_rich_44=use_rr44,
                 product_prior_median_gap_days=prod_gap_prior,
                 product_prior_std_gap_days=prod_std_prior,
                 fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1506,8 +1622,13 @@ def train_and_eval_negative_dates(
                 va_pos_item_timing2_mm=va_pos_item_timing2_mm,
                 va_neg_item_timing2_mm=neg_va_item_timing2_mm,
                 va_pos_cust_timing4=va_pos_cust_timing4,
+                va_pos_item_last10_mm=va_pos_item_last10_mm,
+                va_neg_item_last10_mm=neg_va_item_last10_mm,
+                va_pos_cust_extra3=va_pos_cust_extra3,
+                va_neg_cust_extra3=neg_va_cust_extra3,
                 include_due_delta_features=use_due,
                 use_replenishment_timing_43=use_t43,
+                use_repeat_rich_44=use_rr44,
                 product_prior_median_gap_days=prod_gap_prior,
                 product_prior_std_gap_days=prod_std_prior,
                 fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1547,6 +1668,7 @@ def train_and_eval_negative_dates(
             "confident_fp_gamma": float(confident_fp_gamma),
             "noisy_or_date_weight": float(noisy_or_date_weight),
             "neg_date_bce_multiplier": float(neg_date_bce_multiplier),
+            "opt_a_zero_unseen_bce_weight": float(opt_a_zero_unseen_w),
             "init_output_bias": None if init_output_bias is None else float(init_output_bias),
             "recency_half_life_days": recency_half_life_days,
             "recency_min_weight": float(recency_min_weight),
@@ -1597,9 +1719,13 @@ def _infer_wave2_cfg_from_state(
         eff_cfg["num_candidate_features"] = inferred_cand
         eff_cfg["num_pairwise_bias_features"] = inferred_cand
         eff_cfg["num_customer_features"] = inferred_cust
-        eff_cfg["include_due_delta_features"] = inferred_cand == NUM_CAND_43_FEATURES
+        eff_cfg["include_due_delta_features"] = inferred_cand in (NUM_CAND_43_FEATURES, NUM_CAND_44_FEATURES)
         eff_cfg["use_replenishment_timing_43"] = (
-            inferred_cand == NUM_CAND_43_TIMING_FEATURES and inferred_cust == NUM_CUST_11_TIMING_FEATURES
+            inferred_cand in (NUM_CAND_43_TIMING_FEATURES, NUM_CAND_44_FEATURES)
+            and inferred_cust in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES)
+        )
+        eff_cfg["use_repeat_rich_44"] = (
+            inferred_cand == NUM_CAND_44_FEATURES and inferred_cust == NUM_CUST_14_TIMING_FEATURES
         )
     if "type_embedding.weight" in state:
         eff_cfg["d_model"] = int(state["type_embedding.weight"].shape[1])
@@ -1639,7 +1765,9 @@ def _infer_wave2_cfg_from_state(
         else:
             existing = tuple(int(i) for i in eff_cfg.get("cust_mlp_feature_indices", ()))
             if len(existing) != extra_mlp:
-                if extra_mlp == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_11_TIMING_FEATURES:
+                if extra_mlp == len(CUST_14_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_14_TIMING_FEATURES:
+                    eff_cfg["cust_mlp_feature_indices"] = CUST_14_REPLENISHMENT_MLP_INDICES
+                elif extra_mlp == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_11_TIMING_FEATURES:
                     eff_cfg["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
                 else:
                     raise ValueError(
@@ -1662,6 +1790,10 @@ def evaluate_existing_checkpoint_on_neg_dates(
     va_pos_item_timing2_mm: Optional[np.ndarray] = None,
     neg_va_item_timing2_mm: Optional[np.ndarray] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
+    va_pos_item_last10_mm: Optional[np.ndarray] = None,
+    neg_va_item_last10_mm: Optional[np.ndarray] = None,
+    va_pos_cust_extra3: Optional[torch.Tensor] = None,
+    neg_va_cust_extra3: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
@@ -1718,8 +1850,13 @@ def evaluate_existing_checkpoint_on_neg_dates(
         va_pos_item_timing2_mm=va_pos_item_timing2_mm,
         va_neg_item_timing2_mm=neg_va_item_timing2_mm,
         va_pos_cust_timing4=va_pos_cust_timing4,
+        va_pos_item_last10_mm=va_pos_item_last10_mm,
+        va_neg_item_last10_mm=neg_va_item_last10_mm,
+        va_pos_cust_extra3=va_pos_cust_extra3,
+        va_neg_cust_extra3=neg_va_cust_extra3,
         include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
         use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+        use_repeat_rich_44=bool(eff_cfg.get("use_repeat_rich_44", False)),
         product_prior_median_gap_days=prod_gap_prior,
         product_prior_std_gap_days=prod_std_prior,
         fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1737,6 +1874,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
             batch_size=batch_size,
             include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
             use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+            use_repeat_rich_44=bool(eff_cfg.get("use_repeat_rich_44", False)),
             product_prior_median_gap_days=prod_gap_prior,
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1759,8 +1897,13 @@ def evaluate_existing_checkpoint_on_neg_dates(
             va_pos_item_timing2_mm=va_pos_item_timing2_mm,
             va_neg_item_timing2_mm=neg_va_item_timing2_mm,
             va_pos_cust_timing4=va_pos_cust_timing4,
+            va_pos_item_last10_mm=va_pos_item_last10_mm,
+            va_neg_item_last10_mm=neg_va_item_last10_mm,
+            va_pos_cust_extra3=va_pos_cust_extra3,
+            va_neg_cust_extra3=neg_va_cust_extra3,
             include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
             use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
+            use_repeat_rich_44=bool(eff_cfg.get("use_repeat_rich_44", False)),
             product_prior_median_gap_days=prod_gap_prior,
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
@@ -1839,6 +1982,15 @@ def main() -> None:
         help="Representative returning customer-by-trading-day validation sample size for deployment calibration (0 disables).",
     )
     parser.add_argument("--no-due-delta-features", action="store_true")
+    parser.add_argument(
+        "--repeat-rich-features",
+        action="store_true",
+        help=(
+            "Enable cand_44 + CUST_14 features: adds per-item `user_bn_last_10_ord_share` (Cross-Attn + Main MLP, "
+            "excluded from Option A) and 3 customer-scale replenishment features (`cust_cycle_regularity`, "
+            "`max_item_cycle_peak`, `log1p_sum_item_peak_norm`) into Token 0, Cross-Attn, Main MLP, and Option A MLP."
+        ),
+    )
     parser.add_argument("--pos-weight", type=float, default=1.0)
     parser.add_argument("--bce-weight", type=float, default=0.7)
     parser.add_argument("--bce-reduction", choices=("sum_per_basket", "mean"), default="sum_per_basket")
@@ -1853,6 +2005,15 @@ def main() -> None:
     parser.add_argument("--confident-fp-gamma", type=float, default=2.0)
     parser.add_argument("--noisy-or-date-weight", type=float, default=0.0)
     parser.add_argument("--neg-date-bce-multiplier", type=float, default=1.0)
+    parser.add_argument(
+        "--opt-a-zero-unseen-bce-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "BCE weight multiplier on Option A baskets with ZERO unseen buys (both repeat-only positive orders "
+            "and all-negative dates) across 1d and future horizons (e.g. 0.25; Main stays 1.0)."
+        ),
+    )
     parser.add_argument(
         "--init-output-bias",
         type=float,
@@ -1964,6 +2125,7 @@ def main() -> None:
     )
 
     use_due = not bool(args.no_due_delta_features)
+    use_rr44 = bool(args.repeat_rich_features) and use_due
     use_mh = bool(args.multi_horizon_cycles)
     enable_cust_cycle = use_mh and (float(args.cust_cycle_bce_weight) > 0.0 or float(args.cust_cycle_pair_weight) > 0.0)
     model_cfg = {
@@ -1971,10 +2133,19 @@ def main() -> None:
         "memory_layers": int(args.memory_layers),
         "include_due_delta_features": use_due,
         "use_replenishment_timing_43": use_due,
-        "num_candidate_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
-        "num_customer_features": NUM_CUST_11_TIMING_FEATURES if use_due else NUM_CUST_7_FEATURES,
-        "num_pairwise_bias_features": NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES,
-        "cust_mlp_feature_indices": CUST_11_REPLENISHMENT_MLP_INDICES if use_due else (),
+        "use_repeat_rich_44": use_rr44,
+        "num_candidate_features": (
+            NUM_CAND_44_FEATURES if use_rr44 else (NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES)
+        ),
+        "num_customer_features": (
+            NUM_CUST_14_TIMING_FEATURES if use_rr44 else (NUM_CUST_11_TIMING_FEATURES if use_due else NUM_CUST_7_FEATURES)
+        ),
+        "num_pairwise_bias_features": (
+            NUM_CAND_44_FEATURES if use_rr44 else (NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES)
+        ),
+        "cust_mlp_feature_indices": (
+            CUST_14_REPLENISHMENT_MLP_INDICES if use_rr44 else (CUST_11_REPLENISHMENT_MLP_INDICES if use_due else ())
+        ),
         "aux_60d_enabled": not use_mh,
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
         "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if enable_cust_cycle else 0,
@@ -1983,11 +2154,15 @@ def main() -> None:
     mh_data: Optional[Dict[str, Any]] = None
     mh_manifest: Optional[Dict[str, Any]] = None
     need_mh_cache = use_mh
-    if not need_mh_cache and args.eval_checkpoint is not None and args.eval_checkpoint.is_file():
+    need_rr44_cache = use_rr44
+    if args.eval_checkpoint is not None and args.eval_checkpoint.is_file():
         _ck_peek = torch.load(args.eval_checkpoint, map_location="cpu", weights_only=False)
         _st_peek = _ck_peek["model_state_dict"] if isinstance(_ck_peek, Mapping) and "model_state_dict" in _ck_peek else _ck_peek
-        if isinstance(_st_peek, Mapping) and "item_horizon_head.weight" in _st_peek:
-            need_mh_cache = True
+        if isinstance(_st_peek, Mapping):
+            if "item_horizon_head.weight" in _st_peek:
+                need_mh_cache = True
+            if "statistics_attention_weights" in _st_peek and int(_st_peek["statistics_attention_weights"].shape[1]) - 1 == NUM_CAND_44_FEATURES:
+                need_rr44_cache = True
     if need_mh_cache:
         mh_dir, mh_manifest = build_or_load_multi_horizon_cache(
             shared_meta=shared_meta,
@@ -1997,6 +2172,32 @@ def main() -> None:
             neg_va_meta=neg_va_meta,
         )
         mh_data = load_multi_horizon_cache(mh_dir)
+
+    rr44_manifest: Optional[Dict[str, Any]] = None
+    pos_tr_l10 = pos_va_l10 = neg_tr_l10 = neg_va_l10 = None
+    pos_tr_ce3 = pos_va_ce3 = neg_tr_ce3 = neg_va_ce3 = None
+    if need_rr44_cache:
+        rr_splits: Dict[str, Mapping[str, Any]] = {
+            "pos_train": tr_meta,
+            "pos_val": va_meta,
+            "neg_train": neg_tr_meta,
+            "neg_val": neg_va_meta,
+        }
+        if calendar_bundle is not None:
+            rr_splits["cal_neg_val"] = calendar_bundle["neg_va_meta"]
+        rr_dir, rr44_manifest = build_or_load_repeat_rich_cache(
+            shared_meta=shared_meta,
+            priors=gap_priors,
+            splits=rr_splits,
+        )
+        rr_cust, rr_item = load_repeat_rich_cache(rr_dir, list(rr_splits.keys()), in_memory=args.in_memory)
+        pos_tr_ce3, pos_va_ce3 = rr_cust["pos_train"], rr_cust["pos_val"]
+        neg_tr_ce3, neg_va_ce3 = rr_cust["neg_train"], rr_cust["neg_val"]
+        pos_tr_l10, pos_va_l10 = rr_item["pos_train"], rr_item["pos_val"]
+        neg_tr_l10, neg_va_l10 = rr_item["neg_train"], rr_item["neg_val"]
+        if calendar_bundle is not None:
+            calendar_bundle["neg_va_cust_extra3"] = rr_cust["cal_neg_val"]
+            calendar_bundle["neg_va_item_last10_mm"] = rr_item["cal_neg_val"]
 
     if args.eval_checkpoint is not None:
         out_p = args.eval_out or (EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}.json")
@@ -2012,6 +2213,10 @@ def main() -> None:
             va_pos_item_timing2_mm=pos_va_it2,
             neg_va_item_timing2_mm=neg_va_it2,
             va_pos_cust_timing4=pos_va_cu4,
+            va_pos_item_last10_mm=pos_va_l10,
+            neg_va_item_last10_mm=neg_va_l10,
+            va_pos_cust_extra3=pos_va_ce3,
+            neg_va_cust_extra3=neg_va_ce3,
             calendar_bundle=calendar_bundle,
             multi_horizon_data=mh_data,
             model_cfg=model_cfg,
@@ -2048,6 +2253,14 @@ def main() -> None:
         neg_va_item_timing2_mm=neg_va_it2,
         tr_pos_cust_timing4=pos_tr_cu4,
         va_pos_cust_timing4=pos_va_cu4,
+        tr_pos_item_last10_mm=pos_tr_l10,
+        va_pos_item_last10_mm=pos_va_l10,
+        neg_tr_item_last10_mm=neg_tr_l10,
+        neg_va_item_last10_mm=neg_va_l10,
+        tr_pos_cust_extra3=pos_tr_ce3,
+        va_pos_cust_extra3=pos_va_ce3,
+        neg_tr_cust_extra3=neg_tr_ce3,
+        neg_va_cust_extra3=neg_va_ce3,
         calendar_bundle=calendar_bundle,
         multi_horizon_data=mh_data,
         item_horizon_bce_weight=args.item_horizon_bce_weight,
@@ -2074,6 +2287,7 @@ def main() -> None:
         confident_fp_gamma=args.confident_fp_gamma,
         noisy_or_date_weight=args.noisy_or_date_weight,
         neg_date_bce_multiplier=args.neg_date_bce_multiplier,
+        opt_a_zero_unseen_bce_weight=args.opt_a_zero_unseen_bce_weight,
         init_output_bias=None if args.no_init_output_bias else float(args.init_output_bias),
         recency_half_life_days=None if args.no_recency else float(args.recency_half_life),
         dev=dev,
@@ -2085,6 +2299,8 @@ def main() -> None:
         summary["returning_calendar_manifest"] = cal_manifest
     if mh_manifest is not None:
         summary["multi_horizon_cache_manifest"] = mh_manifest
+    if rr44_manifest is not None:
+        summary["repeat_rich_cache_manifest"] = rr44_manifest
     evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
     atomic_json(summary, evidence_path, overwrite=True)
     sync_outputs_to_dir(args.sync_dir, (evidence_path,))

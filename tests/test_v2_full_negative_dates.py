@@ -2141,3 +2141,295 @@ def test_rcr_strict_propriety_cust_mlp_timing_and_mh_aux60_disabled(tmp_path: Pa
     )
     assert ev_rep["inferred_feature_dims"]["num_cust_mlp_features"] == 7
     assert set(ev_rep["evaluation"]["item_horizon_metrics"].keys()) == {"1_7d", "8_16d", "17_30d", "31_60d"}
+
+
+def test_opt_a_zero_unseen_bce_weight_and_routed_noisy_or():
+    """Verify Option A zero-unseen BCE weighting covers repeat-only positive orders AND negative dates (1d + MH)."""
+    from recommender.experiments.v2_full.multi_horizon import compute_multi_horizon_item_losses
+    from recommender.experiments.v2_full.run_v2_full_wave2 import compute_wave2_weighted_separated_losses
+
+    # Row 0: returning basket with unseen buy (pos unseen);
+    # Row 1: repeat-only returning positive basket (ZERO unseen buys, is_negative_date=False!);
+    # Row 2: negative date (ZERO unseen buys, is_negative_date=True).
+    main_lg = torch.tensor([[0.2, -0.3, -1.0, -1.0], [1.2, -0.5, -0.8, -0.9], [-0.4, -0.7, -0.6, -0.5]], requires_grad=True)
+    unseen_lg = torch.tensor([[-1.0, -1.0, 0.5, -0.4], [-1.0, -1.0, 0.8, 0.7], [-1.0, -1.0, 0.6, 0.4]], requires_grad=True)
+    allowed = torch.ones((3, 4), dtype=torch.bool)
+    unseen = torch.tensor([[False, False, True, True]] * 3)
+    target = torch.tensor(
+        [
+            [False, False, True, False],  # unseen buy
+            [True, False, False, False],  # repeat-only positive order!
+            [False, False, False, False],  # negative date
+        ],
+        dtype=torch.bool,
+    )
+    aux60 = torch.zeros_like(target)
+    full_w = torch.zeros((3,), dtype=torch.bool)
+    first_obs = torch.zeros((3,), dtype=torch.bool)
+    is_neg = torch.tensor([False, False, True], dtype=torch.bool)
+
+    main_fn = WeightedRankerLoss(
+        pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
+        noisy_or_date_weight=0.5,
+    )
+    opt_a_full = WeightedRankerLoss(
+        pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
+        noisy_or_date_weight=0.5, neg_date_bce_multiplier=1.0,
+    )
+    opt_a_025 = WeightedRankerLoss(
+        pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
+        noisy_or_date_weight=0.5, neg_date_bce_multiplier=0.25,
+    )
+
+    out_base = compute_wave2_weighted_separated_losses(
+        main_logits=main_lg, main_aux_60d_logits=None, gen_unseen_logits=unseen_lg, gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed, unseen_bn=unseen, target_bn=target, aux_60d_bn=aux60, full_window=full_w,
+        first_observed=first_obs, main_loss_fn=main_fn, main_aux_loss_fn=main_fn,
+        unseen_next_loss_fn=opt_a_full, unseen_60d_loss_fn=opt_a_full, separated_main_targets=True,
+        is_negative_date=is_neg, include_all_negative_in_unseen=True, unseen_zero_target_bce_mask=False,
+    )
+    out_025_dyn = compute_wave2_weighted_separated_losses(
+        main_logits=main_lg, main_aux_60d_logits=None, gen_unseen_logits=unseen_lg, gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed, unseen_bn=unseen, target_bn=target, aux_60d_bn=aux60, full_window=full_w,
+        first_observed=first_obs, main_loss_fn=main_fn, main_aux_loss_fn=main_fn,
+        unseen_next_loss_fn=opt_a_025, unseen_60d_loss_fn=opt_a_025, separated_main_targets=True,
+        is_negative_date=is_neg, include_all_negative_in_unseen=True, unseen_zero_target_bce_mask=True,
+        static_shapes=False,
+    )
+    out_025_static = compute_wave2_weighted_separated_losses(
+        main_logits=main_lg, main_aux_60d_logits=None, gen_unseen_logits=unseen_lg, gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed, unseen_bn=unseen, target_bn=target, aux_60d_bn=aux60, full_window=full_w,
+        first_observed=first_obs, main_loss_fn=main_fn, main_aux_loss_fn=main_fn,
+        unseen_next_loss_fn=opt_a_025, unseen_60d_loss_fn=opt_a_025, separated_main_targets=True,
+        is_negative_date=is_neg, include_all_negative_in_unseen=True, unseen_zero_target_bce_mask=True,
+        static_shapes=True,
+    )
+    # Main loss and routed date loss are completely identical; static & dynamic paths match identically.
+    assert float(out_base["main_loss"].detach()) == pytest.approx(float(out_025_dyn["main_loss"].detach()), rel=1e-6)
+    assert float(out_base["date_loss"].detach()) == pytest.approx(float(out_025_dyn["date_loss"].detach()), rel=1e-6)
+    assert float(out_025_dyn["option_a_loss"].detach()) == pytest.approx(float(out_025_static["option_a_loss"].detach()), rel=1e-6)
+
+    # Verify repeat-only positive row (Row 1) WAS downweighted to 0.25x (differs from using is_negative_date alone!)
+    out_025_neg_only = compute_wave2_weighted_separated_losses(
+        main_logits=main_lg, main_aux_60d_logits=None, gen_unseen_logits=unseen_lg, gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed, unseen_bn=unseen, target_bn=target, aux_60d_bn=aux60, full_window=full_w,
+        first_observed=first_obs, main_loss_fn=main_fn, main_aux_loss_fn=main_fn,
+        unseen_next_loss_fn=opt_a_025, unseen_60d_loss_fn=opt_a_025, separated_main_targets=True,
+        is_negative_date=is_neg, include_all_negative_in_unseen=True, unseen_zero_target_bce_mask=False,
+    )
+    assert float(out_025_dyn["option_a_loss"].detach()) != pytest.approx(
+        float(out_025_neg_only["option_a_loss"].detach()), rel=1e-3
+    )
+
+    # Verify multi-horizon Option A uses unseen_horizon_loss_fn (0.25x on zero-unseen rows) while Main stays 1.0x
+    mh_main_lg = main_lg.detach().unsqueeze(-1).repeat(1, 1, 4)
+    mh_un_lg = unseen_lg.detach().unsqueeze(-1).repeat(1, 1, 4)
+    mh_tgt = target.unsqueeze(1).repeat(1, 4, 1)
+    mh_val = torch.ones((3, 4), dtype=torch.bool)
+    h_main_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.15, bce_reduction="sum_per_basket", listwise_weight=0.15, listwise_mode="rcr")
+    h_un_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.15, bce_reduction="sum_per_basket", listwise_weight=0.15, listwise_mode="rcr", neg_date_bce_multiplier=0.25)
+    l_mh_same = compute_multi_horizon_item_losses(
+        main_horizon_logits=mh_main_lg, unseen_horizon_logits=mh_un_lg, item_targets=mh_tgt, item_valid=mh_val,
+        allowed_bn=allowed, unseen_bn=unseen, first_observed=first_obs, horizon_loss_fn=h_main_fn,
+    )
+    l_mh_025 = compute_multi_horizon_item_losses(
+        main_horizon_logits=mh_main_lg, unseen_horizon_logits=mh_un_lg, item_targets=mh_tgt, item_valid=mh_val,
+        allowed_bn=allowed, unseen_bn=unseen, first_observed=first_obs, horizon_loss_fn=h_main_fn,
+        unseen_horizon_loss_fn=h_un_fn,
+    )
+    assert torch.isfinite(l_mh_025) and float(l_mh_025) != pytest.approx(float(l_mh_same), rel=1e-3)
+
+
+def test_repeat_rich_44_cust14_causality_and_end_to_end_smoke(tmp_path: Path):
+    """Verify cand_44 + CUST_14 exact causality, Option A col-43 exclusion, and strict=True train+eval roundtrip."""
+    from recommender.experiments.v2_full.replenishment_timing import (
+        CAND_44_REPEAT_RICH_FEATURE_NAMES,
+        CUST_14_REPLENISHMENT_MLP_INDICES,
+        NUM_CAND_44_FEATURES,
+        NUM_CUST_14_TIMING_FEATURES,
+        assemble_cand_44_repeat_rich,
+        compute_repeat_rich_arrays,
+        compute_train_only_replenishment_priors,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        evaluate_existing_checkpoint_on_neg_dates,
+        train_and_eval_negative_dates,
+    )
+
+    # 1. Exact causal formula check: 12 orders for C1 (P0 bought only in first 2 orders -> last10_share = 0.0;
+    #    P1 bought in 5 of the last 10 orders -> last10_share = 0.5; same-day buy on q_day MUST NOT leak!)
+    catalogue = pd.DataFrame(
+        {
+            "product_id": ["P0", "P1"],
+            "product_name": ["Oil A 20L", "Oil B 20L"],
+            "base_name": ["oil a", "oil b"],
+            "product_category": ["CAT1", "CAT1"],
+            "item_type": ["ТОВАР", "ТОВАР"],
+            "is_blocked": [False, False],
+        }
+    )
+    rows = []
+    base_ts = pd.Timestamp("2025-06-01")
+    for k in range(12):
+        dt = base_ts + pd.Timedelta(days=10 * k)
+        if k < 2:
+            rows.append({"customer_id": "C1", "purchase_date": dt, "product_id": "P0", "quantity": 1.0})
+        else:
+            pid = "P1" if (k % 2 == 0) else "P0_UNUSED"
+            if pid == "P1":
+                rows.append({"customer_id": "C1", "purchase_date": dt, "product_id": "P1", "quantity": 1.0})
+            else:
+                # Customer still placed an order (counting toward last 10 orders) without P0 or P1
+                rows.append({"customer_id": "C1", "purchase_date": dt, "product_id": "P_OTHER", "quantity": 1.0})
+    q_ts = base_ts + pd.Timedelta(days=120)  # 10 days after 12th order (k=11 at day 110)
+    # Same-day purchase of P0 on q_ts MUST NOT leak into strictly < q_day features!
+    rows.append({"customer_id": "C1", "purchase_date": q_ts, "product_id": "P0", "quantity": 9.0})
+    dev_df = pd.DataFrame(rows)
+    univ = build_base_name_universe(["P0", "P1"], catalogue, dev_df, train_cutoff=TRAIN_CUTOFF_V2)
+    priors = compute_train_only_replenishment_priors(dev_df, univ, catalogue, train_cutoff=TRAIN_CUTOFF_V2)
+    q_day = int((q_ts - PURCHASE_DATE_ORIGIN).days)
+    splits = {
+        "val": {
+            "customer_ids": ["C1"],
+            "prediction_days": torch.tensor([q_day], dtype=torch.float32),
+            "allowed_bn": torch.ones((1, 2), dtype=torch.bool),
+        }
+    }
+    out_p = tmp_path / "rr_item.npy"
+    ce3_dict = compute_repeat_rich_arrays(
+        dev_purchases=dev_df, catalogue=catalogue, universe=univ, priors=priors,
+        splits=splits, item_out_paths={"val": out_p}, test_start=TEST_START_V2,
+    )
+    l10 = np.load(out_p)
+    assert l10.shape == (1, 2)
+    # P0 was only bought in orders 0, 1 (NOT in last 10 orders 2..11), and same-day P0 buy did NOT leak!
+    assert float(l10[0, 0]) == pytest.approx(0.0, abs=1e-4)
+    # P1 was bought in orders 2, 4, 6, 8, 10 -> 5 / 10 = 0.5
+    assert float(l10[0, 1]) == pytest.approx(0.5, abs=1e-3)
+    ce3 = ce3_dict["val"][0].numpy()
+    # Perfect 10-day regular customer: c_med=10, c_sigma=3.0 (min_std) -> regularity = 10 / 13
+    assert float(ce3[0]) == pytest.approx(10.0 / 13.0, rel=1e-3)
+    assert 0.0 < float(ce3[1]) <= 1.0  # max_item_cycle_peak
+    assert 0.0 < float(ce3[2]) <= 1.0  # log1p_sum_item_peak_norm
+
+    # Verify assemble_cand_44_repeat_rich preserves cols 5..41 verbatim (Option A never sees col 43)
+    c43 = np.random.default_rng(1).random((1, 2, 43)).astype(np.float32)
+    c44 = assemble_cand_44_repeat_rich(c43, l10)
+    assert c44.shape == (1, 2, 44)
+    assert CAND_44_REPEAT_RICH_FEATURE_NAMES[43] == "user_bn_last_10_ord_share"
+    assert np.allclose(c44[..., 5:42], c43[..., 5:42])
+    assert np.allclose(c44[..., 43], l10.astype(np.float32))
+
+    # 2. End-to-end 1-epoch train + strict=True checkpoint reload for cand_44 + CUST_14 + MH + optA025 + nor05
+    n_bn, n_tr_bn, seq_len = 12, 10, 8
+    tr_base = int((pd.Timestamp("2025-11-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=111
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=112
+    )
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=113
+    )
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=114
+    )
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    rr_cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "use_replenishment_timing_43": True,
+        "use_repeat_rich_44": True,
+        "num_candidate_features": NUM_CAND_44_FEATURES,
+        "num_customer_features": NUM_CUST_14_TIMING_FEATURES,
+        "num_pairwise_bias_features": NUM_CAND_44_FEATURES,
+        "cust_mlp_feature_indices": CUST_14_REPLENISHMENT_MLP_INDICES,
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": 4,
+        "num_cust_cycle_horizons": 0,
+    }
+
+    def _mk_mh(n_r: int):
+        indptr = torch.zeros((4, n_r + 1), dtype=torch.int64)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n_r):
+                if (r + h) % 3 == 0:
+                    lst.append((r + h) % n_tr_bn)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_r, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_r, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_r, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    mh_bundle = {"pos_train": _mk_mh(8), "neg_train": _mk_mh(8), "pos_val": _mk_mh(6), "neg_val": _mk_mh(6)}
+    out_dir = tmp_path / "rr44_out"
+    summary = train_and_eval_negative_dates(
+        run_name="rr44_smoke",
+        shared_meta=sh,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        noisy_or_date_weight=0.5,
+        opt_a_zero_unseen_bce_weight=0.25,
+        listwise_mode="rcr",
+        model_cfg=rr_cfg,
+        gap_priors=None,
+        out_dir=out_dir,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        dev=torch.device("cpu"),
+    )
+    assert summary["loss_config"]["opt_a_zero_unseen_bce_weight"] == pytest.approx(0.25)
+    assert summary["loss_config"]["noisy_or_date_weight"] == pytest.approx(0.5)
+    ev_rep = evaluate_existing_checkpoint_on_neg_dates(
+        out_dir / "best_calibrated.pt",
+        shared_meta=sh,
+        va_pos_meta=va_p,
+        neg_va_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        neg_va_cand38_mm=va_n_c38,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_bundle,
+        model_cfg=DEFAULT_NEG_DATES_MODEL_CFG,  # verify auto-detection from checkpoint weights alone!
+        gap_priors=None,
+        dev=torch.device("cpu"),
+        batch_size=8,
+    )
+    dims = ev_rep["inferred_feature_dims"]
+    assert dims["num_candidate_features"] == 44
+    assert dims["num_customer_features"] == 14
+    assert dims["num_cust_mlp_features"] == 10
+    assert dims["num_item_future_horizons"] == 4

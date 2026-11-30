@@ -419,3 +419,43 @@ def test_strip_training_aux_and_infer_arch_helpers() -> None:
     assert arch["num_item_future_horizons"] == 4
     assert arch["cust_mlp_feature_indices"] == CUST_11_REPLENISHMENT_MLP_INDICES
     assert isinstance(StandaloneWave2BE2ERanker, type)
+
+
+def test_standalone_live_demo_auto_detects_44d_14d_10mlp():
+    """Verify standalone live_demo_server auto-detects 44D/14D + 10 cust MLP features + 4 horizons strictly."""
+    from recommender.experiments.v2_full.live_demo_server import (
+        CUST_14_REPLENISHMENT_MLP_INDICES,
+        StandaloneWave2BE2ERanker,
+        _infer_standalone_arch,
+    )
+
+    state = {
+        "statistics_attention_weights": torch.zeros((4, 45, 5 + 14)),
+        "type_embedding.weight": torch.zeros((2, 32)),
+        "pos_embedding": torch.zeros((1, 8, 32)),
+        "memory_encoder.layers.0.linear1.weight": torch.zeros((64, 32)),
+        "mlp_blocks.0.0.weight": torch.zeros((64, 3 * 32 + 44 + 10)),
+        "mlp_blocks.1.0.weight": torch.zeros((32, 64)),
+        "item_horizon_head.weight": torch.zeros((4, 32)),
+    }
+    base = {
+        "product_attr_vocab_sizes": {"category": 2, "subcategory": 2, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2},
+        "num_cities": 4,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 12,
+        "d_model": 128,
+        "num_heads": 8,
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+    }
+    eff = _infer_standalone_arch(state, base)
+    assert eff["num_candidate_features"] == 44
+    assert eff["num_customer_features"] == 14
+    assert eff["num_item_future_horizons"] == 4
+    assert eff["cust_mlp_feature_indices"] == CUST_14_REPLENISHMENT_MLP_INDICES
+    mdl = StandaloneWave2BE2ERanker(eff)
+    assert mdl.num_candidate_features == 44
+    assert mdl.num_customer_features == 14
+    assert mdl.num_cust_mlp_features == 10
+    assert mdl.option_a_head.num_cust_mlp_features == 10
+    assert len(mdl.option_a_head.non_repeat_indices) == 37  # col 43 strictly excluded from Option A!
