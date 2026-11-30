@@ -360,6 +360,9 @@ def load_prepared_metadata(root=PREPARED_ROOT, *, train_cutoff=TRAIN_CUTOFF_V2, 
         candidates = np.load(split["cand_38_path"], mmap_mode="r")
         if candidates.shape != (n_rows, n_items, len(CANDIDATE_38_FEATURE_NAMES)) or candidates.dtype != np.float16:
             raise ValueError(f"{name} candidate array has the wrong shape or dtype.")
+        exp_sha = split.get("cand_38_sha256")
+        if exp_sha and file_digest(Path(split["cand_38_path"])) != exp_sha:
+            raise ValueError(f"{name} candidate array failed SHA-256 integrity check (expected {exp_sha}).")
         if split["tabular_features"].shape != (n_rows, len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)):
             raise ValueError(f"{name} customer features have the wrong shape.")
         splits.append(split)
@@ -377,10 +380,17 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
                 or pd.Timestamp(manifest["test_start"]) != TEST_START_V2):
             raise ValueError("Prepared manifest uses a different dataset or split policy.")
         for partition in ("train", "val"):
-            for artifact in (PREPARED_ROOT / "shared_meta.pt", PREPARED_ROOT / f"{partition}_meta.pt",
-                             Path(manifest["splits"][partition]["cand_38_memmap"])):
+            split_info = manifest["splits"][partition]
+            cand_p = Path(split_info["cand_38_memmap"])
+            for artifact in (PREPARED_ROOT / "shared_meta.pt", PREPARED_ROOT / f"{partition}_meta.pt", cand_p):
                 if not artifact.is_file():
                     raise FileNotFoundError(f"Incomplete prepared dataset, missing {artifact}")
+            exp_cand_sha = split_info.get("cand_38_sha256")
+            if exp_cand_sha and file_digest(cand_p) != exp_cand_sha:
+                raise ValueError(
+                    f"Corrupted or incomplete {partition} candidate memmap at {cand_p}: "
+                    f"SHA-256 mismatch (expected {exp_cand_sha}). Re-run with --force-features."
+                )
         print(f"[v2-prep] Prepared v2_full dataset already cached at {PREPARED_ROOT}", flush=True)
         return manifest
     copy_raw_sources()
@@ -467,135 +477,155 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
     )
     bn_static["attr_ids"] = representative_attr_ids(enrichment, product_ids, reps, allowed_train_pids)
 
+    from tempfile import TemporaryDirectory
+
     split_summaries: Dict[str, Any] = {}
-    for split in ("train", "val"):
-        rows = cases[split]
-        n_rows = len(rows)
-        cids, dates, first, targets, new, allowed, unseen, sku_targets, sku_allowed = zip(*rows, strict=True)
-        days = [(dt - PURCHASE_DATE_ORIGIN).days for dt in dates]
+    with TemporaryDirectory(dir=PREPARED_ROOT, prefix=".staging_v2_prep_") as stage_str:
+        stage_dir = Path(stage_str)
+        staged_moves: List[Tuple[Path, Path]] = []
+        for split in ("train", "val"):
+            rows = cases[split]
+            n_rows = len(rows)
+            cids, dates, first, targets, new, allowed, unseen, sku_targets, sku_allowed = zip(*rows, strict=True)
+            days = [(dt - PURCHASE_DATE_ORIGIN).days for dt in dates]
 
-        print(f"[v2-prep] Building {split} sequences ({n_rows:,} baskets)...", flush=True)
-        sequences = build_base_name_sequences(
-            dev_purchases,
-            cids,
-            days,
-            universe,
-            representatives,
-            vocabs["category_vocab"],
-            vocabs["subcategory_vocab"],
-            vocabs["business_line_vocab"],
-            frozen_v5_replay=False,
-            test_start=TEST_START_V2,
-        )
-        sequences["sequence"][..., 3:5] = 0.0
-
-        # Memory-mapped float16 candidate features (keeps peak RAM < 2.5 GB on 16 GB Apple Silicon!)
-        cand_mm_path = PREPARED_ROOT / f"{split}_cand_38.npy"
-        cand_mm = np.lib.format.open_memmap(
-            cand_mm_path,
-            mode="w+",
-            dtype=np.float16,
-            shape=(n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)),
-        )
-        cust_11 = np.empty((n_rows, len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)), dtype=np.float32)
-
-        t_feat = time.perf_counter()
-        for i, (cid, date) in enumerate(zip(cids, dates, strict=True)):
-            c38, cu11 = engine.build_split(cid, date)
-            cand_mm[i] = np.clip(c38, -65500.0, 65500.0).astype(np.float16)
-            cust_11[i] = cu11
-            if (i + 1) % 10000 == 0 or (i + 1) == n_rows:
-                cand_mm.flush()
-                print(
-                    f"[v2-prep] {split} features {i + 1:,}/{n_rows:,} ({time.perf_counter() - t_feat:.1f}s)",
-                    flush=True,
-                )
-        del cand_mm
-        cust_11 = np.nan_to_num(cust_11, nan=0.0, posinf=1.0, neginf=-1.0)
-
-        split_payload: Dict[str, Any] = {
-            "customer_ids": list(cids),
-            "prediction_days": torch.tensor(days, dtype=torch.float32),
-            "first_observed": torch.tensor(first, dtype=torch.bool),
-            "target_bn": torch.from_numpy(np.stack(targets)),
-            "new_target_bn": torch.from_numpy(np.stack(new)),
-            "allowed_bn": torch.from_numpy(np.stack(allowed)),
-            "unseen_bn": torch.from_numpy(np.stack(unseen)),
-            "cand_38_path": str(cand_mm_path),
-            "feature_names": CANDIDATE_38_FEATURE_NAMES,
-            "tabular_features": torch.from_numpy(cust_11),
-            "customer_feature_names": CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
-            "familiarity_bn": torch.cat(
-                [familiarity.batch_features(cids[i : i + 512], dates[i : i + 512]) for i in range(0, n_rows, 512)]
-            ),
-            "text_embedding": torch.from_numpy(
-                np.stack([company_texts.get(cid, np.zeros(1024, np.float32)) for cid in cids])
-            ),
-            **{
-                k: torch.tensor([profiles.get(cid, {}).get(k, 0) for cid in cids], dtype=torch.long)
-                for k in ("city_id", "region_id", "industry_id")
-            },
-            "sales_branch": torch.zeros(n_rows, dtype=torch.long),
-            **sequences,
-        }
-        validate_dated_split(
-            split_payload, split, train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2
-        )
-
-        if split == "train":
-            print("[v2-prep] Computing strictly leak-free 60-day auxiliary labels (< TRAIN_CUTOFF_V2)...", flush=True)
-            aux_60d_sku = build_strict_60d_aux_labels(
+            print(f"[v2-prep] Building {split} sequences ({n_rows:,} baskets)...", flush=True)
+            sequences = build_base_name_sequences(
                 dev_purchases,
                 cids,
                 days,
-                product_ids,
-                train_cutoff=TRAIN_CUTOFF_V2,
+                universe,
+                representatives,
+                vocabs["category_vocab"],
+                vocabs["subcategory_vocab"],
+                vocabs["business_line_vocab"],
+                frozen_v5_replay=False,
                 test_start=TEST_START_V2,
             )
-            split_payload["aux_60d_bn"] = _collapse_bool_matrix_to_bn(
-                aux_60d_sku, universe["bn_to_member_pid_indices"]
+            sequences["sequence"][..., 3:5] = 0.0
+
+            # Stage memory-mapped float16 candidate features inside temp dir so interrupted rebuilds
+            # NEVER overwrite or corrupt already-published arrays in place!
+            cand_mm_final = PREPARED_ROOT / f"{split}_cand_38.npy"
+            cand_mm_stage = stage_dir / f"{split}_cand_38.npy"
+            cand_mm = np.lib.format.open_memmap(
+                cand_mm_stage,
+                mode="w+",
+                dtype=np.float16,
+                shape=(n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)),
             )
-            split_payload["full_window"] = (
-                split_payload["prediction_days"] <= (TRAIN_CUTOFF_V2 - PURCHASE_DATE_ORIGIN).days - 60
-            )
-        else:
-            first_sales = dev_purchases.groupby(["customer_id", "product_id"]).purchase_date.min().unstack()
-            known_at = first_sales.reindex(index=cids, columns=product_ids).to_numpy(dtype="datetime64[D]")
-            target_np = np.stack(sku_targets)
-            split_payload["sku_val"] = {
-                "target": torch.from_numpy(target_np),
-                "allowed": torch.from_numpy(np.stack(sku_allowed)),
-                "new_target": torch.from_numpy(
-                    target_np & ~(known_at < np.asarray(dates, dtype="datetime64[D]")[:, None])
+            cust_11 = np.empty((n_rows, len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)), dtype=np.float32)
+
+            t_feat = time.perf_counter()
+            for i, (cid, date) in enumerate(zip(cids, dates, strict=True)):
+                c38, cu11 = engine.build_split(cid, date)
+                cand_mm[i] = np.clip(c38, -65500.0, 65500.0).astype(np.float16)
+                cust_11[i] = cu11
+                if (i + 1) % 10000 == 0 or (i + 1) == n_rows:
+                    cand_mm.flush()
+                    print(
+                        f"[v2-prep] {split} features {i + 1:,}/{n_rows:,} ({time.perf_counter() - t_feat:.1f}s)",
+                        flush=True,
+                    )
+            cand_mm.flush()
+            del cand_mm
+            cand_sha = file_digest(cand_mm_stage)
+            cust_11 = np.nan_to_num(cust_11, nan=0.0, posinf=1.0, neginf=-1.0)
+
+            split_payload: Dict[str, Any] = {
+                "customer_ids": list(cids),
+                "prediction_days": torch.tensor(days, dtype=torch.float32),
+                "first_observed": torch.tensor(first, dtype=torch.bool),
+                "target_bn": torch.from_numpy(np.stack(targets)),
+                "new_target_bn": torch.from_numpy(np.stack(new)),
+                "allowed_bn": torch.from_numpy(np.stack(allowed)),
+                "unseen_bn": torch.from_numpy(np.stack(unseen)),
+                "cand_38_path": str(cand_mm_final),
+                "cand_38_sha256": cand_sha,
+                "feature_names": CANDIDATE_38_FEATURE_NAMES,
+                "tabular_features": torch.from_numpy(cust_11),
+                "customer_feature_names": CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
+                "familiarity_bn": torch.cat(
+                    [familiarity.batch_features(cids[i : i + 512], dates[i : i + 512]) for i in range(0, n_rows, 512)]
                 ),
+                "text_embedding": torch.from_numpy(
+                    np.stack([company_texts.get(cid, np.zeros(1024, np.float32)) for cid in cids])
+                ),
+                **{
+                    k: torch.tensor([profiles.get(cid, {}).get(k, 0) for cid in cids], dtype=torch.long)
+                    for k in ("city_id", "region_id", "industry_id")
+                },
+                "sales_branch": torch.zeros(n_rows, dtype=torch.long),
+                **sequences,
+            }
+            validate_dated_split(
+                split_payload, split, train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2
+            )
+
+            if split == "train":
+                print("[v2-prep] Computing strictly leak-free 60-day auxiliary labels (< TRAIN_CUTOFF_V2)...", flush=True)
+                aux_60d_sku = build_strict_60d_aux_labels(
+                    dev_purchases,
+                    cids,
+                    days,
+                    product_ids,
+                    train_cutoff=TRAIN_CUTOFF_V2,
+                    test_start=TEST_START_V2,
+                )
+                split_payload["aux_60d_bn"] = _collapse_bool_matrix_to_bn(
+                    aux_60d_sku, universe["bn_to_member_pid_indices"]
+                )
+                split_payload["full_window"] = (
+                    split_payload["prediction_days"] <= (TRAIN_CUTOFF_V2 - PURCHASE_DATE_ORIGIN).days - 60
+                )
+            else:
+                first_sales = dev_purchases.groupby(["customer_id", "product_id"]).purchase_date.min().unstack()
+                known_at = first_sales.reindex(index=cids, columns=product_ids).to_numpy(dtype="datetime64[D]")
+                target_np = np.stack(sku_targets)
+                split_payload["sku_val"] = {
+                    "target": torch.from_numpy(target_np),
+                    "allowed": torch.from_numpy(np.stack(sku_allowed)),
+                    "new_target": torch.from_numpy(
+                        target_np & ~(known_at < np.asarray(dates, dtype="datetime64[D]")[:, None])
+                    ),
+                }
+
+            meta_stage = stage_dir / f"{split}_meta.pt"
+            atomic_torch_save(split_payload, meta_stage)
+            staged_moves.append((cand_mm_stage, cand_mm_final))
+            staged_moves.append((meta_stage, PREPARED_ROOT / f"{split}_meta.pt"))
+            split_summaries[split] = {
+                "baskets": n_rows,
+                "first_observed_baskets": int(split_payload["first_observed"].sum().item()),
+                "returning_baskets": int((~split_payload["first_observed"]).sum().item()),
+                "total_bn_targets": int(split_payload["target_bn"].sum().item()),
+                "new_bn_targets": int(split_payload["new_target_bn"].sum().item()),
+                "cand_38_memmap": str(cand_mm_final),
+                "cand_38_sha256": cand_sha,
+                "cand_38_shape": [n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)],
             }
 
-        atomic_torch_save(split_payload, PREPARED_ROOT / f"{split}_meta.pt")
-        split_summaries[split] = {
-            "baskets": n_rows,
-            "first_observed_baskets": int(split_payload["first_observed"].sum().item()),
-            "returning_baskets": int((~split_payload["first_observed"]).sum().item()),
-            "total_bn_targets": int(split_payload["target_bn"].sum().item()),
-            "new_bn_targets": int(split_payload["new_target_bn"].sum().item()),
-            "cand_38_memmap": str(cand_mm_path),
-            "cand_38_shape": [n_rows, n_bn, len(CANDIDATE_38_FEATURE_NAMES)],
+        shared_meta = {
+            "universe": universe,
+            "product_ids": product_ids,
+            "reps": reps,
+            "vocabs": vocabs,
+            "enrichment": enrichment,
+            "prod_inputs": {
+                "text_embedding": bn_static["text_pack_free"].float(),
+                "demand_features": bn_static["full_specs_multihot"].float(),
+                "attr_ids": bn_static["attr_ids"],
+            },
+            "train_cutoff": str(TRAIN_CUTOFF_V2),
+            "test_start": str(TEST_START_V2),
         }
+        shared_stage = stage_dir / "shared_meta.pt"
+        atomic_torch_save(shared_meta, shared_stage)
+        staged_moves.append((shared_stage, PREPARED_ROOT / "shared_meta.pt"))
 
-    shared_meta = {
-        "universe": universe,
-        "product_ids": product_ids,
-        "reps": reps,
-        "vocabs": vocabs,
-        "enrichment": enrichment,
-        "prod_inputs": {
-            "text_embedding": bn_static["text_pack_free"].float(),
-            "demand_features": bn_static["full_specs_multihot"].float(),
-            "attr_ids": bn_static["attr_ids"],
-        },
-        "train_cutoff": str(TRAIN_CUTOFF_V2),
-        "test_start": str(TEST_START_V2),
-    }
-    atomic_torch_save(shared_meta, PREPARED_ROOT / "shared_meta.pt")
+        # Publish all completed artifacts atomically ONLY after every split has succeeded
+        for src_p, dst_p in staged_moves:
+            src_p.replace(dst_p)
 
     manifest = {
         "dataset": "v2_full",

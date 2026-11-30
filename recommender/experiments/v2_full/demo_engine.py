@@ -128,7 +128,7 @@ def _wait_indicator(
 
 
 def _cumulative_from_disjoint(disjoint: Mapping[str, Optional[float]]) -> Dict[str, Optional[float]]:
-    """Compute exact cumulative 'within H days' probabilities from disjoint span probabilities."""
+    """Estimate cumulative 'within H days' probabilities from marginal disjoint-window probs (independence approx: 1 - prod(1 - p_h))."""
     p1 = disjoint.get("1d")
     if p1 is None:
         return {"1d": None, "7d": None, "16d": None, "30d": None, "60d": None}
@@ -593,11 +593,23 @@ class V2FullLiveDemoEngine:
                 for b, rows in per_bn.items()
             }
 
-        # Latest validation case index per customer (for BGE-M3 text embedding, rolling market/CF base, financial ratios)
+        # Chronologically indexed validation cases globally & per customer for strictly `<= query_day` live lookups
+        val_order = np.argsort(self.pred_days_np, kind="stable")
+        self._sorted_val_days = self.pred_days_np[val_order]
+        self._sorted_val_idx = val_order.astype(np.int64)
+        cust_val_pairs: Dict[str, List[Tuple[int, int]]] = {}
         self._cust_latest_val_idx: Dict[str, int] = {}
         for i, cid in enumerate(self.customer_ids):
+            d_v = int(self.pred_days_np[i])
+            cust_val_pairs.setdefault(cid, []).append((d_v, i))
             self._cust_latest_val_idx[cid] = i
-        self._latest_val_idx = max(0, self.n_cases - 1)
+        self._cust_val_days: Dict[str, np.ndarray] = {}
+        self._cust_val_idx: Dict[str, np.ndarray] = {}
+        for cid, pairs in cust_val_pairs.items():
+            pairs.sort(key=lambda t: (t[0], t[1]))
+            self._cust_val_days[cid] = np.asarray([t[0] for t in pairs], dtype=np.int64)
+            self._cust_val_idx[cid] = np.asarray([t[1] for t in pairs], dtype=np.int64)
+        self._latest_val_idx = int(self._sorted_val_idx[-1]) if len(self._sorted_val_idx) > 0 else 0
         self._max_dev_date = pd.Timestamp(self.dev_purchases["purchase_date"].max()).normalize()
 
         # Searchable company directory across ALL known companies
@@ -849,22 +861,49 @@ class V2FullLiveDemoEngine:
 
         with self.lock:
             t_feat0 = time.perf_counter()
-            base_idx = self._cust_latest_val_idx.get(cid, self._latest_val_idx)
-            in_val = cid in self._cust_latest_val_idx
+            # Strictly date-matched snapshots (`pred_day <= query_day`) so historical requests NEVER read future market/financial/eligibility data
+            g_pos = int(np.searchsorted(self._sorted_val_days, query_day, side="right")) - 1
+            has_global_snap = g_pos >= 0
+            global_idx = int(self._sorted_val_idx[g_pos]) if has_global_snap else -1
 
-            # Start from latest available market/CF baseline & refresh ALL customer-specific & timing features live as of `as_of_ts`
-            cand_42 = assemble_cand_42(self.val_cand38_mm[base_idx], self.val_extra5_mm[base_idx]).copy()
-            if not in_val:
-                # Preserve only global product-level columns for customers absent from val_meta
-                global_keep = {8, 18, 19, 20, 21, 22, 23}
+            c_days = self._cust_val_days.get(cid)
+            c_pos = int(np.searchsorted(c_days, query_day, side="right")) - 1 if c_days is not None else -1
+            in_val_at_date = c_pos >= 0
+            cust_base_idx = int(self._cust_val_idx[cid][c_pos]) if in_val_at_date else -1
+            static_val_idx = self._cust_latest_val_idx.get(cid, -1)
+
+            global_keep = {8, 18, 19, 20, 21, 22, 23}
+            if in_val_at_date:
+                cand_42 = assemble_cand_42(self.val_cand38_mm[cust_base_idx], self.val_extra5_mm[cust_base_idx]).copy()
+                if has_global_snap and global_idx != cust_base_idx:
+                    # Refresh global market cols from the date-matched global snapshot (<= query_day)
+                    g_cand = assemble_cand_42(self.val_cand38_mm[global_idx], self.val_extra5_mm[global_idx])
+                    for col_i in global_keep:
+                        cand_42[:, col_i] = g_cand[:, col_i]
+            elif has_global_snap:
+                cand_42 = assemble_cand_42(self.val_cand38_mm[global_idx], self.val_extra5_mm[global_idx]).copy()
                 for col_i in range(NUM_CAND_42_FEATURES):
                     if col_i not in global_keep:
                         cand_42[:, col_i] = 0.0
+            else:
+                cand_42 = np.zeros((self.n_bn, NUM_CAND_42_FEATURES), dtype=np.float32)
             cand_42[:, 0:5] = 0.0
             cand_42[:, 3] = 1.0  # default recency = 1.0 when never bought
 
-            allowed_row = self.allowed_np[self._latest_val_idx].copy()
-            sku_allowed_row = self.sku_allowed_np[self._latest_val_idx].copy()
+            if has_global_snap:
+                allowed_row = self.allowed_np[global_idx].copy()
+                sku_allowed_row = self.sku_allowed_np[global_idx].copy()
+            else:
+                # Pre-validation date: derive strictly causal eligibility (< as_of_ts) from observed prior sales
+                dt_64 = np.datetime64(as_of_ts, "ns")
+                sku_allowed_row = np.zeros(len(self.product_ids), dtype=bool)
+                for p_i, s_dates in self._sku_sale_dates.items():
+                    if int(s_dates.searchsorted(dt_64, side="left")) > 0:
+                        sku_allowed_row[p_i] = True
+                allowed_row = np.zeros(self.n_bn, dtype=bool)
+                for bn_i, member_pidxs in enumerate(self.universe["bn_to_member_pid_indices"]):
+                    if any(sku_allowed_row[int(pi)] for pi in member_pidxs):
+                        allowed_row[bn_i] = True
 
             # Recompute live repeat stats & replenishment timing strictly < query_day
             cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits = self._compute_live_timing_for_query(
@@ -896,10 +935,11 @@ class V2FullLiveDemoEngine:
                 if cnt >= 2:
                     cand_42[bn_i, 4] = min(1.0, (float(delta_d) / max(1.0, med_g)) / 5.0)
 
-            # Live CUST_7 (refreshing customer_age, 30d/90d activity as of query_day; keeping financial ratios from latest snapshot)
-            cust_11_base = self.val_meta["tabular_features"][base_idx].float().numpy().copy()
-            if not in_val:
-                cust_11_base[:] = 0.0
+            # Live CUST_7 (refreshing customer_age, 30d/90d activity as of query_day; financial ratios strictly <= query_day)
+            if in_val_at_date:
+                cust_11_base = self.val_meta["tabular_features"][cust_base_idx].float().numpy().copy()
+            else:
+                cust_11_base = np.zeros(len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES), dtype=np.float32)
             cust_7 = cust_11_base[[0, 2, 3, 4, 5, 6, 8]].astype(np.float32, copy=True)
             odays_all = self._cust_order_days.get(cid)
             if odays_all is not None:
@@ -925,11 +965,11 @@ class V2FullLiveDemoEngine:
             seq_d = self._build_live_sequence(cid, query_day, seq_len=self.ranker.max_seq_len)
 
             comp = self.company_map.get(cid, {})
-            if in_val:
-                text_t = self.val_meta["text_embedding"][base_idx : base_idx + 1].float().to(self.dev)
-                city_t = self.val_meta["city_id"][base_idx : base_idx + 1].long().to(self.dev)
-                reg_t = self.val_meta["region_id"][base_idx : base_idx + 1].long().to(self.dev)
-                ind_t = self.val_meta["industry_id"][base_idx : base_idx + 1].long().to(self.dev)
+            if static_val_idx >= 0:
+                text_t = self.val_meta["text_embedding"][static_val_idx : static_val_idx + 1].float().to(self.dev)
+                city_t = self.val_meta["city_id"][static_val_idx : static_val_idx + 1].long().to(self.dev)
+                reg_t = self.val_meta["region_id"][static_val_idx : static_val_idx + 1].long().to(self.dev)
+                ind_t = self.val_meta["industry_id"][static_val_idx : static_val_idx + 1].long().to(self.dev)
             else:
                 text_t = torch.zeros((1, 1024), dtype=torch.float32, device=self.dev)
                 city_t = torch.tensor([self.vocabs["city_vocab"].get(str(comp.get("city", "")), 0)], dtype=torch.long, device=self.dev)
@@ -1134,6 +1174,7 @@ class V2FullLiveDemoEngine:
                     "wait": cust_wait,
                     "probs_disjoint": readiness_disjoint,
                     "probs_cumulative": readiness_cum,
+                    "cumulative_method": "independent_window_approximation",
                     "smooth_no_weekday_cliffs": True,
                 },
                 "customer": {

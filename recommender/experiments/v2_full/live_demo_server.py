@@ -25,6 +25,7 @@ from bisect import bisect_left
 from collections import Counter
 from datetime import date as dt_date, timedelta
 import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -229,7 +230,16 @@ def _wait_indicator_uk(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _cumulative_from_disjoint(disjoint: Mapping[str, Optional[float]]) -> Dict[str, Optional[float]]:
+    """Estimate cumulative 'within H days' probabilities via independence approximation: 1 - prod(1 - p_h)."""
     p1 = disjoint.get("1d")
     if p1 is None:
         return {"1d": None, "7d": None, "16d": None, "30d": None, "60d": None}
@@ -657,6 +667,18 @@ class LiveTestInferenceEngine:
         self.n_skus = int(self.meta["num_skus"])
         self.cal_a = float(self.meta["calibration"]["a"])
         self.cal_b = float(self.meta["calibration"]["b"])
+        self.checkpoint_sha256 = _sha256_file(self.checkpoint_path)
+        expected_ckpt_sha = self.meta.get("checkpoint_sha256")
+        self.bundle_checkpoint_match = (expected_ckpt_sha is None) or (str(expected_ckpt_sha) == self.checkpoint_sha256)
+        if not self.bundle_checkpoint_match:
+            print(
+                f"[live-demo] WARNING: Checkpoint SHA-256 ({self.checkpoint_sha256[:12]}...) does not match "
+                f"bundle calibration checkpoint ({str(expected_ckpt_sha)[:12]}...); disabling bundle affine "
+                "calibration (using identity a=1.0, b=0.0).",
+                flush=True,
+            )
+            self.cal_a = 1.0
+            self.cal_b = 0.0
 
         # Auto-detect checkpoint generation (42D/7D legacy vs 43D/11D+7MLP vs 44D/14D+10MLP vs +4 future item horizons)
         ck = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
@@ -727,11 +749,23 @@ class LiveTestInferenceEngine:
         self._max_data_date_str = (PURCHASE_ORIGIN + timedelta(days=self._max_data_day)).isoformat()
 
         cids = p["customer_ids"]
+        case_order = np.argsort(pred_days, kind="stable")
+        self._sorted_case_days = pred_days[case_order]
+        self._sorted_case_idx = case_order.astype(np.int64)
+        cust_case_pairs: Dict[str, List[Tuple[int, int]]] = {}
         self._cust_latest_case_idx: Dict[str, int] = {}
         for i, cid in enumerate(cids):
+            d_v = int(pred_days[i])
+            cust_case_pairs.setdefault(cid, []).append((d_v, i))
             prev = self._cust_latest_case_idx.get(cid)
-            if prev is None or pred_days[i] >= pred_days[prev]:
+            if prev is None or d_v >= int(pred_days[prev]):
                 self._cust_latest_case_idx[cid] = i
+        self._cust_case_days: Dict[str, np.ndarray] = {}
+        self._cust_case_idx: Dict[str, np.ndarray] = {}
+        for cid, pairs in cust_case_pairs.items():
+            pairs.sort(key=lambda t: (t[0], t[1]))
+            self._cust_case_days[cid] = np.asarray([t[0] for t in pairs], dtype=np.int64)
+            self._cust_case_idx[cid] = np.asarray([t[1] for t in pairs], dtype=np.int64)
 
         # Compute company directory counts and STRICTLY pre-query causal gap priors:
         # 1. Prefer frozen train-only `gap_priors` stored inside the checkpoint (zero future leakage).
@@ -1144,20 +1178,48 @@ class LiveTestInferenceEngine:
         with self.lock:
             p = self.payload
             t_f0 = time.perf_counter()
-            in_cases = cid in self._cust_latest_case_idx
-            base_idx = self._cust_latest_case_idx.get(cid, self._latest_case_idx)
+            # Strictly date-matched snapshots (`pred_day <= query_day`) so historical requests NEVER read future market/financial/eligibility data
+            g_pos = int(np.searchsorted(self._sorted_case_days, query_day, side="right")) - 1
+            has_global_snap = g_pos >= 0
+            global_idx = int(self._sorted_case_idx[g_pos]) if has_global_snap else -1
 
-            cand_42_np = np.asarray(self.cand42_source[base_idx], dtype=np.float32).copy()
-            if not in_cases:
-                global_keep = {8, 18, 19, 20, 21, 22, 23}
+            c_days = self._cust_case_days.get(cid)
+            c_pos = int(np.searchsorted(c_days, query_day, side="right")) - 1 if c_days is not None else -1
+            in_cases_at_date = c_pos >= 0
+            cust_base_idx = int(self._cust_case_idx[cid][c_pos]) if in_cases_at_date else -1
+            static_case_idx = self._cust_latest_case_idx.get(cid, -1)
+
+            global_keep = {8, 18, 19, 20, 21, 22, 23}
+            if in_cases_at_date:
+                cand_42_np = np.asarray(self.cand42_source[cust_base_idx], dtype=np.float32).copy()
+                if has_global_snap and global_idx != cust_base_idx:
+                    g_cand = np.asarray(self.cand42_source[global_idx], dtype=np.float32)
+                    for col_i in global_keep:
+                        cand_42_np[:, col_i] = g_cand[:, col_i]
+            elif has_global_snap:
+                cand_42_np = np.asarray(self.cand42_source[global_idx], dtype=np.float32).copy()
                 for col_i in range(42):
                     if col_i not in global_keep:
                         cand_42_np[:, col_i] = 0.0
+            else:
+                cand_42_np = np.zeros((self.n_bn, 42), dtype=np.float32)
             cand_42_np[:, 0:5] = 0.0
             cand_42_np[:, 3] = 1.0
 
-            allowed = self._unpack_bool(p["allowed_bn_packed"][self._latest_case_idx], self.n_bn)
-            sku_allowed = self._unpack_bool(p["sku_allowed_packed"][self._latest_case_idx], self.n_skus)
+            if has_global_snap:
+                allowed = self._unpack_bool(p["allowed_bn_packed"][global_idx], self.n_bn)
+                sku_allowed = self._unpack_bool(p["sku_allowed_packed"][global_idx], self.n_skus)
+            else:
+                # Pre-case date: derive strictly causal eligibility (< query_day) from sku_sale_days
+                sale_days = p["sku_sale_days"]
+                sku_allowed = np.zeros(self.n_skus, dtype=bool)
+                for s_i, s_arr in sale_days.items():
+                    if int(s_arr.searchsorted(query_day, side="left")) > 0:
+                        sku_allowed[int(s_i)] = True
+                allowed = np.zeros(self.n_bn, dtype=bool)
+                for bn_i, s_idxs in enumerate(p["bn_to_sku_idxs"]):
+                    if any(sku_allowed[int(si)] for si in s_idxs):
+                        allowed[bn_i] = True
 
             cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits, bn_live, uniq_d = (
                 self._compute_timing_and_waits(cid, query_day, allowed=allowed)
@@ -1175,7 +1237,7 @@ class LiveTestInferenceEngine:
                 if cnt >= 2:
                     cand_42_np[bi, 4] = min(1.0, (float(delta_d) / max(1.0, med_g)) / 5.0)
 
-            cust_7_np = p["cust_7"][base_idx].float().numpy().copy() if in_cases else np.zeros(7, dtype=np.float32)
+            cust_7_np = p["cust_7"][cust_base_idx].float().numpy().copy() if in_cases_at_date else np.zeros(7, dtype=np.float32)
             if len(uniq_d) > 0:
                 age_d = max(0, query_day - int(uniq_d[-1]))
                 n30 = int((uniq_d >= (query_day - 30)).sum())
@@ -1193,12 +1255,12 @@ class LiveTestInferenceEngine:
             )
             seq, att_mask, seq_pids, seq_dates = self._build_live_sequence(cid, query_day, self.model.max_seq_len)
 
-            if in_cases:
-                t_idx = int(p["cust_text_idx"][base_idx].item())
+            if static_case_idx >= 0:
+                t_idx = int(p["cust_text_idx"][static_case_idx].item())
                 text_emb = p["cust_text_table"][t_idx : t_idx + 1].float()
-                city_id = p["city_id"][base_idx : base_idx + 1].long()
-                region_id = p["region_id"][base_idx : base_idx + 1].long()
-                industry_id = p["industry_id"][base_idx : base_idx + 1].long()
+                city_id = p["city_id"][static_case_idx : static_case_idx + 1].long()
+                region_id = p["region_id"][static_case_idx : static_case_idx + 1].long()
+                industry_id = p["industry_id"][static_case_idx : static_case_idx + 1].long()
             else:
                 text_emb = torch.zeros((1, 1024), dtype=torch.float32)
                 city_id = torch.zeros((1,), dtype=torch.long)
@@ -1338,7 +1400,7 @@ class LiveTestInferenceEngine:
                         )
 
             comp = p["companies"].get(cid, {"nm": cid, "ct": "—", "rg": "—", "ind": "—", "desc": "—"})
-            fin = p["cust_fin"][base_idx] if in_cases else torch.zeros(3)
+            fin = p["cust_fin"][cust_base_idx] if in_cases_at_date else torch.zeros(3)
             return {
                 "customer_id": cid,
                 "as_of_date": as_of_dt.isoformat(),
@@ -1358,6 +1420,7 @@ class LiveTestInferenceEngine:
                     "wait": cust_wait,
                     "probs_disjoint": readiness_disjoint,
                     "probs_cumulative": readiness_cum,
+                    "cumulative_method": "independent_window_approximation",
                     "smooth_no_weekday_cliffs": True,
                 },
                 "customer": {
@@ -1654,6 +1717,7 @@ class LiveTestInferenceEngine:
                     "wait": cust_wait,
                     "probs_disjoint": readiness_disjoint,
                     "probs_cumulative": readiness_cum,
+                    "cumulative_method": "independent_window_approximation",
                     "smooth_no_weekday_cliffs": True,
                 },
                 "metrics": {

@@ -598,3 +598,120 @@ def test_standalone_live_demo_causal_priors_and_43d8d_warmup(tmp_path: Path):
     torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_43_8).state_dict()}, ckpt_43_8)
     eng_43_8 = LiveTestInferenceEngine(checkpoint_path=ckpt_43_8, bundle_path=b_no_fut)
     assert eng_43_8.num_candidate_features == 43 and eng_43_8.num_customer_features == 8
+
+
+def test_standalone_live_demo_date_matched_and_bundle_sha_guard(tmp_path: Path):
+    """Regression test for P1 past-dated live_infer leakage & P2 mismatched bundle checkpoint SHA calibration guard."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import (
+        LiveTestInferenceEngine,
+        StandaloneWave2BE2ERanker,
+    )
+
+    n_bn, n_skus, seq_len = 4, 4, 4
+    arch_42 = {
+        "product_attr_vocab_sizes": {
+            "category": 2, "subcategory": 2, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2,
+        },
+        "num_cities": 4,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 8,
+        "d_model": 16,
+        "num_heads": 2,
+        "memory_layers": 1,
+        "memory_ffn_dim": 32,
+        "max_seq_len": seq_len,
+        "mlp_widths": (32, 16),
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+        "pure_v_query": True,
+        "num_candidate_features": 42,
+        "num_customer_features": 7,
+        "num_pairwise_bias_features": 42,
+    }
+    ckpt = tmp_path / "ckpt_42.pt"
+    torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_42).state_dict()}, ckpt)
+
+    # Case 0 at day 130 (2020-05-10): bn 3 is INELIGIBLE (allowed=[1,1,1,0]), fin=[10, 5, 0]
+    # Case 1 at day 200 (2020-07-19): bn 3 is ELIGIBLE (allowed=[1,1,1,1]), fin=[90, 45, 50]
+    allowed_mat = np.packbits(np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.uint8), axis=1)
+    unseen_mat = np.packbits(np.array([[0, 1, 1, 1], [0, 1, 1, 1]], dtype=np.uint8), axis=1)
+    sku_allowed_mat = np.packbits(np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.uint8), axis=1)
+    cand42 = np.zeros((2, n_bn, 42), dtype=np.float16)
+    cand42[0, :, 8] = 0.2
+    cand42[1, :, 8] = 0.9
+
+    payload = {
+        "meta": {
+            "num_cases": 2,
+            "num_formulations": n_bn,
+            "num_skus": n_skus,
+            "calibration": {"a": 2.5, "b": -1.5},
+            "checkpoint_sha256": "0" * 64,  # deliberately mismatched SHA!
+        },
+        "arch": arch_42,
+        "prod_inputs": {
+            "text_embedding": torch.zeros((n_bn, 1024), dtype=torch.float32),
+            "demand_features": torch.zeros((n_bn, 8), dtype=torch.float32),
+            "attr_ids": {k: torch.zeros((n_bn,), dtype=torch.long) for k in arch_42["product_attr_vocab_sizes"]},
+        },
+        "flags": {
+            "trained_c": np.array([True, True]),
+            "trained_p": np.array([True, True]),
+            "trained_cp": np.array([True, True]),
+            "first_observed": np.array([False, False]),
+            "has_new_ret": np.array([False, False]),
+        },
+        "bn_meta": [{"nm": f"bn{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+        "sku_labels": [f"SKU{i}" for i in range(n_skus)],
+        "sku_cont": ["20L"] * n_skus,
+        "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+        "sku_sale_days": {i: np.array([10 if i < 3 else 180], dtype=np.int64) for i in range(n_skus)},
+        "companies": {"C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""}},
+        "customer_ids": ["C1", "C1"],
+        "dates_str": ["2020-05-10", "2020-07-19"],
+        "prediction_days": torch.tensor([130, 200], dtype=torch.float32),
+        "target_bn_lists": [[0], [0]],
+        "new_target_bn_lists": [[], []],
+        "sku_target_lists": [[0], [0]],
+        "unmodeled_targets": [[], []],
+        "allowed_bn_packed": allowed_mat,
+        "unseen_bn_packed": unseen_mat,
+        "sku_allowed_packed": sku_allowed_mat,
+        "cust_text_idx": torch.tensor([0, 0], dtype=torch.long),
+        "cust_text_table": torch.zeros((1, 1024), dtype=torch.float32),
+        "city_id": torch.tensor([1, 1], dtype=torch.long),
+        "region_id": torch.tensor([1, 1], dtype=torch.long),
+        "industry_id": torch.tensor([1, 1], dtype=torch.long),
+        "cust_7": torch.tensor([[0, 0, 0, 0.1, 0.05, 0.0, 0], [0, 0, 0, 0.9, 0.45, 0.5, 0]], dtype=torch.float32),
+        "sequence": torch.zeros((2, seq_len, 9), dtype=torch.float32),
+        "attention_mask": torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.long),
+        "seq_product_ids": torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.long),
+        "seq_purchase_dates": torch.tensor([[100.0 / 365.25, 0, 0, 0], [100.0 / 365.25, 0, 0, 0]], dtype=torch.float32),
+        "cand_42_embedded": torch.from_numpy(cand42),
+        "cust_bn_hist": {"C1": (np.array([100], dtype=np.int64), np.array([0], dtype=np.int64), np.array([1.0], dtype=np.float32))},
+        "cust_sku_hist": {"C1": (np.array([100], dtype=np.int64), np.array([0], dtype=np.int64))},
+        "cust_fin": torch.tensor([[10, 5, 0], [90, 45, 50]], dtype=torch.int32),
+        "cust_stats": torch.zeros((2, 4), dtype=torch.int32),
+    }
+    bundle_p = tmp_path / "bundle_dated.pt.gz"
+    with gzip.open(bundle_p, "wb") as gz:
+        torch.save(payload, gz)
+
+    eng = LiveTestInferenceEngine(checkpoint_path=ckpt, bundle_path=bundle_p)
+    # P2: mismatched SHA disables bundle affine calibration instead of applying another model's (a=2.5, b=-1.5)
+    assert eng.bundle_checkpoint_match is False
+    assert eng.cal_a == pytest.approx(1.0) and eng.cal_b == pytest.approx(0.0)
+
+    # P1: historical live_infer on day 130 (2020-05-10) must NOT score bn 3 and must NOT use day 200 financial ratios!
+    res_early = eng.live_infer("C1", as_of_date="2020-05-10", top_k=10)
+    assert res_early["el"] == 3
+    assert all(row["bn"] != "bn3" for row in res_early["preds"])
+    assert res_early["customer"]["prep"] == 10
+    assert res_early["customer_readiness"]["cumulative_method"] == "independent_window_approximation"
+
+    # Pre-case date (2020-04-10, day 100): bn 3 still ineligible via causal sku_sale_days (< 100), fin zeroed
+    res_pre = eng.live_infer("C1", as_of_date="2020-04-10", top_k=10)
+    assert res_pre["el"] == 3
+    assert res_pre["customer"]["prep"] == 0

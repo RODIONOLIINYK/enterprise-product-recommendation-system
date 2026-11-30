@@ -2018,7 +2018,7 @@ def main() -> None:
         "--init-output-bias",
         type=float,
         default=-6.0,
-        help="Initial bias for next-day Main and Option A output heads (default: -6.0 -> p0 ~ 0.25%).",
+        help="Initial bias for next-day Main and Option A output heads (default: -6.0 -> p0 ~ 0.25%%).",
     )
     parser.add_argument("--no-init-output-bias", action="store_true")
     parser.add_argument(

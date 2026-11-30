@@ -2514,6 +2514,7 @@ def test_repeat_rich_cache_builder_import_priors_identity_and_unmapped_order_par
     eng.dev_purchases = dev_df.copy()
     eng.company_map = {}
     eng.customer_ids = ["C1", "C2"]
+    eng.pred_days_np = np.array([q_day, q_day], dtype=np.int64)
     eng.n_cases = 2
     eng.n_bn = 2
     eng._fb_cust_med = 15.0
@@ -2523,3 +2524,66 @@ def test_repeat_rich_cache_builder_import_priors_identity_and_unmapped_order_par
     eng._init_live_inference_indices()
     _, _, _, demo_l10, _, _ = eng._compute_live_timing_for_query("C2", q_day, q_ts, allowed_row=np.ones(2, dtype=bool))
     assert float(demo_l10[0]) == pytest.approx(float(item_a["pos_val"][1, 0]), abs=1e-3)
+
+
+def test_load_all_cleaned_purchases_preserves_leading_zeros_and_prepare_sha_guard(tmp_path: Path):
+    """Regression test for P2 leading-zero ID preservation & P1 corrupted cand_38 SHA detection."""
+    from recommender.experiments.roadmap_v2.evaluate_stage5_test import load_all_cleaned_purchases
+    from recommender.experiments.roadmap_v2.native_base_name import (
+        CANDIDATE_38_FEATURE_NAMES,
+        CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
+    )
+    from recommender.experiments.v2_full.prepare_v2_full import load_prepared_metadata
+
+    csv_p = tmp_path / "cleaned.csv"
+    csv_p.write_text(
+        "customer_id,product_id,purchase_date,quantity\n001,007,2025-05-01,2\n1,7,2025-05-02,3\n",
+        encoding="utf-8",
+    )
+    df = load_all_cleaned_purchases(csv_p)
+    assert set(df["customer_id"].tolist()) == {"001", "1"}
+    assert set(df["product_id"].tolist()) == {"007", "7"}
+
+    # Verify load_prepared_metadata rejects a corrupted cand_38.npy when cand_38_sha256 is recorded
+    prep = tmp_path / "prep"
+    prep.mkdir()
+    cand_tr = prep / "train_cand_38.npy"
+    cand_va = prep / "val_cand_38.npy"
+    np.save(cand_tr, np.zeros((2, 2, 38), dtype=np.float16))
+    np.save(cand_va, np.zeros((2, 2, 38), dtype=np.float16))
+    torch.save(
+        {
+            "train_cutoff": str(TRAIN_CUTOFF_V2),
+            "test_start": str(TEST_START_V2),
+            "universe": {"num_base_names": 2},
+        },
+        prep / "shared_meta.pt",
+    )
+    tr_day = int((pd.Timestamp("2025-10-01") - PURCHASE_DATE_ORIGIN).days)
+    va_day = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    for name, p_day, c_path, sha in (
+        ("train", tr_day, cand_tr, "deadbeef" * 8),
+        ("val", va_day, cand_va, None),
+    ):
+        torch.save(
+            {
+                "customer_ids": ["C1", "C2"],
+                "prediction_days": torch.tensor([p_day, p_day], dtype=torch.float32),
+                "allowed_bn": torch.ones((2, 2), dtype=torch.bool),
+                "target_bn": torch.zeros((2, 2), dtype=torch.bool),
+                "new_target_bn": torch.zeros((2, 2), dtype=torch.bool),
+                "unseen_bn": torch.ones((2, 2), dtype=torch.bool),
+                "first_observed": torch.zeros((2,), dtype=torch.bool),
+                "attention_mask": torch.ones((2, 4), dtype=torch.long),
+                "seq_purchase_dates": torch.zeros((2, 4), dtype=torch.float32),
+                "familiarity_bn": torch.zeros((2, 2, 4), dtype=torch.float32),
+                "feature_names": CANDIDATE_38_FEATURE_NAMES,
+                "customer_feature_names": CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
+                "cand_38_path": str(c_path),
+                **({"cand_38_sha256": sha} if sha else {}),
+                "tabular_features": torch.zeros((2, 11), dtype=torch.float32),
+            },
+            prep / f"{name}_meta.pt",
+        )
+    with pytest.raises(ValueError, match="SHA-256 integrity check"):
+        load_prepared_metadata(prep)

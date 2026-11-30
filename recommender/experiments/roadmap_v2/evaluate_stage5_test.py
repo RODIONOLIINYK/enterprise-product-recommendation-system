@@ -116,7 +116,7 @@ class HeldoutTestBasket(NamedTuple):
 
 def load_all_cleaned_purchases(path: Path = CLEANED_PURCHASES_PATH) -> pd.DataFrame:
     """Load the complete cleaned paid purchase timeline (dev + held-out test)."""
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, dtype={"customer_id": "string", "product_id": "string"})
     df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
     df["customer_id"] = df["customer_id"].astype(str).str.strip()
     df["product_id"] = df["product_id"].astype(str).str.strip()
