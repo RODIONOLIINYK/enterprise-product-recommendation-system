@@ -326,11 +326,13 @@ class WeightedRankerLoss(nn.Module):
             else w_acc
         )
         if self.bce_reduction == "sum_per_basket":
-            bce_row_weights = torch.where(row_has_valid_1d, w_bce, torch.zeros_like(w_bce))
-            bce_denom = bce_row_weights.sum()
+            # Always normalize by unmodified base row weights so neg_date_bce_multiplier
+            # scales empty-row BCE strictly in the numerator (never inflating positive rows
+            # or cancelling out on all-empty batches).
+            bce_denom = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc)).sum()
         else:
             row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
-            bce_denom = (w_bce * row_valid_count).sum()
+            bce_denom = (w_acc * row_valid_count).sum()
         has_bce = bce_denom > 0.0
         safe_bce_denom = torch.where(has_bce, bce_denom, torch.ones_like(bce_denom))
         bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()

@@ -1068,6 +1068,7 @@ def train_and_eval_negative_dates(
     bce_weight: float = 0.7,
     bce_reduction: str = "sum_per_basket",
     listwise_weight: float = 1.0,
+    opt_a_listwise_weight: Optional[float] = None,
     listwise_mode: str = "rcr",
     confident_fp_weight: float = 0.0,
     confident_fp_gamma: float = 2.0,
@@ -1159,10 +1160,13 @@ def train_and_eval_negative_dates(
         listwise_weight=listwise_weight,
     ).to(dev)
     opt_a_zero_unseen_w = float(opt_a_zero_unseen_bce_weight)
+    eff_opt_a_lw = float(listwise_weight if opt_a_listwise_weight is None else opt_a_listwise_weight)
+    if eff_opt_a_lw < 0.0:
+        raise ValueError(f"opt_a_listwise_weight must be >= 0, got {eff_opt_a_lw}")
     use_opt_a_zero_mask = opt_a_zero_unseen_w != 1.0
     unseen_next_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
-        listwise_weight=listwise_weight,
+        listwise_weight=eff_opt_a_lw,
         bce_weight=bce_weight,
         bce_reduction=bce_reduction,
         listwise_mode=listwise_mode,
@@ -1236,7 +1240,7 @@ def train_and_eval_negative_dates(
         f"val_pos={len(va_pos_meta['customer_ids']):,} + val_neg={len(neg_va_meta['customer_ids']):,} | "
         f"due_delta_feats={use_due} (cand={model.num_candidate_features}, cust={model.num_customer_features}, cust_mlp={model.num_cust_mlp_features}) | "
         f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}({listwise_mode}), "
-        f"aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
+        f"optA_lw={eff_opt_a_lw}, aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
         f"optA_zero_unseen_w={opt_a_zero_unseen_w}, repeat_rich_44={use_rr44}, "
@@ -1497,6 +1501,19 @@ def train_and_eval_negative_dates(
             best_disc_key = dk
             atomic_torch_save(ckpt_payload, out_dir / "best_discovery.pt")
 
+        cohorts = pos_rank_block.get("cohorts") or {}
+        ret_new_10 = int((cohorts.get("returning") or {}).get("true_new_bn_hits@10", 0))
+        fo_new_10 = int((cohorts.get("first_observed") or {}).get("true_new_bn_hits@10", 0))
+        pu_block = ev.get("pure_unseen_positive_dates") or {}
+        pu_ov = pu_block.get("overall") or {}
+        pu_ret = pu_block.get("returning") or {}
+        pu_10 = int(pu_ov.get("pure_unseen_hits@10", 0))
+        pu_ret_10 = int(pu_ret.get("pure_unseen_hits@10", 0))
+        pu_25 = int(pu_ov.get("pure_unseen_hits@25", 0))
+        platt_fit = ((sel_block.get("platt_oof_calibration") or {}).get("deployment_full_fit")) or {}
+        platt_b_rep = platt_fit.get("b_repeat")
+        platt_b_un = platt_fit.get("b_unseen")
+
         ep_rec = {
             "epoch": ep,
             "loss": float(np.mean(losses)) if losses else 0.0,
@@ -1505,6 +1522,11 @@ def train_and_eval_negative_dates(
             "pos_bn_recall@10": float(sel_rank["bn_recall@10"]),
             "pos_bn_ndcg@10": float(sel_rank["bn_ndcg@10"]),
             "pos_new_hits@10": int(sel_rank["true_new_bn_hits@10"]),
+            "pos_new_ret_hits@10": ret_new_10,
+            "pos_new_fo_hits@10": fo_new_10,
+            "pure_unseen_hits@10": pu_10,
+            "pure_unseen_ret_hits@10": pu_ret_10,
+            "pure_unseen_hits@25": pu_25,
             "raw_bce_all": float(raw_cm["bce_all"]),
             "raw_bce_neg_dates": float(raw_cm["bce_neg_dates"]),
             "raw_noisy_or_neg_dates": float(raw_cm["noisy_or_date_nll_neg_dates"]),
@@ -1519,15 +1541,28 @@ def train_and_eval_negative_dates(
             "cal_ece_15": float(sel_cm["ece_15"]),
             "cal_oce_15": float(sel_cm["overconfidence_error_15"]),
             "cal_date_roc_auc_any_buy": sel_cm["date_buy_roc_auc_any_buy"],
+            "cal_date_roc_auc_max_prob": sel_cm["date_buy_roc_auc_max_prob"],
+            "platt_b_repeat": None if platt_b_rep is None else float(platt_b_rep),
+            "platt_b_unseen": None if platt_b_un is None else float(platt_b_un),
         }
         epoch_history.append(ep_rec)
+        platt_str = (
+            f"Platt(b_rep={platt_b_rep:+.2f} b_un={platt_b_un:+.2f})"
+            if (platt_b_rep is not None and platt_b_un is not None)
+            else "Platt=n/a"
+        )
         print(
-            f"[v2-neg:{run_name}] ep={ep:02d}/{epochs} loss={ep_rec['loss']:.4f} "
+            f"[v2-neg:{run_name}] ep={ep:02d}/{epochs} "
+            f"loss={ep_rec['loss']:.4f} (main={ep_rec['main_loss']:.3f} optA={ep_rec['option_a_loss']:.3f}) | "
             f"PosR@10={ep_rec['pos_bn_recall@10']:.4f} PosNDCG={ep_rec['pos_bn_ndcg@10']:.4f} "
-            f"RawNegBCE={ep_rec['raw_bce_neg_dates']:.5f} RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
-            f"RawFAR@0.5={ep_rec['raw_far@0.5']:.3f} RawFAR@0.8={ep_rec['raw_far@0.8']:.3f} "
-            f"CalBCE={ep_rec['cal_bce_all']:.5f} DateAUC={ep_rec['cal_date_roc_auc_any_buy'] or 0.0:.4f} "
-            f"({time.perf_counter() - ep_t0:.1f}s)",
+            f"New@10={ep_rec['pos_new_hits@10']} (Ret={ret_new_10} FO={fo_new_10}) "
+            f"PureU@10={pu_10} (Ret={pu_ret_10} @25={pu_25}) ({time.perf_counter() - ep_t0:.1f}s)\n"
+            f"  Cal&Dates: RawNegBCE={ep_rec['raw_bce_neg_dates']:.5f} "
+            f"RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
+            f"RawFAR@0.5/0.8={ep_rec['raw_far@0.5']:.3f}/{ep_rec['raw_far@0.8']:.3f} | "
+            f"CalBCE={ep_rec['cal_bce_all']:.5f} "
+            f"DateROC={ep_rec['cal_date_roc_auc_any_buy'] or 0.0:.4f} "
+            f"MaxP_ROC={ep_rec['cal_date_roc_auc_max_prob'] or 0.0:.4f} | {platt_str}",
             flush=True,
         )
 
@@ -1662,6 +1697,7 @@ def train_and_eval_negative_dates(
             "bce_weight": float(bce_weight),
             "bce_reduction": str(bce_reduction),
             "listwise_weight": float(listwise_weight),
+            "opt_a_listwise_weight": float(eff_opt_a_lw),
             "listwise_mode": str(listwise_mode),
             "aux_60d_enabled": bool(model.aux_60d_enabled),
             "confident_fp_weight": float(confident_fp_weight),
@@ -1996,6 +2032,15 @@ def main() -> None:
     parser.add_argument("--bce-reduction", choices=("sum_per_basket", "mean"), default="sum_per_basket")
     parser.add_argument("--listwise-weight", type=float, default=1.0)
     parser.add_argument(
+        "--opt-a-listwise-weight",
+        type=float,
+        default=None,
+        help=(
+            "Optional listwise/RCR weight override strictly for Option A next-day head "
+            "(default: inherits --listwise-weight). Preserves strict RCR calibration while strengthening Option A ranking."
+        ),
+    )
+    parser.add_argument(
         "--listwise-mode",
         choices=("rcr", "softmax"),
         default="rcr",
@@ -2282,6 +2327,7 @@ def main() -> None:
         bce_weight=args.bce_weight,
         bce_reduction=args.bce_reduction,
         listwise_weight=args.listwise_weight,
+        opt_a_listwise_weight=args.opt_a_listwise_weight,
         listwise_mode=args.listwise_mode,
         confident_fp_weight=args.confident_fp_weight,
         confident_fp_gamma=args.confident_fp_gamma,

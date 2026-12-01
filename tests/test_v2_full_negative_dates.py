@@ -2587,3 +2587,136 @@ def test_load_all_cleaned_purchases_preserves_leading_zeros_and_prepare_sha_guar
         )
     with pytest.raises(ValueError, match="SHA-256 integrity check"):
         load_prepared_metadata(prep)
+
+
+def test_weighted_ranker_loss_bce_denom_uses_unmodified_base_weights():
+    """Verify neg_date_bce_multiplier scales empty rows strictly in the numerator (mixed & all-zero batches)."""
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss
+
+    torch.manual_seed(7)
+    logits = torch.randn((4, 6), dtype=torch.float32)
+    targets = torch.zeros((4, 6), dtype=torch.float32)
+    targets[0, 1] = 1.0  # Row 0 has a positive; Rows 1..3 are zero-target rows
+    weights = torch.tensor([1.5, 0.8, 1.2, 0.5], dtype=torch.float32)
+
+    for reduction in ("sum_per_basket", "mean"):
+        fn_1 = WeightedRankerLoss(
+            pos_weight=1.0, bce_weight=1.0, bce_reduction=reduction, listwise_weight=0.0, neg_date_bce_multiplier=1.0
+        )
+        fn_half = WeightedRankerLoss(
+            pos_weight=1.0, bce_weight=1.0, bce_reduction=reduction, listwise_weight=0.0, neg_date_bce_multiplier=0.5
+        )
+        l1 = logits.clone().detach().requires_grad_(True)
+        l2 = logits.clone().detach().requires_grad_(True)
+        o1 = fn_1(l1, targets, sample_weight=weights)["bce_loss"]
+        o2 = fn_half(l2, targets, sample_weight=weights)["bce_loss"]
+        g1 = torch.autograd.grad(o1, l1)[0]
+        g2 = torch.autograd.grad(o2, l2)[0]
+        # Positive row gradient MUST be unchanged (1.0x, never inflated!); empty rows MUST be exact 0.5x.
+        assert torch.allclose(g2[0], g1[0], atol=1e-6, rtol=1e-6)
+        assert torch.allclose(g2[1:], 0.5 * g1[1:], atol=1e-6, rtol=1e-6)
+        assert float(o2.detach()) < float(o1.detach())
+
+        # All-zero batch edge case: 0.5x MUST NOT cancel out in the denominator!
+        zeros_t = torch.zeros_like(targets)
+        z_loss_1 = float(fn_1(logits, zeros_t, sample_weight=weights)["bce_loss"].detach())
+        z_loss_half = float(fn_half(logits, zeros_t, sample_weight=weights)["bce_loss"].detach())
+        assert z_loss_half == pytest.approx(0.5 * z_loss_1, rel=1e-6)
+
+
+def test_opt_a_listwise_weight_and_two_row_epoch_logging(tmp_path: Path, capsys):
+    """Verify --opt-a-listwise-weight wiring, loss_config recording, and 2-row per-epoch CLI printout."""
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        train_and_eval_negative_dates,
+    )
+
+    n_bn, n_tr_bn, seq_len = 12, 10, 8
+    tr_base = int((pd.Timestamp("2025-11-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=211
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=212
+    )
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=213
+    )
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=214
+    )
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {
+        k: {"X": 1, "<NONE>": 0}
+        for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")
+    }
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {
+            "city_vocab": {"c1": 1, "c2": 2, "c3": 3},
+            "region_vocab": {"r1": 1, "r2": 2, "r3": 3},
+            "industry_vocab": {"i1": 1, "i2": 2, "i3": 3},
+        },
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {
+            "text_embedding": torch.randn(n_bn, 1024),
+            "demand_features": torch.rand(n_bn, 12),
+            "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs},
+        },
+    }
+    cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": 0,
+        "num_cust_cycle_horizons": 0,
+    }
+    summary = train_and_eval_negative_dates(
+        run_name="smoke_optA_lw4",
+        shared_meta=sh,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        model_cfg=cfg,
+        out_dir=tmp_path / "run_out",
+        seed=42,
+        epochs=1,
+        batch_size=4,
+        listwise_weight=2.0,
+        opt_a_listwise_weight=4.0,
+        noisy_or_date_weight=0.75,
+        dev=torch.device("cpu"),
+        amp=False,
+    )
+    out_txt = capsys.readouterr().out
+    assert summary["loss_config"]["listwise_weight"] == pytest.approx(2.0)
+    assert summary["loss_config"]["opt_a_listwise_weight"] == pytest.approx(4.0)
+    assert summary["loss_config"]["noisy_or_date_weight"] == pytest.approx(0.75)
+    assert "optA_lw=4.0" in out_txt
+    assert "PureU@10=" in out_txt and "New@10=" in out_txt
+    assert "  Cal&Dates: RawNegBCE=" in out_txt and "MaxP_ROC=" in out_txt and "Platt(" in out_txt
+    ep0 = summary["epoch_history"][0]
+    for key in (
+        "pos_new_ret_hits@10",
+        "pos_new_fo_hits@10",
+        "pure_unseen_hits@10",
+        "pure_unseen_hits@25",
+        "cal_date_roc_auc_max_prob",
+    ):
+        assert key in ep0
