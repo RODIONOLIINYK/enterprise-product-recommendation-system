@@ -1259,7 +1259,11 @@ def train_and_eval_negative_dates(
         model.train()
         losses, main_losses, opt_a_losses = [], [], []
         tpu_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
+        tpu_main_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
+        tpu_opt_a_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
         tpu_steps = 0
+        tpu_main_steps = 0
+        tpu_opt_a_steps = 0
 
         batch_iter = (
             iter_paired_pos_neg_indices(tr_pos_meta["customer_ids"], neg_tr_meta["customer_ids"], batch_size, gen)
@@ -1405,6 +1409,14 @@ def train_and_eval_negative_dates(
                 assert tpu_loss_sum is not None
                 tpu_loss_sum = tpu_loss_sum + loss.detach()
                 tpu_steps += 1
+                if loss_dict["main_loss"] is not None:
+                    assert tpu_main_loss_sum is not None
+                    tpu_main_loss_sum = tpu_main_loss_sum + loss_dict["main_loss"].detach()
+                    tpu_main_steps += 1
+                if loss_dict["option_a_loss"] is not None:
+                    assert tpu_opt_a_loss_sum is not None
+                    tpu_opt_a_loss_sum = tpu_opt_a_loss_sum + loss_dict["option_a_loss"].detach()
+                    tpu_opt_a_steps += 1
             else:
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
@@ -1425,6 +1437,12 @@ def train_and_eval_negative_dates(
             assert tpu_loss_sum is not None
             tpu_mark_step(dev)
             losses = [float(tpu_loss_sum.cpu().item()) / tpu_steps]
+            if tpu_main_steps > 0:
+                assert tpu_main_loss_sum is not None
+                main_losses = [float(tpu_main_loss_sum.cpu().item()) / tpu_main_steps]
+            if tpu_opt_a_steps > 0:
+                assert tpu_opt_a_loss_sum is not None
+                opt_a_losses = [float(tpu_opt_a_loss_sum.cpu().item()) / tpu_opt_a_steps]
         sch.step()
 
         scored = score_combined_pos_neg_validation(
@@ -1551,9 +1569,20 @@ def train_and_eval_negative_dates(
             if (platt_b_rep is not None and platt_b_un is not None)
             else "Platt=n/a"
         )
+        opt_a_loss_str = f"{ep_rec['option_a_loss']:.3f}" if opt_a_losses else "n/a"
+        date_roc_str = (
+            f"{ep_rec['cal_date_roc_auc_any_buy']:.4f}"
+            if ep_rec["cal_date_roc_auc_any_buy"] is not None
+            else "n/a"
+        )
+        maxp_roc_str = (
+            f"{ep_rec['cal_date_roc_auc_max_prob']:.4f}"
+            if ep_rec["cal_date_roc_auc_max_prob"] is not None
+            else "n/a"
+        )
         print(
             f"[v2-neg:{run_name}] ep={ep:02d}/{epochs} "
-            f"loss={ep_rec['loss']:.4f} (main={ep_rec['main_loss']:.3f} optA={ep_rec['option_a_loss']:.3f}) | "
+            f"loss={ep_rec['loss']:.4f} (main={ep_rec['main_loss']:.3f} optA={opt_a_loss_str}) | "
             f"PosR@10={ep_rec['pos_bn_recall@10']:.4f} PosNDCG={ep_rec['pos_bn_ndcg@10']:.4f} "
             f"New@10={ep_rec['pos_new_hits@10']} (Ret={ret_new_10} FO={fo_new_10}) "
             f"PureU@10={pu_10} (Ret={pu_ret_10} @25={pu_25}) ({time.perf_counter() - ep_t0:.1f}s)\n"
@@ -1561,8 +1590,7 @@ def train_and_eval_negative_dates(
             f"RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
             f"RawFAR@0.5/0.8={ep_rec['raw_far@0.5']:.3f}/{ep_rec['raw_far@0.8']:.3f} | "
             f"CalBCE={ep_rec['cal_bce_all']:.5f} "
-            f"DateROC={ep_rec['cal_date_roc_auc_any_buy'] or 0.0:.4f} "
-            f"MaxP_ROC={ep_rec['cal_date_roc_auc_max_prob'] or 0.0:.4f} | {platt_str}",
+            f"DateROC={date_roc_str} MaxP_ROC={maxp_roc_str} | {platt_str}",
             flush=True,
         )
 

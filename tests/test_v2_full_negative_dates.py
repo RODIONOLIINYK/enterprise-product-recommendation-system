@@ -2720,3 +2720,123 @@ def test_opt_a_listwise_weight_and_two_row_epoch_logging(tmp_path: Path, capsys)
         "cal_date_roc_auc_max_prob",
     ):
         assert key in ep0
+
+
+def test_colab_notebook_syntax_cache_guard_and_tpu_head_losses(tmp_path: Path, monkeypatch, capsys):
+    """Regression test: notebook AST validity, strict cache-ID verification, and TPU head-loss reporting."""
+    import ast
+    import json
+
+    import recommender.experiments.v2_full.run_v2_full_neg_dates as neg_mod
+
+    nb_path = Path("notebooks/colab_v2_full_negative_dates.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    for idx, cell in enumerate(nb["cells"]):
+        if cell.get("cell_type") == "code":
+            ast.parse("".join(cell["source"]), filename=f"{nb_path}#cell{idx}")
+
+    # Extract and execute verify_matching_cache_identity from Cell 4
+    cell4_tree = ast.parse("".join(nb["cells"][4]["source"]))
+    fn_node = next(
+        n for n in cell4_tree.body if isinstance(n, ast.FunctionDef) and n.name == "verify_matching_cache_identity"
+    )
+    ns = {"ref_cache_ids": {}, "REQUIRE_PINNED_REFERENCE": True}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(nb_path), "exec"), ns)
+    verify_fn = ns["verify_matching_cache_identity"]
+
+    # Must reject missing ref_cache_ids["0.50"], missing/blank doc identity, None==None, and mismatches
+    with pytest.raises(ValueError, match="Missing live reference"):
+        verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {"identity": "abc123"}}, require_ref=True)
+    ns["ref_cache_ids"]["0.50"] = None
+    with pytest.raises(ValueError, match="Missing negative_date_cache_manifest.identity"):
+        verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {}}, require_ref=True)
+    with pytest.raises(ValueError, match="Missing live reference"):
+        verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {"identity": "abc123"}}, require_ref=True)
+    ns["ref_cache_ids"]["0.50"] = "abc123"
+    with pytest.raises(ValueError, match="Missing negative_date_cache_manifest.identity"):
+        verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {"identity": "  "}}, require_ref=True)
+    with pytest.raises(ValueError, match="mismatch"):
+        verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {"identity": "deadbeef"}}, require_ref=True)
+    assert verify_fn("exp1", "0.50", {"negative_date_cache_manifest": {"identity": "abc123"}}, require_ref=True) == "abc123"
+
+    # Verify TPU epoch accumulation populates non-zero main_loss and option_a_loss
+    monkeypatch.setattr(neg_mod, "is_tpu_device", lambda _dev: True)
+    monkeypatch.setattr(neg_mod, "tpu_optimizer_step", lambda opt, _dev: opt.step())
+    monkeypatch.setattr(neg_mod, "tpu_mark_step", lambda _dev: None)
+
+    n_bn, n_tr_bn, seq_len = 12, 10, 8
+    tr_base = int((pd.Timestamp("2025-11-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=311
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=312
+    )
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=313
+    )
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(
+        n_rows=6, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=314
+    )
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {
+        k: {"X": 1, "<NONE>": 0}
+        for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")
+    }
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {
+            "city_vocab": {"c1": 1, "c2": 2, "c3": 3},
+            "region_vocab": {"r1": 1, "r2": 2, "r3": 3},
+            "industry_vocab": {"i1": 1, "i2": 2, "i3": 3},
+        },
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {
+            "text_embedding": torch.randn(n_bn, 1024),
+            "demand_features": torch.rand(n_bn, 12),
+            "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs},
+        },
+    }
+    cfg = {
+        **neg_mod.DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": 0,
+        "num_cust_cycle_horizons": 0,
+    }
+    summary = neg_mod.train_and_eval_negative_dates(
+        run_name="smoke_tpu_heads",
+        shared_meta=sh,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        model_cfg=cfg,
+        out_dir=tmp_path / "tpu_out",
+        seed=42,
+        epochs=1,
+        batch_size=4,
+        dev=torch.device("cpu"),
+        amp=False,
+    )
+    out_txt = capsys.readouterr().out
+    ep0 = summary["epoch_history"][0]
+    assert ep0["loss"] > 0.0
+    assert ep0["main_loss"] > 0.0
+    assert ep0["option_a_loss"] > 0.0
+    assert "main=0.000" not in out_txt and "optA=0.000" not in out_txt
