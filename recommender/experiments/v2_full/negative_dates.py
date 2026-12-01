@@ -869,7 +869,7 @@ def _negative_cache_identity(
 _FORK_CAND38_CTX: Dict[str, Any] = {}
 
 
-def _resolve_safe_fork_workers(n_rows: int, *, max_workers: int = 4, min_rows_per_worker: int = 1000) -> int:
+def _resolve_safe_fork_workers(n_rows: int, *, max_workers: int = 8, min_rows_per_worker: int = 1000) -> int:
     """Return a memory-bounded Linux fork worker count (1 on non-Linux, low-RAM, small splits, or active CUDA)."""
     if sys.platform != "linux" or n_rows < min_rows_per_worker * 2:
         return 1
@@ -879,14 +879,14 @@ def _resolve_safe_fork_workers(n_rows: int, *, max_workers: int = 4, min_rows_pe
     except Exception:
         return 1
     cpu_cnt = os.cpu_count() or 1
-    cpu_cap = max(1, min(int(max_workers), cpu_cnt // 2))
+    cpu_cap = max(1, min(int(max_workers), max(1, cpu_cnt - 2)))
     mem_cap = cpu_cap
     try:
         import psutil  # type: ignore
 
         avail_gb = psutil.virtual_memory().available / float(1024**3)
-        # Budget ~6 GB headroom per worker so CoW dirty pages + memmap page cache never pressure RAM.
-        mem_cap = max(1, int(avail_gb // 6.0))
+        # Budget ~4 GB headroom per worker so CoW dirty pages + memmap page cache never pressure RAM.
+        mem_cap = max(1, int(avail_gb // 4.0))
     except Exception:
         mem_cap = min(cpu_cap, 2)
     row_cap = max(1, n_rows // int(min_rows_per_worker))
@@ -929,7 +929,7 @@ def _build_split_cand38_memmap(
     cand_mm_path: Path,
     n_bn: int,
     split: str,
-    max_workers: int = 4,
+    max_workers: int = 8,
 ) -> np.ndarray:
     """Populate `cand_mm_path` (`float16`) and return `cust_11` (`float32`), using memory-bounded fork workers."""
     n_rows = len(cids)
@@ -1534,6 +1534,9 @@ def build_mixed_wave2_batch(
     fallback_cust_std_gap_days: float = 15.0,
     pos_sample_weights: Optional[torch.Tensor] = None,
     neg_sample_weights: Optional[torch.Tensor] = None,
+    pin_memory: bool = False,
+    transfer_to_device: bool = True,
+    cand_dtype: Optional[Any] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Assemble one mixed batch of positive baskets (`idx < n_pos`) and all-negative dates (`idx >= n_pos`).
 
@@ -1572,7 +1575,8 @@ def build_mixed_wave2_batch(
         cand_dim = NUM_CAND_42_FEATURES
         cust_dim = NUM_CUST_7_FEATURES
 
-    cand_out = np.empty((n_b, n_bn, cand_dim), dtype=np.float32)
+    eff_cand_dtype = np.dtype(np.float32 if cand_dtype is None else cand_dtype)
+    cand_out = np.empty((n_b, n_bn, cand_dim), dtype=eff_cand_dtype)
     text_emb = torch.empty((n_b, text_dim), dtype=torch.float32)
     city_id = torch.empty((n_b,), dtype=torch.long)
     region_id = torch.empty((n_b,), dtype=torch.long)
@@ -1609,21 +1613,23 @@ def build_mixed_wave2_batch(
             return
         dst_t = torch.from_numpy(dst_np)
         src_t = torch.from_numpy(src_np)
-        c42 = assemble_cand_42(c38_mm[src_np], e5_mm[src_np])
         med_gap_t = meta.get("cust_median_gap_days")
         med_gap_slice = med_gap_t[src_t] if med_gap_t is not None else None
-        if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
-            if it2_mm is not None:
-                it2_slice = np.asarray(it2_mm[src_np], dtype=np.float32)
-            else:
-                it2_slice = fallback_item_timing_2_from_cand42(
-                    c42,
-                    product_prior_median_gap_days=product_prior_median_gap_days,
-                    product_prior_std_gap_days=product_prior_std_gap_days,
-                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                    fallback_cust_std_gap_days=fallback_cust_std_gap_days,
-                )
-            c43 = assemble_cand_43_timing(c42, it2_slice)
+        # Fast single-pass in-place assembly when precomputed sidecar arrays exist (zero intermediate copies).
+        if (
+            include_due_delta_features
+            and (use_replenishment_timing_43 or use_repeat_rich_44)
+            and it2_mm is not None
+            and (not use_repeat_rich_44 or l10_mm is not None)
+        ):
+            c38_s = c38_mm[src_np]
+            e5_s = e5_mm[src_np]
+            it2_s = it2_mm[src_np]
+            cand_out[dst_np, :, :22] = c38_s[..., :22]
+            cand_out[dst_np, :, 22:37] = c38_s[..., 23:]
+            cand_out[dst_np, :, 37:42] = e5_s
+            cand_out[dst_np, :, 4] = it2_s[..., 0]
+            cand_out[dst_np, :, 42] = it2_s[..., 1]
             eff_cu4 = cu4_t if cu4_t is not None else meta.get("cust_timing_4")
             if eff_cu4 is not None:
                 cu4_slice = eff_cu4[src_t]
@@ -1637,16 +1643,11 @@ def build_mixed_wave2_batch(
                     fallback_cust_std_gap_days=fallback_cust_std_gap_days,
                 )
             if use_repeat_rich_44:
-                if l10_mm is not None:
-                    l10_slice = np.asarray(l10_mm[src_np], dtype=np.float32)
-                else:
-                    l10_slice = fallback_item_last10_from_sequence(
-                        meta["seq_product_ids"][src_t],
-                        meta["seq_purchase_dates"][src_t],
-                        meta["attention_mask"][src_t],
-                        n_bn=n_bn,
-                    )
-                cand_out[dst_np] = assemble_cand_44_repeat_rich(c43, l10_slice)
+                assert l10_mm is not None
+                l10_s = l10_mm[src_np]
+                if l10_s.ndim == 3 and l10_s.shape[-1] == 1:
+                    l10_s = l10_s[..., 0]
+                cand_out[dst_np, :, 43] = np.clip(l10_s, 0.0, 1.0)
                 eff_ce3 = ce3_t if ce3_t is not None else meta.get("cust_extra_3")
                 if eff_ce3 is not None:
                     ce3_slice = eff_ce3[src_t]
@@ -1655,7 +1656,7 @@ def build_mixed_wave2_batch(
                         meta["prediction_days"][src_t],
                         meta["seq_purchase_dates"][src_t],
                         meta["attention_mask"][src_t],
-                        it2_slice[..., 1],
+                        np.asarray(it2_s[..., 1], dtype=np.float32),
                         allowed_bn=meta["allowed_bn"][src_t],
                         cust_median_gap_days=med_gap_slice,
                         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
@@ -1665,27 +1666,83 @@ def build_mixed_wave2_batch(
                     meta["tabular_features"][src_t], cu4_slice, ce3_slice
                 )
             else:
-                cand_out[dst_np] = c43
                 cust_feats[dst_t] = build_cust_11_timing_features(meta["tabular_features"][src_t], cu4_slice)
-        elif include_due_delta_features:
-            cand_out[dst_np] = append_item_due_delta_feature(
-                c42,
-                med_gap_slice.cpu().numpy() if med_gap_slice is not None else None,
-                product_prior_median_gap_days=product_prior_median_gap_days,
-                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-            )
-            cust_feats[dst_t] = build_cust_8_with_due_delta(
-                meta["tabular_features"][src_t],
-                meta["prediction_days"][src_t],
-                meta["seq_purchase_dates"][src_t],
-                meta["attention_mask"][src_t],
-                med_gap_slice,
-                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-            )
         else:
-            cand_out[dst_np] = c42
-            raw_cu = meta["tabular_features"][src_t]
-            cust_feats[dst_t] = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
+            c42 = assemble_cand_42(c38_mm[src_np], e5_mm[src_np])
+            if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
+                if it2_mm is not None:
+                    it2_slice = np.asarray(it2_mm[src_np], dtype=np.float32)
+                else:
+                    it2_slice = fallback_item_timing_2_from_cand42(
+                        c42,
+                        product_prior_median_gap_days=product_prior_median_gap_days,
+                        product_prior_std_gap_days=product_prior_std_gap_days,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                    )
+                c43 = assemble_cand_43_timing(c42, it2_slice)
+                eff_cu4 = cu4_t if cu4_t is not None else meta.get("cust_timing_4")
+                if eff_cu4 is not None:
+                    cu4_slice = eff_cu4[src_t]
+                else:
+                    cu4_slice = fallback_cust_timing_4_from_sequence(
+                        meta["prediction_days"][src_t],
+                        meta["seq_purchase_dates"][src_t],
+                        meta["attention_mask"][src_t],
+                        med_gap_slice,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                    )
+                if use_repeat_rich_44:
+                    if l10_mm is not None:
+                        l10_slice = np.asarray(l10_mm[src_np], dtype=np.float32)
+                    else:
+                        l10_slice = fallback_item_last10_from_sequence(
+                            meta["seq_product_ids"][src_t],
+                            meta["seq_purchase_dates"][src_t],
+                            meta["attention_mask"][src_t],
+                            n_bn=n_bn,
+                        )
+                    cand_out[dst_np] = assemble_cand_44_repeat_rich(c43, l10_slice)
+                    eff_ce3 = ce3_t if ce3_t is not None else meta.get("cust_extra_3")
+                    if eff_ce3 is not None:
+                        ce3_slice = eff_ce3[src_t]
+                    else:
+                        ce3_slice = fallback_cust_extra_3_from_inputs(
+                            meta["prediction_days"][src_t],
+                            meta["seq_purchase_dates"][src_t],
+                            meta["attention_mask"][src_t],
+                            it2_slice[..., 1],
+                            allowed_bn=meta["allowed_bn"][src_t],
+                            cust_median_gap_days=med_gap_slice,
+                            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                            fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                        )
+                    cust_feats[dst_t] = build_cust_14_timing_features(
+                        meta["tabular_features"][src_t], cu4_slice, ce3_slice
+                    )
+                else:
+                    cand_out[dst_np] = c43
+                    cust_feats[dst_t] = build_cust_11_timing_features(meta["tabular_features"][src_t], cu4_slice)
+            elif include_due_delta_features:
+                cand_out[dst_np] = append_item_due_delta_feature(
+                    c42,
+                    med_gap_slice.cpu().numpy() if med_gap_slice is not None else None,
+                    product_prior_median_gap_days=product_prior_median_gap_days,
+                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                )
+                cust_feats[dst_t] = build_cust_8_with_due_delta(
+                    meta["tabular_features"][src_t],
+                    meta["prediction_days"][src_t],
+                    meta["seq_purchase_dates"][src_t],
+                    meta["attention_mask"][src_t],
+                    med_gap_slice,
+                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                )
+            else:
+                cand_out[dst_np] = c42
+                raw_cu = meta["tabular_features"][src_t]
+                cust_feats[dst_t] = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
         text_emb[dst_t] = meta["text_embedding"][src_t].float()
         city_id[dst_t] = meta["city_id"][src_t]
         region_id[dst_t] = meta["region_id"][src_t]
@@ -1714,30 +1771,79 @@ def build_mixed_wave2_batch(
         neg_item_timing2_mm, neg_cust_timing4, neg_item_last10_mm, neg_cust_extra3, neg_sample_weights,
     )
 
-    model_inputs = {
-        "company_text_embedding": text_emb.to(dev),
-        "city_id": city_id.to(dev),
-        "region_id": region_id.to(dev),
-        "industry_id": industry_id.to(dev),
-        "customer_features": cust_feats.to(dev),
-        "sequence": sequence.to(dev),
-        "attention_mask": attention_mask.to(dev),
-        "seq_product_ids": seq_product_ids.to(dev),
-        "seq_purchase_dates": seq_purchase_dates.to(dev),
-        "prediction_day": prediction_day.to(dev),
-        "candidate_features": torch.from_numpy(np.ascontiguousarray(cand_out, dtype=np.float32)).to(dev),
-        "candidate_mask": allowed_bn.to(dev),
+    cand_tensor = torch.from_numpy(np.ascontiguousarray(cand_out))
+    is_neg_tensor = torch.from_numpy(is_neg)
+    model_inputs_cpu: Dict[str, Any] = {
+        "company_text_embedding": text_emb,
+        "city_id": city_id,
+        "region_id": region_id,
+        "industry_id": industry_id,
+        "customer_features": cust_feats,
+        "sequence": sequence,
+        "attention_mask": attention_mask,
+        "seq_product_ids": seq_product_ids,
+        "seq_purchase_dates": seq_purchase_dates,
+        "prediction_day": prediction_day,
+        "candidate_features": cand_tensor,
+        "candidate_mask": allowed_bn,
     }
-    targets_and_masks: Dict[str, Any] = {
-        "allowed_bn": allowed_bn.to(dev),
-        "unseen_bn": unseen_bn.to(dev),
-        "target_bn": target_bn.to(dev),
-        "first_observed": first_observed.to(dev),
-        "is_negative_date": torch.from_numpy(is_neg).to(dev),
-        "aux_60d_bn": aux_60d_bn.to(dev) if aux_60d_bn is not None else None,
-        "full_window": full_window.to(dev) if full_window is not None else None,
-        "sample_weight": sample_w.to(dev) if sample_w is not None else None,
+    targets_and_masks_cpu: Dict[str, Any] = {
+        "allowed_bn": allowed_bn,
+        "unseen_bn": unseen_bn,
+        "target_bn": target_bn,
+        "first_observed": first_observed,
+        "is_negative_date": is_neg_tensor,
+        "aux_60d_bn": aux_60d_bn,
+        "full_window": full_window,
+        "sample_weight": sample_w,
     }
+    if pin_memory and dev.type == "cuda":
+        for k, v in model_inputs_cpu.items():
+            if isinstance(v, torch.Tensor):
+                model_inputs_cpu[k] = v.pin_memory()
+        for k, v in targets_and_masks_cpu.items():
+            if k == "allowed_bn":
+                targets_and_masks_cpu[k] = model_inputs_cpu["candidate_mask"]
+            elif isinstance(v, torch.Tensor):
+                targets_and_masks_cpu[k] = v.pin_memory()
+    if not transfer_to_device:
+        return model_inputs_cpu, targets_and_masks_cpu
+    return move_mixed_batch_to_device(
+        model_inputs_cpu,
+        targets_and_masks_cpu,
+        dev,
+        non_blocking=bool(pin_memory and dev.type == "cuda"),
+    )
+
+
+def move_mixed_batch_to_device(
+    model_inputs_cpu: Mapping[str, Any],
+    targets_and_masks_cpu: Mapping[str, Any],
+    dev: torch.device,
+    *,
+    non_blocking: bool = True,
+    cand_to_float32: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Transfer a CPU (optionally pinned) mixed batch to `dev` with zero duplicate `allowed_bn` copy."""
+    nb = bool(non_blocking and dev.type == "cuda")
+    model_inputs: Dict[str, Any] = {}
+    for k, v in model_inputs_cpu.items():
+        if isinstance(v, torch.Tensor):
+            t_dev = v.to(dev, non_blocking=nb)
+            if k == "candidate_features" and cand_to_float32 and t_dev.dtype != torch.float32:
+                # Transfer fp16 over PCIe first (half bandwidth), then cast on GPU in microseconds.
+                t_dev = t_dev.float()
+            model_inputs[k] = t_dev
+        else:
+            model_inputs[k] = v
+    targets_and_masks: Dict[str, Any] = {}
+    for k, v in targets_and_masks_cpu.items():
+        if k == "allowed_bn" and "candidate_mask" in model_inputs:
+            targets_and_masks[k] = model_inputs["candidate_mask"]
+        elif isinstance(v, torch.Tensor):
+            targets_and_masks[k] = v.to(dev, non_blocking=nb)
+        else:
+            targets_and_masks[k] = v
     return model_inputs, targets_and_masks
 
 

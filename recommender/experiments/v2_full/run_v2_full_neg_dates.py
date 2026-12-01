@@ -32,12 +32,14 @@ Also supports:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -85,6 +87,7 @@ from .multi_horizon import (
     iter_paired_pos_neg_indices,
     load_multi_horizon_cache,
     materialize_mixed_multi_horizon_batch,
+    move_multi_horizon_batch_to_device,
 )
 from .negative_dates import (
     NUM_CAND_43_FEATURES,
@@ -93,6 +96,7 @@ from .negative_dates import (
     build_cust_8_with_due_delta,
     build_mixed_wave2_batch,
     build_or_load_negative_date_cache,
+    move_mixed_batch_to_device,
     compute_cust_due_delta_norm,
     iter_mixed_pos_neg_indices,
     load_negative_date_cache,
@@ -188,8 +192,22 @@ def build_optimizer(
     if name == "adamw":
         eff_lr = 1e-3 if lr is None else float(lr)
         eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
-        opt: torch.optim.Optimizer = torch.optim.AdamW(params, lr=eff_lr, weight_decay=eff_wd)
-        cfg = {"optimizer": "adamw", "lr": eff_lr, "weight_decay": eff_wd}
+        param_list = list(params)
+        all_cuda = bool(param_list) and all(
+            isinstance(p, torch.Tensor) and p.device.type == "cuda" for p in param_list
+        )
+        use_fused = False
+        if all_cuda:
+            try:
+                opt: torch.optim.Optimizer = torch.optim.AdamW(
+                    param_list, lr=eff_lr, weight_decay=eff_wd, fused=True
+                )
+                use_fused = True
+            except (TypeError, RuntimeError):
+                opt = torch.optim.AdamW(param_list, lr=eff_lr, weight_decay=eff_wd)
+        else:
+            opt = torch.optim.AdamW(param_list, lr=eff_lr, weight_decay=eff_wd)
+        cfg = {"optimizer": "adamw", "lr": eff_lr, "weight_decay": eff_wd, "fused": use_fused}
         return opt, cfg
 
     eff_lr = 1e-2 if lr is None else float(lr)
@@ -466,11 +484,16 @@ def _score_split_with_due_delta(
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
+    amp: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
     """Score one split using `cand_44 + CUST_14`, `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or `cand_42 + CUST_7`."""
     model.eval()
     on_tpu = is_tpu_device(dev)
-    v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    on_cuda = dev.type == "cuda"
+    use_bf16 = bool(amp and supports_native_bf16(dev))
+    eval_bs = max(int(batch_size), 256) if (on_cuda and not on_tpu) else int(batch_size)
+    with wave2_autocast_context(dev, use_bf16):
+        v_bn = model.precompute_product_vectors(prod_inputs_dev)
     if on_tpu:
         tpu_mark_step(dev)
 
@@ -525,12 +548,12 @@ def _score_split_with_due_delta(
             buf_cand = buf_cand42
         dev_main_buf: List[Tuple[torch.Tensor, int]] = []
         dev_unseen_buf: List[Tuple[torch.Tensor, int]] = []
-        for off in range(0, s1 - s0, batch_size):
-            rows = torch.arange(s0 + off, min(s1, s0 + off + batch_size), dtype=torch.long)
+        for off in range(0, s1 - s0, eval_bs):
+            rows = torch.arange(s0 + off, min(s1, s0 + off + eval_bs), dtype=torch.long)
             cand_slice = buf_cand[off : off + len(rows)]
             real_b = int(len(rows))
-            if on_tpu and real_b < int(batch_size):
-                rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, int(batch_size))
+            if on_tpu and real_b < eval_bs:
+                rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, eval_bs)
             if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
                 if eff_cu4_all is not None:
                     cu4_slice = eff_cu4_all[rows]
@@ -573,31 +596,37 @@ def _score_split_with_due_delta(
             else:
                 raw_cu = split_meta["tabular_features"][rows]
                 cust_f = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
+            nb = on_cuda
+            cand_t = torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=np.float16 if on_cuda else np.float32))
+            cand_dev = cand_t.to(dev, non_blocking=nb)
+            if cand_dev.dtype != torch.float32:
+                cand_dev = cand_dev.float()
             inp = {
-                "company_text_embedding": split_meta["text_embedding"][rows].to(dev, dtype=torch.float32),
-                "city_id": split_meta["city_id"][rows].to(dev),
-                "region_id": split_meta["region_id"][rows].to(dev),
-                "industry_id": split_meta["industry_id"][rows].to(dev),
-                "customer_features": cust_f.to(dev, dtype=torch.float32),
-                "sequence": split_meta["sequence"][rows].to(dev),
-                "attention_mask": split_meta["attention_mask"][rows].to(dev),
-                "seq_product_ids": split_meta["seq_product_ids"][rows].to(dev),
-                "seq_purchase_dates": split_meta["seq_purchase_dates"][rows].to(dev),
-                "prediction_day": split_meta["prediction_days"][rows].to(dev),
-                "candidate_features": torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=np.float32)).to(dev),
-                "candidate_mask": split_meta["allowed_bn"][rows].to(dev),
+                "company_text_embedding": split_meta["text_embedding"][rows].to(dev, dtype=torch.float32, non_blocking=nb),
+                "city_id": split_meta["city_id"][rows].to(dev, non_blocking=nb),
+                "region_id": split_meta["region_id"][rows].to(dev, non_blocking=nb),
+                "industry_id": split_meta["industry_id"][rows].to(dev, non_blocking=nb),
+                "customer_features": cust_f.to(dev, dtype=torch.float32, non_blocking=nb),
+                "sequence": split_meta["sequence"][rows].to(dev, non_blocking=nb),
+                "attention_mask": split_meta["attention_mask"][rows].to(dev, non_blocking=nb),
+                "seq_product_ids": split_meta["seq_product_ids"][rows].to(dev, non_blocking=nb),
+                "seq_purchase_dates": split_meta["seq_purchase_dates"][rows].to(dev, non_blocking=nb),
+                "prediction_day": split_meta["prediction_days"][rows].to(dev, non_blocking=nb),
+                "candidate_features": cand_dev,
+                "candidate_mask": split_meta["allowed_bn"][rows].to(dev, non_blocking=nb),
             }
-            res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+            with wave2_autocast_context(dev, use_bf16):
+                res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
             if on_tpu:
                 dev_main_buf.append((res["output"].logits, real_b))
                 if res["unseen_logits"] is not None:
                     has_unseen = True
                     dev_unseen_buf.append((res["unseen_logits"], real_b))
             else:
-                main_chunks.append(res["output"].logits[:real_b].cpu())
+                main_chunks.append(res["output"].logits[:real_b].float().cpu())
                 if res["unseen_logits"] is not None:
                     has_unseen = True
-                    unseen_chunks.append(res["unseen_logits"][:real_b].cpu())
+                    unseen_chunks.append(res["unseen_logits"][:real_b].float().cpu())
         if on_tpu:
             tpu_mark_step(dev)
             for lg, rb in dev_main_buf:
@@ -638,6 +667,7 @@ def score_combined_pos_neg_validation(
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
+    amp: bool = False,
 ) -> Dict[str, Any]:
     """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
     use_rr44 = (
@@ -680,6 +710,7 @@ def score_combined_pos_neg_validation(
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+        amp=amp,
     )
     neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
         model,
@@ -700,6 +731,7 @@ def score_combined_pos_neg_validation(
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+        amp=amp,
     )
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
@@ -901,6 +933,7 @@ def evaluate_on_returning_calendar(
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
+    amp: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate deployment probability calibration on a representative returning customer-by-trading-day sample."""
     cal_neg_meta = calendar_bundle["neg_va_meta"]
@@ -926,6 +959,7 @@ def evaluate_on_returning_calendar(
         product_prior_std_gap_days=product_prior_std_gap_days,
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+        amp=amp,
     )
     pos_sub_meta = slice_split_meta(va_pos_meta, cal_pos_rows)
     idx_t = torch.tensor(cal_pos_rows, dtype=torch.long)
@@ -993,6 +1027,42 @@ def _pad_global_indices_for_tpu(
         return global_indices, real_b
     pad_n = int(batch_size) - real_b
     return np.concatenate([global_indices, np.repeat(global_indices[:1], pad_n)]), real_b
+
+
+def _iter_prefetched_batches(
+    index_iter: Iterator[np.ndarray],
+    build_fn: Callable[[np.ndarray], Any],
+    *,
+    num_workers: int,
+    prefetch: int,
+) -> Iterator[Any]:
+    """Yield `(global_idx, built_payload)` in exact deterministic FIFO order using background worker threads."""
+    n_workers = max(0, int(num_workers))
+    n_prefetch = max(1, int(prefetch))
+    if n_workers == 0 or n_prefetch <= 1:
+        for global_idx in index_iter:
+            yield global_idx, build_fn(global_idx)
+        return
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        pending: Deque[Tuple[np.ndarray, Any]] = deque()
+        exhausted = False
+        while len(pending) < n_prefetch:
+            try:
+                g_idx = next(index_iter)
+            except StopIteration:
+                exhausted = True
+                break
+            pending.append((g_idx, pool.submit(build_fn, g_idx)))
+        while pending:
+            g_idx, fut = pending.popleft()
+            if not exhausted:
+                try:
+                    nxt_idx = next(index_iter)
+                    pending.append((nxt_idx, pool.submit(build_fn, nxt_idx)))
+                except StopIteration:
+                    exhausted = True
+            yield g_idx, fut.result()
 
 
 def _apply_output_bias_init(model: Wave2BE2ERanker, init_output_bias: Optional[float]) -> None:
@@ -1080,6 +1150,9 @@ def train_and_eval_negative_dates(
     recency_min_weight: float = 0.1,
     dev: torch.device,
     amp: bool = False,
+    compile_model: Optional[bool] = None,
+    num_workers: Optional[int] = None,
+    prefetch_batches: int = 4,
     sync_dir: Optional[Path] = None,
     compute_item_auc_per_epoch: bool = False,
 ) -> Dict[str, Any]:
@@ -1091,7 +1164,13 @@ def train_and_eval_negative_dates(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     on_tpu = is_tpu_device(dev)
+    on_cuda = dev.type == "cuda"
     use_bf16 = bool(amp and supports_native_bf16(dev))
+    if on_cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
     use_due = bool(model_cfg.get("include_due_delta_features", True))
     use_rr44 = bool(
         model_cfg.get(
@@ -1133,14 +1212,25 @@ def train_and_eval_negative_dates(
     np.random.seed(int(seed))
     model = _make_wave2_model(shared_meta, model_cfg, training_aux=True, seed=seed, dev=dev)
     _apply_output_bias_init(model, init_output_bias)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     opt, optimizer_cfg = build_optimizer(
-        [p for p in model.parameters() if p.requires_grad],
+        trainable_params,
         optimizer_name=optimizer_name,
         lr=lr,
         momentum=momentum,
         weight_decay=weight_decay,
         nesterov=nesterov,
     )
+    use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
+    train_model: Any = model
+    compiled_active = False
+    if use_compile and hasattr(torch, "compile"):
+        try:
+            train_model = torch.compile(model, mode="default", dynamic=True)
+            compiled_active = True
+        except Exception as exc:
+            print(f"[v2-neg-train] torch.compile unavailable ({type(exc).__name__}: {exc}); using eager mode.", flush=True)
+            train_model = model
     eff_eta_min = min(float(STAGE2_ETA_MIN), float(optimizer_cfg["lr"]) * 0.01)
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
 
@@ -1230,6 +1320,13 @@ def train_and_eval_negative_dates(
 
     n_pos = len(tr_pos_meta["customer_ids"])
     n_neg = len(neg_tr_meta["customer_ids"])
+    n_bn_total = int(tr_pos_meta["allowed_bn"].shape[1])
+    eff_workers = (
+        (2 if (on_cuda and (n_pos + n_neg) >= 1024) else 0)
+        if num_workers is None
+        else max(0, int(num_workers))
+    )
+    eff_prefetch = max(1, int(prefetch_batches))
     option_a = bool(model_cfg.get("option_a_unseen_head", True))
     separated_main = bool(model_cfg.get("separated_main_targets", True))
     unseen_head_weight = float(model_cfg.get("unseen_head_weight", 1.0))
@@ -1244,7 +1341,8 @@ def train_and_eval_negative_dates(
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
         f"optA_zero_unseen_w={opt_a_zero_unseen_w}, repeat_rich_44={use_rr44}, "
-        f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}",
+        f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}, "
+        f"compile={compiled_active}, workers={eff_workers}, prefetch={eff_prefetch}",
         flush=True,
     )
 
@@ -1254,63 +1352,102 @@ def train_and_eval_negative_dates(
     epoch_history: List[Dict[str, Any]] = []
     t_train = time.perf_counter()
 
+    has_mh_train = multi_horizon_data is not None and item_horizon_loss_fn is not None
+    use_device_accum = on_tpu or on_cuda
+    use_static_loss = on_tpu or on_cuda
+    cand_transfer_dtype = np.float16 if on_cuda else None
+
+    def _build_cpu_batch(raw_global_idx: np.ndarray):
+        g_idx = raw_global_idx
+        real_b = len(g_idx)
+        vbm_cpu: Optional[torch.Tensor] = None
+        if on_tpu and len(g_idx) < int(batch_size):
+            g_idx, real_b = _pad_global_indices_for_tpu(g_idx, int(batch_size))
+            vbm_cpu = torch.cat(
+                [
+                    torch.ones(real_b, dtype=torch.bool),
+                    torch.zeros(int(batch_size) - real_b, dtype=torch.bool),
+                ]
+            )
+        inp_cpu, meta_cpu = build_mixed_wave2_batch(
+            global_indices=g_idx,
+            pos_meta=tr_pos_meta,
+            neg_meta=neg_tr_meta,
+            pos_cand38_mm=tr_pos_cand38_mm,
+            pos_extra5_mm=tr_pos_extra5_mm,
+            neg_cand38_mm=neg_tr_cand38_mm,
+            neg_extra5_mm=neg_tr_extra5_mm,
+            dev=dev,
+            pos_item_timing2_mm=tr_pos_item_timing2_mm,
+            neg_item_timing2_mm=neg_tr_item_timing2_mm,
+            pos_cust_timing4=tr_pos_cust_timing4,
+            pos_item_last10_mm=tr_pos_item_last10_mm,
+            neg_item_last10_mm=neg_tr_item_last10_mm,
+            pos_cust_extra3=tr_pos_cust_extra3,
+            neg_cust_extra3=neg_tr_cust_extra3,
+            include_due_delta_features=use_due,
+            use_replenishment_timing_43=use_t43,
+            use_repeat_rich_44=use_rr44,
+            product_prior_median_gap_days=prod_gap_prior,
+            product_prior_std_gap_days=prod_std_prior,
+            fallback_cust_median_gap_days=fallback_cust_gap,
+            fallback_cust_std_gap_days=fallback_cust_std,
+            pos_sample_weights=pos_sample_weights,
+            neg_sample_weights=neg_sample_weights,
+            pin_memory=on_cuda,
+            transfer_to_device=False,
+            cand_dtype=cand_transfer_dtype,
+        )
+        mh_cpu = (
+            materialize_mixed_multi_horizon_batch(
+                global_indices=g_idx,
+                n_pos=n_pos,
+                pos_mh=multi_horizon_data["pos_train"],
+                neg_mh=multi_horizon_data["neg_train"],
+                n_bn=n_bn_total,
+                dev=dev,
+                pin_memory=on_cuda,
+                transfer_to_device=False,
+            )
+            if has_mh_train
+            else None
+        )
+        return g_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu
+
     for ep in range(1, int(epochs) + 1):
         ep_t0 = time.perf_counter()
         model.train()
         losses, main_losses, opt_a_losses = [], [], []
-        tpu_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
-        tpu_main_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
-        tpu_opt_a_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if on_tpu else None
-        tpu_steps = 0
-        tpu_main_steps = 0
-        tpu_opt_a_steps = 0
+        dev_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if use_device_accum else None
+        dev_main_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if use_device_accum else None
+        dev_opt_a_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if use_device_accum else None
+        dev_nonfinite = torch.zeros((), dtype=torch.bool, device=dev) if on_cuda else None
+        dev_steps = 0
+        dev_main_steps = 0
+        dev_opt_a_steps = 0
 
         batch_iter = (
             iter_paired_pos_neg_indices(tr_pos_meta["customer_ids"], neg_tr_meta["customer_ids"], batch_size, gen)
             if use_cust_cycle
             else iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
         )
-        for global_idx in batch_iter:
+        for _raw_idx, (global_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu) in _iter_prefetched_batches(
+            batch_iter,
+            _build_cpu_batch,
+            num_workers=eff_workers,
+            prefetch=eff_prefetch,
+        ):
             opt.zero_grad(set_to_none=True)
-            valid_batch_mask: Optional[torch.Tensor] = None
-            real_b = len(global_idx)
-            if on_tpu and len(global_idx) < int(batch_size):
-                global_idx, real_b = _pad_global_indices_for_tpu(global_idx, int(batch_size))
-                valid_batch_mask = torch.cat(
-                    [
-                        torch.ones(real_b, dtype=torch.bool),
-                        torch.zeros(int(batch_size) - real_b, dtype=torch.bool),
-                    ]
-                ).to(dev)
-
-            inp, meta_b = build_mixed_wave2_batch(
-                global_indices=global_idx,
-                pos_meta=tr_pos_meta,
-                neg_meta=neg_tr_meta,
-                pos_cand38_mm=tr_pos_cand38_mm,
-                pos_extra5_mm=tr_pos_extra5_mm,
-                neg_cand38_mm=neg_tr_cand38_mm,
-                neg_extra5_mm=neg_tr_extra5_mm,
-                dev=dev,
-                pos_item_timing2_mm=tr_pos_item_timing2_mm,
-                neg_item_timing2_mm=neg_tr_item_timing2_mm,
-                pos_cust_timing4=tr_pos_cust_timing4,
-                pos_item_last10_mm=tr_pos_item_last10_mm,
-                neg_item_last10_mm=neg_tr_item_last10_mm,
-                pos_cust_extra3=tr_pos_cust_extra3,
-                neg_cust_extra3=neg_tr_cust_extra3,
-                include_due_delta_features=use_due,
-                use_replenishment_timing_43=use_t43,
-                use_repeat_rich_44=use_rr44,
-                product_prior_median_gap_days=prod_gap_prior,
-                product_prior_std_gap_days=prod_std_prior,
-                fallback_cust_median_gap_days=fallback_cust_gap,
-                fallback_cust_std_gap_days=fallback_cust_std,
-                pos_sample_weights=pos_sample_weights,
-                neg_sample_weights=neg_sample_weights,
+            valid_batch_mask = vbm_cpu.to(dev, non_blocking=on_cuda) if vbm_cpu is not None else None
+            inp, meta_b = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=on_cuda)
+            mh_b = (
+                move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=on_cuda)
+                if mh_cpu is not None
+                else None
             )
+
             with wave2_autocast_context(dev, use_bf16):
-                res = model(**inp, prod_inputs=prod_inputs_dev, train_bn_limit=n_train_bn, return_aux=True)
+                res = train_model(**inp, prod_inputs=prod_inputs_dev, train_bn_limit=n_train_bn, return_aux=True)
 
             loss_dict = compute_wave2_weighted_separated_losses(
                 main_logits=res["output"].logits,
@@ -1346,7 +1483,7 @@ def train_and_eval_negative_dates(
                 unseen_head_weight=unseen_head_weight,
                 separated_main_targets=separated_main,
                 sample_weight=meta_b["sample_weight"],
-                static_shapes=on_tpu,
+                static_shapes=use_static_loss,
                 valid_batch_mask=valid_batch_mask,
                 is_negative_date=meta_b["is_negative_date"],
                 include_all_negative_in_unseen=True,
@@ -1355,16 +1492,7 @@ def train_and_eval_negative_dates(
             loss = loss_dict["loss"]
             assert loss is not None
 
-            if multi_horizon_data is not None and item_horizon_loss_fn is not None:
-                n_bn_tot = int(meta_b["allowed_bn"].shape[1])
-                mh_b = materialize_mixed_multi_horizon_batch(
-                    global_indices=global_idx,
-                    n_pos=n_pos,
-                    pos_mh=multi_horizon_data["pos_train"],
-                    neg_mh=multi_horizon_data["neg_train"],
-                    n_bn=n_bn_tot,
-                    dev=dev,
-                )
+            if mh_b is not None and item_horizon_loss_fn is not None:
                 mh_item_loss = compute_multi_horizon_item_losses(
                     main_horizon_logits=res.get("item_horizon_logits"),
                     unseen_horizon_logits=res.get("unseen_item_horizon_logits") if option_a else None,
@@ -1385,7 +1513,7 @@ def train_and_eval_negative_dates(
                     gids_np = all_tr_cust_group_ids[global_idx].copy()
                     if valid_batch_mask is not None:
                         gids_np[real_b:] = -1
-                    gids_t = torch.from_numpy(gids_np).to(dev)
+                    gids_t = torch.from_numpy(gids_np).to(dev, non_blocking=on_cuda)
                     c_valid = mh_b["mh_cust_valid"]
                     if valid_batch_mask is not None:
                         c_valid = c_valid & valid_batch_mask[:, None]
@@ -1400,30 +1528,35 @@ def train_and_eval_negative_dates(
                     )
                     loss = loss + cyc_out["loss"]
 
-            if on_tpu:
+            if use_device_accum:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad], STAGE2_GRAD_CLIP_NORM
-                )
-                tpu_optimizer_step(opt, dev)
-                assert tpu_loss_sum is not None
-                tpu_loss_sum = tpu_loss_sum + loss.detach()
-                tpu_steps += 1
+                grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
+                if on_tpu:
+                    tpu_optimizer_step(opt, dev)
+                else:
+                    opt.step()
+                    assert dev_nonfinite is not None
+                    dev_nonfinite = dev_nonfinite | (~torch.isfinite(loss.detach())) | (~torch.isfinite(grad_norm.detach()))
+                assert dev_loss_sum is not None
+                dev_loss_sum = dev_loss_sum + loss.detach()
+                dev_steps += 1
                 if loss_dict["main_loss"] is not None:
-                    assert tpu_main_loss_sum is not None
-                    tpu_main_loss_sum = tpu_main_loss_sum + loss_dict["main_loss"].detach()
-                    tpu_main_steps += 1
+                    assert dev_main_loss_sum is not None
+                    dev_main_loss_sum = dev_main_loss_sum + loss_dict["main_loss"].detach()
+                    dev_main_steps += 1
                 if loss_dict["option_a_loss"] is not None:
-                    assert tpu_opt_a_loss_sum is not None
-                    tpu_opt_a_loss_sum = tpu_opt_a_loss_sum + loss_dict["option_a_loss"].detach()
-                    tpu_opt_a_steps += 1
+                    assert dev_opt_a_loss_sum is not None
+                    dev_opt_a_loss_sum = dev_opt_a_loss_sum + loss_dict["option_a_loss"].detach()
+                    dev_opt_a_steps += 1
+                # Periodic non-finite guard on CUDA (every 500 steps -> ~4 syncs/epoch instead of ~10,000+)
+                if on_cuda and dev_nonfinite is not None and (dev_steps % 500 == 0):
+                    if bool(dev_nonfinite.item()):
+                        raise FloatingPointError(f"Non-finite loss or grad_norm detected at epoch {ep} step {dev_steps}.")
             else:
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
                 loss.backward()
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad], STAGE2_GRAD_CLIP_NORM
-                )
+                grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
                 if not bool(torch.isfinite(grad_norm)):
                     raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}: {grad_norm}")
                 opt.step()
@@ -1433,16 +1566,19 @@ def train_and_eval_negative_dates(
                 if loss_dict["option_a_loss"] is not None:
                     opt_a_losses.append(float(loss_dict["option_a_loss"].detach().cpu()))
 
-        if on_tpu and tpu_steps > 0:
-            assert tpu_loss_sum is not None
-            tpu_mark_step(dev)
-            losses = [float(tpu_loss_sum.cpu().item()) / tpu_steps]
-            if tpu_main_steps > 0:
-                assert tpu_main_loss_sum is not None
-                main_losses = [float(tpu_main_loss_sum.cpu().item()) / tpu_main_steps]
-            if tpu_opt_a_steps > 0:
-                assert tpu_opt_a_loss_sum is not None
-                opt_a_losses = [float(tpu_opt_a_loss_sum.cpu().item()) / tpu_opt_a_steps]
+        if use_device_accum and dev_steps > 0:
+            assert dev_loss_sum is not None
+            if on_tpu:
+                tpu_mark_step(dev)
+            elif dev_nonfinite is not None and bool(dev_nonfinite.item()):
+                raise FloatingPointError(f"Non-finite loss or grad_norm detected at epoch {ep}.")
+            losses = [float(dev_loss_sum.cpu().item()) / dev_steps]
+            if dev_main_steps > 0:
+                assert dev_main_loss_sum is not None
+                main_losses = [float(dev_main_loss_sum.cpu().item()) / dev_main_steps]
+            if dev_opt_a_steps > 0:
+                assert dev_opt_a_loss_sum is not None
+                opt_a_losses = [float(dev_opt_a_loss_sum.cpu().item()) / dev_opt_a_steps]
         sch.step()
 
         scored = score_combined_pos_neg_validation(
@@ -1470,6 +1606,7 @@ def train_and_eval_negative_dates(
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
+            amp=amp,
         )
         ev = evaluate_pos_neg_scored(
             scored,
@@ -1644,6 +1781,7 @@ def train_and_eval_negative_dates(
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
+            amp=amp,
         )
         ev_full = evaluate_pos_neg_scored(
             scored,
@@ -1667,6 +1805,7 @@ def train_and_eval_negative_dates(
                 product_prior_std_gap_days=prod_std_prior,
                 fallback_cust_median_gap_days=fallback_cust_gap,
                 fallback_cust_std_gap_days=fallback_cust_std,
+                amp=amp,
             )
         if multi_horizon_data is not None and getattr(eval_m, "item_horizon_head", None) is not None:
             ev_full["item_horizon_metrics"] = evaluate_multi_horizon_item_validation(
@@ -1696,6 +1835,7 @@ def train_and_eval_negative_dates(
                 product_prior_std_gap_days=prod_std_prior,
                 fallback_cust_median_gap_days=fallback_cust_gap,
                 fallback_cust_std_gap_days=fallback_cust_std,
+                amp=amp,
             )
         ev_full["epoch"] = int(ck["epoch"])
         final_evals[sel_name] = ev_full
@@ -2112,6 +2252,19 @@ def main() -> None:
     parser.add_argument("--memory-layers", type=int, default=2)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA.")
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="Background CPU batch-prefetch worker threads (default: 2 on CUDA, 0 on CPU/MPS/TPU).",
+    )
+    parser.add_argument(
+        "--prefetch-batches",
+        type=int,
+        default=4,
+        help="Number of prefetched batches queued ahead in pinned host memory (default: 4).",
+    )
     parser.add_argument("--in-memory", action="store_true")
     parser.add_argument("--sync-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -2366,6 +2519,9 @@ def main() -> None:
         recency_half_life_days=None if args.no_recency else float(args.recency_half_life),
         dev=dev,
         amp=args.amp,
+        compile_model=(False if args.no_compile else None),
+        num_workers=args.num_workers,
+        prefetch_batches=args.prefetch_batches,
         sync_dir=args.sync_dir,
     )
     summary["negative_date_cache_manifest"] = neg_manifest

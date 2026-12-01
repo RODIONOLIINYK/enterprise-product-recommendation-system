@@ -24,8 +24,12 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing as mp
+import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -207,6 +211,34 @@ def build_split_multi_horizon_targets(
     }
 
 
+_FORK_MH_CTX: Dict[str, Any] = {}
+
+
+def _mh_split_fork_worker(spec_idx: int) -> Tuple[str, Dict[str, Any]]:
+    fname, meta, boundary = _FORK_MH_CTX["specs"][spec_idx]
+    payload = build_split_multi_horizon_targets(
+        _FORK_MH_CTX["dev_purchases"],
+        _FORK_MH_CTX["universe"],
+        customer_ids=meta["customer_ids"],
+        prediction_days=meta["prediction_days"],
+        split_end=boundary,
+        test_start=_FORK_MH_CTX["test_start"],
+    )
+    atomic_torch_save(payload, _FORK_MH_CTX["cache_dir"] / fname)
+    ct = payload["cust_targets"].numpy()
+    cv = payload["cust_valid"].numpy()
+    stat = {
+        "rows": int(ct.shape[0]),
+        "cust_valid_counts": [int(cv[:, i].sum()) for i in range(NUM_CUST_CYCLE_HORIZONS)],
+        "cust_pos_rates": [
+            round(float(ct[cv[:, i], i].mean()), 4) if int(cv[:, i].sum()) > 0 else None
+            for i in range(NUM_CUST_CYCLE_HORIZONS)
+        ],
+        "item_nnz": [int(len(idx)) for idx in payload["item_csr_indices"]],
+    }
+    return fname, stat
+
+
 def build_or_load_multi_horizon_cache(
     *,
     shared_meta: Mapping[str, Any],
@@ -279,27 +311,52 @@ def build_or_load_multi_horizon_cache(
         ("neg_val.pt", neg_va_meta, test_start),
     )
     stats: Dict[str, Any] = {}
-    for fname, meta, boundary in specs:
-        payload = build_split_multi_horizon_targets(
-            dev_purchases,
-            universe,
-            customer_ids=meta["customer_ids"],
-            prediction_days=meta["prediction_days"],
-            split_end=boundary,
+    total_rows = sum(len(meta["customer_ids"]) for _, meta, _ in specs)
+    can_fork = (
+        sys.platform == "linux"
+        and total_rows >= 4000
+        and (os.cpu_count() or 1) >= 4
+        and not (torch.cuda.is_available() and torch.cuda.is_initialized())
+    )
+    if can_fork:
+        n_workers = min(len(specs), max(2, (os.cpu_count() or 2) - 2))
+        _FORK_MH_CTX.clear()
+        _FORK_MH_CTX.update(
+            dev_purchases=dev_purchases,
+            universe=universe,
+            specs=specs,
+            cache_dir=cache_dir,
             test_start=test_start,
         )
-        atomic_torch_save(payload, cache_dir / fname)
-        ct = payload["cust_targets"].numpy()
-        cv = payload["cust_valid"].numpy()
-        stats[fname] = {
-            "rows": int(ct.shape[0]),
-            "cust_valid_counts": [int(cv[:, i].sum()) for i in range(NUM_CUST_CYCLE_HORIZONS)],
-            "cust_pos_rates": [
-                round(float(ct[cv[:, i], i].mean()), 4) if int(cv[:, i].sum()) > 0 else None
-                for i in range(NUM_CUST_CYCLE_HORIZONS)
-            ],
-            "item_nnz": [int(len(idx)) for idx in payload["item_csr_indices"]],
-        }
+        try:
+            ctx = mp.get_context("fork")
+            with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+                for fname, stat in ex.map(_mh_split_fork_worker, range(len(specs))):
+                    stats[fname] = stat
+        finally:
+            _FORK_MH_CTX.clear()
+    else:
+        for fname, meta, boundary in specs:
+            payload = build_split_multi_horizon_targets(
+                dev_purchases,
+                universe,
+                customer_ids=meta["customer_ids"],
+                prediction_days=meta["prediction_days"],
+                split_end=boundary,
+                test_start=test_start,
+            )
+            atomic_torch_save(payload, cache_dir / fname)
+            ct = payload["cust_targets"].numpy()
+            cv = payload["cust_valid"].numpy()
+            stats[fname] = {
+                "rows": int(ct.shape[0]),
+                "cust_valid_counts": [int(cv[:, i].sum()) for i in range(NUM_CUST_CYCLE_HORIZONS)],
+                "cust_pos_rates": [
+                    round(float(ct[cv[:, i], i].mean()), 4) if int(cv[:, i].sum()) > 0 else None
+                    for i in range(NUM_CUST_CYCLE_HORIZONS)
+                ],
+                "item_nnz": [int(len(idx)) for idx in payload["item_csr_indices"]],
+            }
 
     manifest = {
         "version": MULTI_HORIZON_CACHE_VERSION,
@@ -333,25 +390,28 @@ def materialize_mixed_multi_horizon_batch(
     neg_mh: Mapping[str, Any],
     n_bn: int,
     dev: torch.device,
+    pin_memory: bool = False,
+    transfer_to_device: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """Materialize `(B, 4, n_bn)` bool item targets + `(B, 8)` customer cycle targets for a mixed batch."""
-    b_size = len(global_indices)
-    is_neg = global_indices >= n_pos
+    idx_np = np.asarray(global_indices, dtype=np.int64)
+    b_size = len(idx_np)
+    is_neg = idx_np >= n_pos
     pos_sel = np.where(~is_neg)[0]
     neg_sel = np.where(is_neg)[0]
-    pos_local = global_indices[pos_sel]
-    neg_local = global_indices[neg_sel] - n_pos
+    pos_local = idx_np[pos_sel]
+    neg_local = idx_np[neg_sel] - n_pos
 
     cust_targets = torch.zeros((b_size, NUM_CUST_CYCLE_HORIZONS), dtype=torch.bool)
     cust_valid = torch.zeros((b_size, NUM_CUST_CYCLE_HORIZONS), dtype=torch.bool)
     item_valid = torch.zeros((b_size, NUM_ITEM_FUTURE_HORIZONS), dtype=torch.bool)
-    item_targets = torch.zeros((b_size, NUM_ITEM_FUTURE_HORIZONS, n_bn), dtype=torch.bool)
+    item_targets_np = np.zeros((b_size, NUM_ITEM_FUTURE_HORIZONS, n_bn), dtype=np.bool_)
 
     def _fill(slot_positions: np.ndarray, local_rows: np.ndarray, src: Mapping[str, Any]) -> None:
         if len(slot_positions) == 0:
             return
-        row_t = torch.from_numpy(local_rows.astype(np.int64))
-        slot_t = torch.from_numpy(slot_positions.astype(np.int64))
+        row_t = torch.from_numpy(local_rows.astype(np.int64, copy=False))
+        slot_t = torch.from_numpy(slot_positions.astype(np.int64, copy=False))
         cust_targets[slot_t] = src["cust_targets"][row_t]
         cust_valid[slot_t] = src["cust_valid"][row_t]
         item_valid[slot_t] = src["item_valid"][row_t]
@@ -360,22 +420,48 @@ def materialize_mixed_multi_horizon_batch(
         for h_i in range(NUM_ITEM_FUTURE_HORIZONS):
             h_indptr = indptr[h_i]
             h_idx = indices_list[h_i]
-            for s_pos, l_row in zip(slot_positions, local_rows, strict=True):
-                a = int(h_indptr[l_row])
-                b = int(h_indptr[l_row + 1])
-                if b > a:
-                    cols = torch.from_numpy(h_idx[a:b].astype(np.int64))
-                    item_targets[int(s_pos), h_i, cols] = True
+            starts = h_indptr[local_rows]
+            ends = h_indptr[local_rows + 1]
+            counts = ends - starts
+            total_nnz = int(counts.sum())
+            if total_nnz <= 0:
+                continue
+            nz = counts > 0
+            nz_slots = slot_positions[nz]
+            nz_starts = starts[nz]
+            nz_counts = counts[nz]
+            row_ids = np.repeat(nz_slots, nz_counts)
+            cum = np.cumsum(nz_counts) - nz_counts
+            within = np.arange(total_nnz, dtype=np.int64) - np.repeat(cum, nz_counts)
+            gather_idx = np.repeat(nz_starts, nz_counts) + within
+            col_ids = h_idx[gather_idx].astype(np.int64, copy=False)
+            item_targets_np[row_ids, h_i, col_ids] = True
 
     _fill(pos_sel, pos_local, pos_mh)
     _fill(neg_sel, neg_local, neg_mh)
 
-    return {
-        "mh_cust_targets": cust_targets.to(dev),
-        "mh_cust_valid": cust_valid.to(dev),
-        "mh_item_valid": item_valid.to(dev),
-        "mh_item_targets": item_targets.to(dev),
+    mh_cpu = {
+        "mh_cust_targets": cust_targets,
+        "mh_cust_valid": cust_valid,
+        "mh_item_valid": item_valid,
+        "mh_item_targets": torch.from_numpy(item_targets_np),
     }
+    if pin_memory and dev.type == "cuda":
+        mh_cpu = {k: v.pin_memory() for k, v in mh_cpu.items()}
+    if not transfer_to_device:
+        return mh_cpu
+    return move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=bool(pin_memory and dev.type == "cuda"))
+
+
+def move_multi_horizon_batch_to_device(
+    mh_cpu: Mapping[str, torch.Tensor],
+    dev: torch.device,
+    *,
+    non_blocking: bool = True,
+) -> Dict[str, torch.Tensor]:
+    """Transfer materialized multi-horizon target tensors to `dev`."""
+    nb = bool(non_blocking and dev.type == "cuda")
+    return {k: v.to(dev, non_blocking=nb) for k, v in mh_cpu.items()}
 
 
 def iter_paired_pos_neg_indices(
@@ -659,16 +745,22 @@ def evaluate_multi_horizon_item_validation(
     product_prior_std_gap_days: Optional[np.ndarray] = None,
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
+    amp: bool = False,
 ) -> Dict[str, Any]:
     """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
     from .confident_metrics import _safe_auc
     from .negative_dates import build_mixed_wave2_batch
+    from .wave2_utils import supports_native_bf16, wave2_autocast_context
 
     if getattr(model, "item_horizon_head", None) is None:
         return {}
 
     model.eval()
-    v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    use_bf16 = bool(amp and supports_native_bf16(dev))
+    on_cuda = dev.type == "cuda"
+    with wave2_autocast_context(dev, use_bf16):
+        v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    eval_bs = max(int(batch_size), 256) if on_cuda else int(batch_size)
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
     n_tot = n_pos + n_neg
@@ -697,8 +789,8 @@ def evaluate_multi_horizon_item_validation(
     pos_win_unbought_maxp: List[List[float]] = [[] for _ in range(n_h)]
 
     all_idx = np.arange(n_tot, dtype=np.int64)
-    for start in range(0, n_tot, int(batch_size)):
-        idx = all_idx[start : start + int(batch_size)]
+    for start in range(0, n_tot, eval_bs):
+        idx = all_idx[start : start + eval_bs]
         inp, meta_b = build_mixed_wave2_batch(
             global_indices=idx,
             pos_meta=va_pos_meta,
@@ -722,11 +814,20 @@ def evaluate_multi_horizon_item_validation(
             product_prior_std_gap_days=product_prior_std_gap_days,
             fallback_cust_median_gap_days=fallback_cust_median_gap_days,
             fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+            pin_memory=on_cuda,
+            cand_dtype=(np.float16 if on_cuda else None),
         )
         mh_b = materialize_mixed_multi_horizon_batch(
-            global_indices=idx, n_pos=n_pos, pos_mh=va_pos_mh, neg_mh=va_neg_mh, n_bn=n_bn, dev=dev
+            global_indices=idx,
+            n_pos=n_pos,
+            pos_mh=va_pos_mh,
+            neg_mh=va_neg_mh,
+            n_bn=n_bn,
+            dev=dev,
+            pin_memory=on_cuda,
         )
-        res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+        with wave2_autocast_context(dev, use_bf16):
+            res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
         mh_main = res["item_horizon_logits"]
         mh_unseen = res["unseen_item_horizon_logits"]
         if mh_main is None:
@@ -748,19 +849,19 @@ def evaluate_multi_horizon_item_validation(
             bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_h.float(), reduction="none")
             brier = (probs - tgt_h.float()).pow(2)
 
-            bce_sum[h_i] += float(bce[alw_h].double().sum().item())
-            brier_sum[h_i] += float(brier[alw_h].double().sum().item())
+            bce_sum[h_i] += float(bce[alw_h].sum().item())
+            brier_sum[h_i] += float(brier[alw_h].sum().item())
             n_items[h_i] += int(alw_h.sum().item())
 
             pos_m = tgt_h & alw_h
             neg_m = (~tgt_h) & alw_h
             if bool(pos_m.any()):
-                pos_prob_sum[h_i] += float(probs[pos_m].double().sum().item())
+                pos_prob_sum[h_i] += float(probs[pos_m].sum().item())
                 pos_cnt[h_i] += int(pos_m.sum().item())
             if bool(neg_m.any()):
                 neg_probs = probs[neg_m]
-                neg_prob_sum[h_i] += float(neg_probs.double().sum().item())
-                neg_bce_sum[h_i] += float(bce[neg_m].double().sum().item())
+                neg_prob_sum[h_i] += float(neg_probs.sum().item())
+                neg_bce_sum[h_i] += float(bce[neg_m].sum().item())
                 neg_cnt[h_i] += int(neg_m.sum().item())
                 neg_cfp50[h_i] += int((neg_probs >= 0.5).sum().item())
                 neg_cfp80[h_i] += int((neg_probs >= 0.8).sum().item())

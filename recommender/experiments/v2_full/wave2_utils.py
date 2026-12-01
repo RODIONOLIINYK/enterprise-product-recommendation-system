@@ -161,7 +161,9 @@ SEQUENCE_PAYLOAD_KEYS: Tuple[str, ...] = (
 
 def noisy_or_date_loss(logits, candidate_mask, is_negative_date, sample_weight=None):
     """Weighted basket NLL on the routed logits, including underflow-scale positive dates."""
-    dtype = torch.float64 if logits.device.type in ("cpu", "cuda") and not is_tpu_device(logits.device) else torch.float32
+    # Keep float64 on CPU for reference precision; use float32 on CUDA/TPU/MPS
+    # (Ada/L4 has 1:64 FP64 throughput and log-space handling below prevents float32 underflow).
+    dtype = torch.float64 if logits.device.type == "cpu" else torch.float32
     z = torch.where(candidate_mask, logits, 0.0).to(dtype)
     nonempty = candidate_mask.any(dim=1)
     s = F.softplus(z).masked_fill(~candidate_mask, 0).sum(dim=1)
@@ -281,7 +283,9 @@ class WeightedRankerLoss(nn.Module):
             cmask = candidate_mask
 
         on_tpu = is_tpu_device(logits.device)
-        do_checks = (not on_tpu) if strict_checks is None else bool(strict_checks)
+        on_cuda = logits.device.type == "cuda"
+        # Skip implicit device->host `.any()/.all()` sync checks on CUDA/TPU unless explicitly requested.
+        do_checks = (not (on_tpu or on_cuda)) if strict_checks is None else bool(strict_checks)
         if do_checks:
             if not bool(torch.isfinite(logits[cmask]).all()):
                 raise ValueError("Valid candidate logits must be finite.")
@@ -307,8 +311,8 @@ class WeightedRankerLoss(nn.Module):
         safe_logits = torch.where(cmask, logits, torch.zeros_like(logits))
         safe_targets = torch.where(cmask, targets, torch.zeros_like(targets))
 
-        # Use float64 accumulation on CPU/CUDA (overflow-proof); float32 on TPU (no native fp64).
-        acc_dtype = torch.float32 if on_tpu or logits.device.type == "mps" else torch.float64
+        # Use float64 on CPU; float32 on CUDA/TPU/MPS (avoids 1:64 FP64 stalls on L4/Ada GPUs).
+        acc_dtype = torch.float32 if (on_tpu or on_cuda or logits.device.type == "mps") else torch.float64
         pos_mask = (safe_targets > 0.5) & cmask
         row_has_pos = pos_mask.any(dim=-1)
         row_has_valid_1d = cmask.any(dim=-1)

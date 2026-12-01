@@ -2840,3 +2840,134 @@ def test_colab_notebook_syntax_cache_guard_and_tpu_head_losses(tmp_path: Path, m
     assert ep0["main_loss"] > 0.0
     assert ep0["option_a_loss"] > 0.0
     assert "main=0.000" not in out_txt and "optA=0.000" not in out_txt
+
+
+def test_l4_pipeline_optimizations_parity_and_determinism():
+    """Verify fast in-place float16 batch assembly, vectorized MH CSR scatter, and ordered prefetcher parity."""
+    from recommender.experiments.v2_full.multi_horizon import (
+        materialize_mixed_multi_horizon_batch,
+        move_multi_horizon_batch_to_device,
+    )
+    from recommender.experiments.v2_full.negative_dates import (
+        build_mixed_wave2_batch,
+        move_mixed_batch_to_device,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _iter_prefetched_batches
+
+    n_bn, n_tr_bn, seq_len = 16, 12, 8
+    tr_base = int((pd.Timestamp("2025-11-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=401
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=402
+    )
+    for m in (tr_p, tr_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 16)
+    rng = np.random.default_rng(403)
+    it2_p = rng.random((10, n_bn, 2)).astype(np.float16)
+    it2_n = rng.random((10, n_bn, 2)).astype(np.float16)
+    l10_p = rng.random((10, n_bn)).astype(np.float16)
+    l10_n = rng.random((10, n_bn)).astype(np.float16)
+    cu4_p = torch.randn((10, 4), dtype=torch.float32)
+    cu4_n = torch.randn((10, 4), dtype=torch.float32)
+    ce3_p = torch.randn((10, 3), dtype=torch.float32)
+    ce3_n = torch.randn((10, 3), dtype=torch.float32)
+    tr_n["cust_timing_4"] = cu4_n
+    tr_n["cust_extra_3"] = ce3_n
+    g_idx = np.array([0, 12, 3, 19, 7, 10, 1, 15], dtype=np.int64)
+    dev = torch.device("cpu")
+
+    # 1. Fast float16 in-place assembly + move_mixed_batch_to_device matches float32 path identically (43D & 44D)
+    for use_rr44 in (False, True):
+        inp_ref, meta_ref = build_mixed_wave2_batch(
+            global_indices=g_idx,
+            pos_meta=tr_p,
+            neg_meta=tr_n,
+            pos_cand38_mm=tr_p_c38,
+            pos_extra5_mm=tr_p_e5,
+            neg_cand38_mm=tr_n_c38,
+            neg_extra5_mm=tr_n_e5,
+            dev=dev,
+            pos_item_timing2_mm=it2_p,
+            neg_item_timing2_mm=it2_n,
+            pos_cust_timing4=cu4_p,
+            pos_item_last10_mm=l10_p if use_rr44 else None,
+            neg_item_last10_mm=l10_n if use_rr44 else None,
+            pos_cust_extra3=ce3_p if use_rr44 else None,
+            neg_cust_extra3=ce3_n if use_rr44 else None,
+            include_due_delta_features=True,
+            use_replenishment_timing_43=True,
+            use_repeat_rich_44=use_rr44,
+        )
+        inp_cpu, meta_cpu = build_mixed_wave2_batch(
+            global_indices=g_idx,
+            pos_meta=tr_p,
+            neg_meta=tr_n,
+            pos_cand38_mm=tr_p_c38,
+            pos_extra5_mm=tr_p_e5,
+            neg_cand38_mm=tr_n_c38,
+            neg_extra5_mm=tr_n_e5,
+            dev=dev,
+            pos_item_timing2_mm=it2_p,
+            neg_item_timing2_mm=it2_n,
+            pos_cust_timing4=cu4_p,
+            pos_item_last10_mm=l10_p if use_rr44 else None,
+            neg_item_last10_mm=l10_n if use_rr44 else None,
+            pos_cust_extra3=ce3_p if use_rr44 else None,
+            neg_cust_extra3=ce3_n if use_rr44 else None,
+            include_due_delta_features=True,
+            use_replenishment_timing_43=True,
+            use_repeat_rich_44=use_rr44,
+            transfer_to_device=False,
+            cand_dtype=np.float16,
+        )
+        assert inp_cpu["candidate_features"].dtype == torch.float16
+        inp_fast, meta_fast = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=False)
+        assert inp_fast["candidate_features"].dtype == torch.float32
+        assert torch.equal(inp_fast["candidate_features"], inp_ref["candidate_features"])
+        assert torch.equal(inp_fast["customer_features"], inp_ref["customer_features"])
+        assert meta_fast["allowed_bn"].data_ptr() == inp_fast["candidate_mask"].data_ptr()
+
+    # 2. Vectorized CSR multi-horizon materialization matches brute-force loop exactly
+    def _mk_mh(seed_v: int):
+        r = np.random.default_rng(seed_v)
+        indptr = np.zeros((4, 11), dtype=np.int64)
+        idx_lists = []
+        for h in range(4):
+            flat = []
+            for row in range(10):
+                k = int(r.integers(0, 4))
+                if k > 0:
+                    flat.extend(sorted(r.choice(n_bn, size=k, replace=False).tolist()))
+                indptr[h, row + 1] = len(flat)
+            idx_lists.append(torch.tensor(flat, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((10, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((10, 8), dtype=torch.bool),
+            "item_valid": torch.ones((10, 4), dtype=torch.bool),
+            "item_csr_indptr": torch.from_numpy(indptr),
+            "item_csr_indices": idx_lists,
+        }
+
+    mh_p, mh_n = _mk_mh(501), _mk_mh(502)
+    mh_cpu = materialize_mixed_multi_horizon_batch(
+        global_indices=g_idx, n_pos=10, pos_mh=mh_p, neg_mh=mh_n, n_bn=n_bn, dev=dev, transfer_to_device=False
+    )
+    mh_dev = move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=False)
+    expected = torch.zeros((len(g_idx), 4, n_bn), dtype=torch.bool)
+    for slot, gi in enumerate(g_idx.tolist()):
+        src = mh_p if gi < 10 else mh_n
+        lrow = gi if gi < 10 else gi - 10
+        for h in range(4):
+            a = int(src["item_csr_indptr"][h, lrow])
+            b = int(src["item_csr_indptr"][h, lrow + 1])
+            for c in src["item_csr_indices"][h][a:b].tolist():
+                expected[slot, h, int(c)] = True
+    assert torch.equal(mh_dev["mh_item_targets"], expected)
+
+    # 3. Ordered background prefetcher preserves exact FIFO determinism across threads
+    batches = [np.array([i, i + 100], dtype=np.int64) for i in range(15)]
+    seq_out = [b.tolist() for _, b in _iter_prefetched_batches(iter(batches), lambda x: x * 2, num_workers=0, prefetch=1)]
+    par_out = [b.tolist() for _, b in _iter_prefetched_batches(iter(batches), lambda x: x * 2, num_workers=2, prefetch=4)]
+    assert par_out == seq_out

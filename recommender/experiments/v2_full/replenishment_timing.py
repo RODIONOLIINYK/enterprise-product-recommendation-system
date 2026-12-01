@@ -31,9 +31,13 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import json
 import math
+import multiprocessing as mp
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -1080,6 +1084,178 @@ def fallback_item_last10_from_sequence(
     return out
 
 
+_FORK_RR_CTX: Dict[str, Any] = {}
+
+
+def _compute_repeat_rich_for_customers(
+    cids_subset: Sequence[str],
+    *,
+    queries_by_cid: Mapping[str, List[Tuple[int, str, int]]],
+    cust_days_by_cid: Mapping[str, List[int]],
+    item_days_by_cid: Mapping[str, Dict[int, List[int]]],
+    cutoff_day: int,
+    day_cust_prior: Mapping[int, Tuple[float, float]],
+    day_item_prior: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    fb_cust_med: float,
+    fb_cust_std: float,
+    prod_med_prior: np.ndarray,
+    prod_std_prior: np.ndarray,
+    allowed_mats: Mapping[str, Optional[np.ndarray]],
+    item_mms: Mapping[str, np.memmap],
+) -> List[Tuple[str, int, float, float, float]]:
+    """Compute exact `< q_day` `cust_extra_3` & write `item_last10` memmap rows for a disjoint set of customers."""
+    results: List[Tuple[str, int, float, float, float]] = []
+    for cid in cids_subset:
+        c_all_days = cust_days_by_cid.get(cid)
+        if not c_all_days:
+            continue
+        q_list = queries_by_cid[cid]
+        c_all_items = item_days_by_cid.get(cid)
+
+        # Streaming pointer per customer + per item (exact match to global chronological pass)
+        c_ptr = 0
+        n_c_all = len(c_all_days)
+        c_dirty = False
+        c_med_cached = 0.0
+        c_raw_std_k2 = 0.0
+        c_sigma_ge3 = 0.0
+
+        # Per-item streaming state: [all_days, ptr, dirty, med, raw_std_k2, sigma_ge3]
+        active_items: Dict[int, List[Any]] = {}
+        item_events_sorted: List[Tuple[int, int]] = []
+        if c_all_items:
+            for bn_i, d_list in c_all_items.items():
+                for d_val in d_list:
+                    item_events_sorted.append((d_val, bn_i))
+            item_events_sorted.sort(key=lambda t: t[0])
+        ie_ptr = 0
+        n_ie = len(item_events_sorted)
+
+        for q_day, s_name, row_i in q_list:
+            while c_ptr < n_c_all and c_all_days[c_ptr] < q_day:
+                c_ptr += 1
+                if c_ptr >= 2:
+                    c_dirty = True
+            while ie_ptr < n_ie and item_events_sorted[ie_ptr][0] < q_day:
+                e_day, bn_i = item_events_sorted[ie_ptr]
+                st = active_items.get(bn_i)
+                if st is None:
+                    active_items[bn_i] = [[e_day], False, 0.0, 0.0, 0.0]
+                else:
+                    st[0].append(e_day)
+                    st[1] = True
+                ie_ptr += 1
+
+            if c_ptr == 0:
+                continue
+            is_train_q = q_day < cutoff_day
+            if c_ptr == 1:
+                c_med, c_sigma = day_cust_prior[q_day] if is_train_q else (fb_cust_med, fb_cust_std)
+            else:
+                if c_dirty:
+                    gaps = np.diff(c_all_days[:c_ptr])
+                    k = len(gaps)
+                    c_med_cached = max(1.0, float(np.median(gaps)))
+                    if k == 2:
+                        c_raw_std_k2 = float(np.std(gaps.astype(np.float64), ddof=0))
+                    elif k >= 3:
+                        c_sigma_ge3 = robust_gap_std(gaps, fallback_std=15.0)
+                    c_dirty = False
+                c_med = c_med_cached
+                if c_ptr >= 4:
+                    c_sigma = c_sigma_ge3
+                else:
+                    fb_s = day_cust_prior[q_day][1] if is_train_q else fb_cust_std
+                    fb_c = float(np.clip(fb_s, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
+                    if c_ptr == 2:
+                        c_sigma = fb_c
+                    else:
+                        c_sigma = float(
+                            np.clip(0.5 * c_raw_std_k2 + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS)
+                        )
+            c_reg = float(c_med / (c_med + c_sigma))
+
+            last10_start = c_all_days[c_ptr - 10] if c_ptr >= 10 else c_all_days[0]
+            last10_denom = float(min(10, c_ptr))
+
+            max_peak = 0.0
+            sum_peak = 0.0
+            if active_items:
+                mm_row = item_mms[s_name][row_i]
+                alw_mat = allowed_mats[s_name]
+                alw_row = alw_mat[row_i] if alw_mat is not None else None
+                im_med_arr, im_std_arr = day_item_prior[q_day] if is_train_q else (prod_med_prior, prod_std_prior)
+                for bn_i, st in active_items.items():
+                    i_days = st[0]
+                    n_d = len(i_days)
+                    cnt_last10 = n_d - bisect_left(i_days, last10_start)
+                    if cnt_last10 > 0:
+                        mm_row[bn_i] = min(1.0, cnt_last10 / last10_denom)
+                    if alw_row is not None and not bool(alw_row[bn_i]):
+                        continue
+                    age = q_day - i_days[-1]
+                    if n_d == 1:
+                        i_med = float(im_med_arr[bn_i])
+                        i_sigma = float(im_std_arr[bn_i])
+                    else:
+                        if st[1]:
+                            gaps = np.diff(i_days)
+                            k = len(gaps)
+                            st[2] = max(1.0, float(np.median(gaps)))
+                            if k == 2:
+                                st[3] = float(np.std(gaps.astype(np.float64), ddof=0))
+                            elif k >= 3:
+                                st[4] = robust_gap_std(gaps, fallback_std=15.0)
+                            st[1] = False
+                        i_med = st[2]
+                        if n_d >= 4:
+                            i_sigma = st[4]
+                        else:
+                            fb_c = float(
+                                np.clip(float(im_std_arr[bn_i]), MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS)
+                            )
+                            if n_d == 2:
+                                i_sigma = fb_c
+                            else:
+                                i_sigma = float(
+                                    np.clip(0.5 * st[3] + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS)
+                                )
+                    z = (age - i_med) / i_sigma
+                    peak = math.exp(-0.5 * min(z * z, 60.0))
+                    if peak > max_peak:
+                        max_peak = peak
+                    sum_peak += peak
+
+            results.append((s_name, row_i, c_reg, max_peak, min(1.0, math.log1p(sum_peak) / _LOG1P_50)))
+    return results
+
+
+def _repeat_rich_fork_worker(cids_chunk: List[str]) -> List[Tuple[str, int, float, float, float]]:
+    ctx = _FORK_RR_CTX
+    item_mms = {s_name: np.lib.format.open_memmap(path, mode="r+") for s_name, path in ctx["item_out_paths"].items()}
+    try:
+        out = _compute_repeat_rich_for_customers(
+            cids_chunk,
+            queries_by_cid=ctx["queries_by_cid"],
+            cust_days_by_cid=ctx["cust_days_by_cid"],
+            item_days_by_cid=ctx["item_days_by_cid"],
+            cutoff_day=ctx["cutoff_day"],
+            day_cust_prior=ctx["day_cust_prior"],
+            day_item_prior=ctx["day_item_prior"],
+            fb_cust_med=ctx["fb_cust_med"],
+            fb_cust_std=ctx["fb_cust_std"],
+            prod_med_prior=ctx["prod_med_prior"],
+            prod_std_prior=ctx["prod_std_prior"],
+            allowed_mats=ctx["allowed_mats"],
+            item_mms=item_mms,
+        )
+        for mm in item_mms.values():
+            mm.flush()
+        return out
+    finally:
+        del item_mms
+
+
 def compute_repeat_rich_arrays(
     *,
     dev_purchases: pd.DataFrame,
@@ -1089,6 +1265,7 @@ def compute_repeat_rich_arrays(
     splits: Mapping[str, Mapping[str, Any]],
     item_out_paths: Mapping[str, Path],
     test_start: pd.Timestamp = TEST_START_V2,
+    max_workers: int = 8,
 ) -> Dict[str, torch.Tensor]:
     """Compute strictly causal `< query_day` `cust_extra_3` (`(N, 3)` fp32) & `item_last10` (`(N, C)` fp16) across splits.
 
@@ -1096,6 +1273,7 @@ def compute_repeat_rich_arrays(
     - `item_last10`: `user_bn_last_10_ord_share` = (# of client's last 10 order-days containing bn) / min(10, n_orders)
     Uses exact expanding `< query_day` priors for train rows (`q_day < cutoff_day`) and frozen completed
     `< train_cutoff` priors for validation rows (`q_day >= cutoff_day`), never touching held-out test (`>= test_start`).
+    Parallelizes across disjoint customer subsets via memory-bounded Linux CoW `fork` workers when available.
     """
     test_start_ts = pd.Timestamp(test_start).normalize()
     cutoff_ts = pd.Timestamp(priors["train_cutoff"]).normalize()
@@ -1109,7 +1287,7 @@ def compute_repeat_rich_arrays(
     fb_cust_med = float(priors["global_cust_median_gap_days"])
     fb_cust_std = float(priors["global_cust_std_gap_days"])
 
-    df = dev_purchases.copy()
+    df = dev_purchases[["customer_id", "purchase_date", "product_id"]].copy()
     df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
     if not bool(df["purchase_date"].lt(test_start_ts).all()):
         raise ValueError(f"Held-out test event (>= {test_start_ts.date()}) leaked into dev_purchases!")
@@ -1118,25 +1296,40 @@ def compute_repeat_rich_arrays(
     df["day"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
     df["bn_idx"] = df["product_id"].map(lambda p: pid_map[p][0] if p in pid_map else -1).astype(np.int64)
 
+    # 1. Per-customer sorted unique order days & per-(customer, bn) sorted unique order days
+    cust_days_by_cid: Dict[str, List[int]] = {}
     cust_day_events: Dict[int, List[str]] = defaultdict(list)
-    for day_val, grp in df[["day", "customer_id"]].drop_duplicates().groupby("day", sort=True):
+    c_dedup = df[["customer_id", "day"]].drop_duplicates().sort_values(["customer_id", "day"], kind="mergesort")
+    for cid, grp in c_dedup.groupby("customer_id", sort=False):
+        d_list = grp["day"].tolist()
+        cust_days_by_cid[str(cid)] = d_list
+    c_train = c_dedup.loc[c_dedup["day"] < cutoff_day]
+    for day_val, grp in c_train.groupby("day", sort=True):
         cust_day_events[int(day_val)] = grp["customer_id"].tolist()
 
     df_bn = df.loc[df["bn_idx"] >= 0]
+    item_days_by_cid: Dict[str, Dict[int, List[int]]] = defaultdict(dict)
     bn_day_events: Dict[int, List[Tuple[str, int]]] = defaultdict(list)
     if not df_bn.empty:
-        agg_bn = df_bn[["day", "customer_id", "bn_idx"]].drop_duplicates().sort_values(["day", "customer_id", "bn_idx"])
-        for day_val, grp in agg_bn.groupby("day", sort=True):
+        agg_bn = (
+            df_bn[["customer_id", "bn_idx", "day"]]
+            .drop_duplicates()
+            .sort_values(["customer_id", "bn_idx", "day"], kind="mergesort")
+        )
+        for (cid, bn_i), grp in agg_bn.groupby(["customer_id", "bn_idx"], sort=False):
+            item_days_by_cid[str(cid)][int(bn_i)] = grp["day"].tolist()
+        bn_train = agg_bn.loc[agg_bn["day"] < cutoff_day]
+        for day_val, grp in bn_train.groupby("day", sort=True):
             bn_day_events[int(day_val)] = list(
                 zip(grp["customer_id"].tolist(), grp["bn_idx"].astype(int).tolist(), strict=True)
             )
 
-    event_days_sorted = sorted(set(cust_day_events.keys()) | set(bn_day_events.keys()))
-
+    # 2. Gather queries grouped by customer & pre-create zero-initialized memmaps
     cust_extra_out: Dict[str, np.ndarray] = {}
-    item_mms: Dict[str, np.memmap] = {}
     allowed_mats: Dict[str, Optional[np.ndarray]] = {}
-    queries: List[Tuple[int, str, int, str]] = []
+    queries_by_cid: Dict[str, List[Tuple[int, str, int]]] = defaultdict(list)
+    train_query_days_set = set()
+    total_queries = 0
     limit_day = (test_start_ts - PURCHASE_DATE_ORIGIN).days
     for s_name, meta in splits.items():
         cids = list(meta["customer_ids"])
@@ -1150,6 +1343,7 @@ def compute_repeat_rich_arrays(
             raise ValueError("Repeat-rich timing query outside development dates")
         qdays = query_days.long().tolist()
         n_rows = len(cids)
+        total_queries += n_rows
         cust_extra_out[s_name] = np.zeros((n_rows, 3), dtype=np.float32)
         alw = meta.get("allowed_bn")
         allowed_mats[s_name] = alw.detach().cpu().numpy().astype(bool) if alw is not None else None
@@ -1161,138 +1355,115 @@ def compute_repeat_rich_arrays(
             shape=(n_rows, n_bn),
         )
         mm[:] = 0.0
-        item_mms[s_name] = mm
-        for row_i, (cid, qd) in enumerate(zip(cids, qdays, strict=True)):
-            queries.append((int(qd), s_name, row_i, str(cid)))
-
-    queries.sort(key=lambda t: t[0])
-
-    # cust_state[cid] = [days_list, dirty, med, raw_std_k2, sigma_ge3]
-    cust_state: Dict[str, List[Any]] = {}
-    # item_state[cid][bn_idx] = [days_list, dirty, med, raw_std_k2, sigma_ge3]
-    item_state: Dict[str, Dict[int, List[Any]]] = defaultdict(dict)
-
-    ev_ptr = 0
-    n_ev_days = len(event_days_sorted)
-
-    for q_day, s_name, row_i, cid in queries:
-        while ev_ptr < n_ev_days and event_days_sorted[ev_ptr] < q_day:
-            e_day = event_days_sorted[ev_ptr]
-            is_train_ev = e_day < cutoff_day
-            for c_ev in cust_day_events.get(e_day, ()):
-                cst = cust_state.get(c_ev)
-                if cst is None:
-                    cust_state[c_ev] = [[e_day], False, 0.0, 0.0, 0.0]
-                else:
-                    c_days = cst[0]
-                    if is_train_ev:
-                        rolling.add_customer(e_day - c_days[-1])
-                    c_days.append(e_day)
-                    cst[1] = True
-            for c_ev, bn_i in bn_day_events.get(e_day, ()):
-                st = item_state[c_ev].get(bn_i)
-                if st is None:
-                    item_state[c_ev][bn_i] = [[e_day], False, 0.0, 0.0, 0.0]
-                else:
-                    i_days = st[0]
-                    if is_train_ev:
-                        rolling.add_item(bn_i, e_day - i_days[-1])
-                    i_days.append(e_day)
-                    st[1] = True
-            ev_ptr += 1
-
-        is_train_q = q_day < cutoff_day
-        cst = cust_state.get(cid)
-        if cst is None:
-            continue
-        c_days = cst[0]
-        n_c = len(c_days)
-        if n_c == 1:
-            c_med, c_sigma = rolling.customer_prior() if is_train_q else (fb_cust_med, fb_cust_std)
-        else:
-            if cst[1]:
-                gaps = np.diff(c_days)
-                k = len(gaps)
-                cst[2] = max(1.0, float(np.median(gaps)))
-                if k == 2:
-                    cst[3] = float(np.std(gaps.astype(np.float64), ddof=0))
-                elif k >= 3:
-                    cst[4] = robust_gap_std(gaps, fallback_std=15.0)
-                cst[1] = False
-            c_med = cst[2]
-            if n_c >= 4:
-                c_sigma = cst[4]
-            else:
-                fb_s = rolling.customer_prior()[1] if is_train_q else fb_cust_std
-                fb_c = float(np.clip(fb_s, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
-                if n_c == 2:
-                    c_sigma = fb_c
-                else:
-                    c_sigma = float(np.clip(0.5 * cst[3] + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
-        c_reg = float(c_med / (c_med + c_sigma))
-
-        last10_start = c_days[-10] if n_c >= 10 else c_days[0]
-        last10_denom = float(min(10, n_c))
-
-        max_peak = 0.0
-        sum_peak = 0.0
-        c_items = item_state.get(cid)
-        if c_items:
-            mm_row = item_mms[s_name][row_i]
-            alw_mat = allowed_mats[s_name]
-            alw_row = alw_mat[row_i] if alw_mat is not None else None
-            for bn_i, st in c_items.items():
-                i_days = st[0]
-                n_d = len(i_days)
-                # 1. Per-item last-10-orders share (strictly < q_day)
-                cnt_last10 = n_d - bisect_left(i_days, last10_start)
-                if cnt_last10 > 0:
-                    mm_row[bn_i] = min(1.0, cnt_last10 / last10_denom)
-                # 2. Pool item_cycle_peak across eligible bought items for customer-scale replenishment features
-                if alw_row is not None and not bool(alw_row[bn_i]):
-                    continue
-                age = q_day - i_days[-1]
-                if n_d == 1:
-                    i_med, i_sigma = (
-                        rolling.item_prior(bn_i) if is_train_q else (prod_med_prior[bn_i], prod_std_prior[bn_i])
-                    )
-                else:
-                    if st[1]:
-                        gaps = np.diff(i_days)
-                        k = len(gaps)
-                        st[2] = max(1.0, float(np.median(gaps)))
-                        if k == 2:
-                            st[3] = float(np.std(gaps.astype(np.float64), ddof=0))
-                        elif k >= 3:
-                            st[4] = robust_gap_std(gaps, fallback_std=15.0)
-                        st[1] = False
-                    i_med = st[2]
-                    if n_d >= 4:
-                        i_sigma = st[4]
-                    else:
-                        fb_s = rolling.item_prior(bn_i)[1] if is_train_q else prod_std_prior[bn_i]
-                        fb_c = float(np.clip(fb_s, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS))
-                        if n_d == 2:
-                            i_sigma = fb_c
-                        else:
-                            i_sigma = float(
-                                np.clip(0.5 * st[3] + 0.5 * fb_c, MIN_ROBUST_GAP_STD_DAYS, MAX_ROBUST_GAP_STD_DAYS)
-                            )
-                z = (age - i_med) / i_sigma
-                peak = math.exp(-0.5 * min(z * z, 60.0))
-                if peak > max_peak:
-                    max_peak = peak
-                sum_peak += peak
-
-        cust_extra_out[s_name][row_i] = (
-            c_reg,
-            max_peak,
-            min(1.0, math.log1p(sum_peak) / _LOG1P_50),
-        )
-
-    for mm in item_mms.values():
         mm.flush()
-    del item_mms
+        del mm
+        for row_i, (cid, qd) in enumerate(zip(cids, qdays, strict=True)):
+            qd_i = int(qd)
+            queries_by_cid[str(cid)].append((qd_i, s_name, row_i))
+            if qd_i < cutoff_day:
+                train_query_days_set.add(qd_i)
+
+    for q_list in queries_by_cid.values():
+        q_list.sort(key=lambda t: t[0])
+
+    # 3. Single fast chronological pass over < cutoff_day events to snapshot exact expanding priors per training day
+    day_cust_prior: Dict[int, Tuple[float, float]] = {}
+    day_item_prior: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    if train_query_days_set:
+        train_ev_days = sorted(set(cust_day_events.keys()) | set(bn_day_events.keys()))
+        last_c_day: Dict[str, int] = {}
+        last_i_day: Dict[Tuple[str, int], int] = {}
+        ev_ptr = 0
+        n_ev = len(train_ev_days)
+        for q_day in sorted(train_query_days_set):
+            while ev_ptr < n_ev and train_ev_days[ev_ptr] < q_day:
+                e_day = train_ev_days[ev_ptr]
+                for c_ev in cust_day_events.get(e_day, ()):
+                    prev = last_c_day.get(c_ev)
+                    if prev is not None:
+                        rolling.add_customer(e_day - prev)
+                    last_c_day[c_ev] = e_day
+                for c_ev, bn_i in bn_day_events.get(e_day, ()):
+                    key = (c_ev, bn_i)
+                    prev = last_i_day.get(key)
+                    if prev is not None:
+                        rolling.add_item(bn_i, e_day - prev)
+                    last_i_day[key] = e_day
+                ev_ptr += 1
+            day_cust_prior[q_day] = rolling.customer_prior()
+            med_arr = np.empty(n_bn, dtype=np.float64)
+            std_arr = np.empty(n_bn, dtype=np.float64)
+            for bn_i in range(n_bn):
+                m_v, s_v = rolling.item_prior(bn_i)
+                med_arr[bn_i] = m_v
+                std_arr[bn_i] = s_v
+            day_item_prior[q_day] = (med_arr, std_arr)
+
+    # 4. Execute customer-partitioned feature computation (parallel Linux CoW fork when large; inline otherwise)
+    active_cids = sorted(queries_by_cid.keys())
+    can_fork = (
+        sys.platform == "linux"
+        and int(max_workers) > 1
+        and total_queries >= 4000
+        and len(active_cids) >= 8
+        and not (torch.cuda.is_available() and torch.cuda.is_initialized())
+    )
+    n_workers = 1
+    if can_fork:
+        cpu_cnt = os.cpu_count() or 1
+        n_workers = max(1, min(int(max_workers), max(1, cpu_cnt - 2), len(active_cids) // 4))
+
+    if n_workers > 1:
+        chunks = [active_cids[i::n_workers] for i in range(n_workers)]
+        chunks = [c for c in chunks if c]
+        _FORK_RR_CTX.clear()
+        _FORK_RR_CTX.update(
+            queries_by_cid=queries_by_cid,
+            cust_days_by_cid=cust_days_by_cid,
+            item_days_by_cid=item_days_by_cid,
+            cutoff_day=cutoff_day,
+            day_cust_prior=day_cust_prior,
+            day_item_prior=day_item_prior,
+            fb_cust_med=fb_cust_med,
+            fb_cust_std=fb_cust_std,
+            prod_med_prior=prod_med_prior,
+            prod_std_prior=prod_std_prior,
+            allowed_mats=allowed_mats,
+            item_out_paths=item_out_paths,
+        )
+        try:
+            ctx = mp.get_context("fork")
+            with ProcessPoolExecutor(max_workers=len(chunks), mp_context=ctx) as ex:
+                for chunk_res in ex.map(_repeat_rich_fork_worker, chunks):
+                    for s_name, row_i, c_reg, max_peak, log_sum_peak in chunk_res:
+                        cust_extra_out[s_name][row_i] = (c_reg, max_peak, log_sum_peak)
+        finally:
+            _FORK_RR_CTX.clear()
+    else:
+        item_mms = {s_name: np.lib.format.open_memmap(path, mode="r+") for s_name, path in item_out_paths.items()}
+        try:
+            res = _compute_repeat_rich_for_customers(
+                active_cids,
+                queries_by_cid=queries_by_cid,
+                cust_days_by_cid=cust_days_by_cid,
+                item_days_by_cid=item_days_by_cid,
+                cutoff_day=cutoff_day,
+                day_cust_prior=day_cust_prior,
+                day_item_prior=day_item_prior,
+                fb_cust_med=fb_cust_med,
+                fb_cust_std=fb_cust_std,
+                prod_med_prior=prod_med_prior,
+                prod_std_prior=prod_std_prior,
+                allowed_mats=allowed_mats,
+                item_mms=item_mms,
+            )
+            for s_name, row_i, c_reg, max_peak, log_sum_peak in res:
+                cust_extra_out[s_name][row_i] = (c_reg, max_peak, log_sum_peak)
+            for mm in item_mms.values():
+                mm.flush()
+        finally:
+            del item_mms
+
     return {s_name: torch.from_numpy(arr) for s_name, arr in cust_extra_out.items()}
 
 
