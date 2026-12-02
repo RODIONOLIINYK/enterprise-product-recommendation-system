@@ -2585,7 +2585,7 @@ def main() -> None:
     tr_e5_p, va_e5_p, _ = build_or_load_extra_cand_5()
     pos_timing_dir, _ = build_or_load_positive_timing_cache()
     from .config import RAW_CUSTOMERS_PATH, load_v2_development_purchases
-    from recommender.company import load_enriched_companies
+    from recommender.experiments.static_enrichment.metadata import load_enriched_companies
 
     shared_dev_purchases = load_v2_development_purchases()
     shared_companies = load_enriched_companies(

@@ -3820,3 +3820,31 @@ def test_colab_notebook_review_fixes_guarded_and_compiles(tmp_path: Path):
     assert verify_fn("arm_50", "0.50", doc_50_ok, require_ref=True) == "id_50"
     with pytest.raises(ValueError):
         verify_fn("arm_50", "0.50", doc_50_bad, require_ref=True)
+
+
+def test_v2_full_all_internal_imports_resolve():
+    """Verify every top-level and lazy internal import across recommender/experiments/v2_full/*.py resolves."""
+    import ast
+    import importlib
+
+    pkg = "recommender.experiments.v2_full"
+    bad = []
+    for py_path in sorted(Path("recommender/experiments/v2_full").glob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            mod_name = node.module or ""
+            if node.level:
+                parts = pkg.split(".")
+                base = ".".join(parts[: len(parts) - node.level + 1])
+                full = f"{base}.{mod_name}" if mod_name else base
+            else:
+                full = mod_name
+            if not full.startswith("recommender"):
+                continue
+            mod = importlib.import_module(full)
+            for alias in node.names:
+                if alias.name != "*" and not hasattr(mod, alias.name):
+                    bad.append((str(py_path), node.lineno, full, alias.name))
+    assert bad == []
