@@ -51,16 +51,20 @@ from torch.nn import functional as F
 
 DAYS_PER_YEAR: float = 365.25
 HISTORY_AGE_INDEX: int = 1
-PURCHASE_ORIGIN = dt_date(2020, 1, 1)
+PURCHASE_ORIGIN = dt_date(2025, 1, 1)
 CAND_42_NON_REPEAT_INDICES: Tuple[int, ...] = tuple(range(5, 42))
 UNSEEN_37_GLOBAL_LOCAL_INDICES: Tuple[int, ...] = (3, 13, 14, 15, 16, 17, 18)
 CUST_11_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10)
 CUST_14_REPLENISHMENT_MLP_INDICES: Tuple[int, ...] = (0, 1, 2, 7, 8, 9, 10, 11, 12, 13)
+ESMM_UNSEEN_AFFINITY_INDICES: Tuple[int, ...] = (25, 30, 37, 41)
+ESMM_LOG_NORM_CAP: float = float(np.log(51.0))
+ESMM_SEEN_COUNT_LOG_CAP: float = float(np.log(101.0))
 ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
 HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
 _IQR_TO_STD: float = 1.3489795003921634
 _LOG1P_20: float = math.log1p(20.0)
 _LOG1P_50: float = math.log1p(50.0)
+_LOG1P_365: float = math.log1p(365.0)
 
 
 def _strip_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -105,6 +109,7 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
     eff["num_item_future_horizons"] = (
         int(state["item_horizon_head.weight"].shape[0]) if "item_horizon_head.weight" in state else 0
     )
+    eff["esmm_order_gate"] = any(k.startswith("esmm_order_head.") for k in state)
     if "mlp_blocks.0.0.weight" in state:
         mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
         extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
@@ -114,6 +119,8 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
             eff["cust_mlp_feature_indices"] = CUST_14_REPLENISHMENT_MLP_INDICES
         elif extra == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff.get("num_customer_features", 7)) == 11:
             eff["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
+        elif extra == 3 and int(eff.get("num_customer_features", 7)) in (11, 14):
+            eff["cust_mlp_feature_indices"] = (0, 1, 2)
         else:
             eff["cust_mlp_feature_indices"] = tuple(int(i) for i in eff.get("cust_mlp_feature_indices", ()))
     else:
@@ -374,8 +381,82 @@ class OptionAUnseenHead(nn.Module):
         return logits, mh_logits
 
 
+def _combine_esmm_logp_with_cond(gate_logp: torch.Tensor, cond_logit: torch.Tensor) -> torch.Tensor:
+    """Compute exact joint logit `logit(exp(gate_logp) * sigmoid(cond_logit))` stably."""
+    orig_dtype = cond_logit.dtype
+    finite_mask = torch.isfinite(cond_logit)
+    safe_cond = torch.where(finite_mask, cond_logit, torch.zeros_like(cond_logit)).float()
+    log_p = gate_logp.float() + F.logsigmoid(safe_cond)
+    neg_ln2 = -0.6931471805599453
+    log_p_high = log_p.clamp_max(-1e-7)
+    log_p_low = log_p.clamp_max(neg_ln2)
+    log_1mp = torch.where(
+        log_p > neg_ln2,
+        torch.log((-torch.expm1(log_p_high)).clamp_min(1e-30)),
+        torch.log1p(-torch.exp(log_p_low)),
+    )
+    joint = (log_p - log_1mp).to(dtype=orig_dtype)
+    return torch.where(finite_mask, joint, cond_logit)
+
+
+def combine_esmm_logits(order_logit: torch.Tensor, cond_logit: torch.Tensor) -> torch.Tensor:
+    """Compute exact joint logit `logit(sigmoid(order_logit) * sigmoid(cond_logit))` stably."""
+    return _combine_esmm_logp_with_cond(F.logsigmoid(order_logit.float()), cond_logit)
+
+
+def combine_esmm_unseen_logits(
+    order_logit: torch.Tensor,
+    any_unseen_logit: torch.Tensor,
+    cond_unseen_logit: torch.Tensor,
+    has_seen: torch.Tensor,
+) -> torch.Tensor:
+    """Compute exact 3-factor unseen logit `logit(p_order * p_any_unseen * p_unseen)` stably."""
+    ord_logp = F.logsigmoid(order_logit.float())
+    un_gate_logp = torch.where(
+        has_seen.bool(),
+        F.logsigmoid(any_unseen_logit.float()),
+        torch.zeros_like(ord_logp),
+    )
+    return _combine_esmm_logp_with_cond(ord_logp + un_gate_logp, cond_unseen_logit)
+
+
+def _compute_legacy_due_delta_43_8(
+    cand_42_np: np.ndarray,
+    uniq_d: np.ndarray,
+    query_day: int,
+    fb_cust_med: float,
+    bn_prior_med: np.ndarray,
+) -> Tuple[np.ndarray, float]:
+    """Exact mirror of `negative_dates.compute_cust_due_delta_norm` & `append_item_due_delta_feature`."""
+    if len(uniq_d) == 0:
+        cust_dd = 0.0
+    else:
+        days_since = float(max(0, int(query_day) - int(uniq_d[-1])))
+        if len(uniq_d) >= 2:
+            med_gap = float(max(1.0, float(np.median(np.diff(uniq_d.astype(np.float64))))))
+        else:
+            med_gap = float(max(1.0, float(fb_cust_med)))
+        cust_dd = float(math.tanh((days_since - med_gap) / max(med_gap, 7.0)))
+
+    c42 = np.asarray(cand_42_np, dtype=np.float32)
+    has_bought = c42[:, 0] > 0.5
+    days_norm = np.clip(c42[:, 3], 0.0, 1.0)
+    urgency = np.clip(c42[:, 4], 0.0, 1.0)
+    delta_days = np.expm1(days_norm * _LOG1P_365)
+    fallback_gap = np.maximum(np.asarray(bn_prior_med, dtype=np.float32), 1.0)
+    has_item_cycle = has_bought & (urgency > 1e-6)
+    ratio_minus_1_item = 5.0 * urgency - 1.0
+    ratio_minus_1_fallback = (delta_days - fallback_gap) / np.maximum(fallback_gap, 7.0)
+    item_dd = np.where(
+        has_item_cycle,
+        np.tanh(ratio_minus_1_item),
+        np.where(has_bought, np.tanh(ratio_minus_1_fallback), 0.0),
+    ).astype(np.float32)
+    return item_dd, cust_dd
+
+
 class StandaloneWave2BE2ERanker(nn.Module):
-    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible across 42D/7D and 43D/11D+MH)."""
+    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible across 42D/7D, 43D/8D, 43D/11D, 44D/14D, MH, and ESMM)."""
 
     def __init__(self, arch: Mapping[str, Any]):
         super().__init__()
@@ -392,6 +473,8 @@ class StandaloneWave2BE2ERanker(nn.Module):
         self.num_item_future_horizons = int(arch.get("num_item_future_horizons", 0))
         self.cust_mlp_feature_indices = tuple(int(i) for i in arch.get("cust_mlp_feature_indices", ()))
         self.num_cust_mlp_features = len(self.cust_mlp_feature_indices)
+        self.esmm_order_gate = bool(arch.get("esmm_order_gate", False))
+        self.attr_emb_dim = int(arch.get("attr_emb_dim", 16))
         dropout = float(arch.get("dropout", 0.12))
         mlp_widths = tuple(int(w) for w in arch.get("mlp_widths", (384, 192, 96)))
 
@@ -467,12 +550,186 @@ class StandaloneWave2BE2ERanker(nn.Module):
         self.item_horizon_head: Optional[nn.Linear] = (
             nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
         )
+        self.num_esmm_spans: int = 1 + self.num_item_future_horizons
+        self.esmm_order_head: Optional[nn.Sequential] = None
+        if self.esmm_order_gate:
+            esmm_in_dim = (
+                self.num_customer_features
+                + self.attr_emb_dim
+                + 5
+                + len(ESMM_UNSEEN_AFFINITY_INDICES)
+                + 6
+                + self.num_esmm_spans
+            )
+            self.esmm_order_head = nn.Sequential(
+                nn.Linear(esmm_in_dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(64, 2),
+            )
         self.option_a_head = OptionAUnseenHead(
             d_model=self.d_model,
             mlp_widths=mlp_widths,
             num_item_future_horizons=self.num_item_future_horizons,
             num_cust_mlp_features=self.num_cust_mlp_features,
         )
+
+    def _compute_esmm_gates(
+        self,
+        *,
+        customer_features: torch.Tensor,
+        industry_id: torch.Tensor,
+        sequence: torch.Tensor,
+        attention_mask: torch.Tensor,
+        seq_product_ids: torch.Tensor,
+        candidate_features: torch.Tensor,
+        candidate_mask: Optional[torch.Tensor],
+        cond_main_1d: Optional[torch.Tensor],
+        cond_main_h: Optional[torch.Tensor],
+        cond_unseen_1d: Optional[torch.Tensor],
+        cond_unseen_h: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.esmm_order_head is not None
+        b_size, c_slate, f_cand = candidate_features.shape
+        seq_len = attention_mask.size(1)
+        n_spans = self.num_esmm_spans
+        dev = candidate_features.device
+
+        elig = (
+            candidate_mask.bool()
+            if candidate_mask is not None
+            else torch.ones((b_size, c_slate), dtype=torch.bool, device=dev)
+        )
+        seen_flag = candidate_features[..., 0] > 0.5
+        seen_mask = seen_flag & elig
+        unseen_mask = (~seen_flag) & elig
+
+        seen_count = seen_mask.sum(dim=-1, keepdim=True).float()
+        has_seen = seen_mask.any(dim=-1)
+        seen_sku_count_norm = (torch.log1p(seen_count) / ESMM_SEEN_COUNT_LOG_CAP).clamp(0.0, 1.0)
+
+        valid_seq = attention_mask.bool()
+        n_valid = valid_seq.sum(dim=-1, keepdim=True).float()
+        seq_len_norm = (n_valid / float(max(self.max_seq_len, 1))).clamp(0.0, 1.0)
+        mean_hist_qty = torch.where(
+            n_valid > 0.0,
+            (sequence[..., 0].float() * valid_seq.float()).sum(dim=-1, keepdim=True) / n_valid.clamp_min(1.0),
+            torch.zeros_like(n_valid),
+        ).clamp(0.0, 1.0)
+
+        pos_idx = torch.arange(seq_len, device=dev)
+        strictly_prior = pos_idx[None, :] < pos_idx[:, None]
+        same_pid = (
+            (seq_product_ids[:, :, None] == seq_product_ids[:, None, :])
+            & valid_seq[:, None, :]
+            & strictly_prior[None, :, :]
+        )
+        first_occ = valid_seq & (~same_pid.any(dim=-1))
+        hist_unique_ratio = torch.where(
+            n_valid > 0.0,
+            first_occ.sum(dim=-1, keepdim=True).float() / n_valid.clamp_min(1.0),
+            torch.zeros_like(n_valid),
+        ).clamp(0.0, 1.0)
+
+        recent_mask = valid_seq & (pos_idx[None, :] >= (n_valid.long() - 8))
+        recent_cnt = recent_mask.sum(dim=-1, keepdim=True).float()
+        novelty = (1.0 - sequence[..., 7].float()).clamp(0.0, 1.0)
+        recent_novelty_rate = torch.where(
+            recent_cnt > 0.0,
+            (novelty * recent_mask.float()).sum(dim=-1, keepdim=True) / recent_cnt.clamp_min(1.0),
+            torch.zeros_like(recent_cnt),
+        ).clamp(0.0, 1.0)
+
+        profile_5 = torch.cat(
+            [seen_sku_count_norm, seq_len_norm, mean_hist_qty, hist_unique_ratio, recent_novelty_rate], dim=-1
+        )
+
+        if f_cand > max(ESMM_UNSEEN_AFFINITY_INDICES):
+            aff_cols = candidate_features[..., list(ESMM_UNSEEN_AFFINITY_INDICES)].float()
+            aff_masked = torch.where(unseen_mask.unsqueeze(-1), aff_cols, torch.zeros_like(aff_cols))
+            raw_aff_4 = aff_masked.max(dim=1).values.clamp(0.0, 1.0)
+        else:
+            raw_aff_4 = torch.zeros((b_size, len(ESMM_UNSEEN_AFFINITY_INDICES)), dtype=torch.float32, device=dev)
+
+        if cond_main_1d is not None:
+            m_list = [cond_main_1d.detach().float().unsqueeze(1)]
+            if self.num_item_future_horizons > 0:
+                if cond_main_h is not None:
+                    m_list.append(cond_main_h.detach().float().permute(0, 2, 1))
+                else:
+                    m_list.append(
+                        torch.full((b_size, self.num_item_future_horizons, c_slate), -40.0, dtype=torch.float32, device=dev)
+                    )
+            main_all_s = torch.cat(m_list, dim=1)
+        else:
+            main_all_s = torch.full((b_size, n_spans, c_slate), -40.0, dtype=torch.float32, device=dev)
+
+        if cond_unseen_1d is not None:
+            u_list = [cond_unseen_1d.detach().float().unsqueeze(1)]
+            if self.num_item_future_horizons > 0:
+                if cond_unseen_h is not None:
+                    u_list.append(cond_unseen_h.detach().float().permute(0, 2, 1))
+                else:
+                    u_list.append(
+                        torch.full((b_size, self.num_item_future_horizons, c_slate), -40.0, dtype=torch.float32, device=dev)
+                    )
+            unseen_all_s = torch.cat(u_list, dim=1)
+        else:
+            unseen_all_s = torch.full((b_size, n_spans, c_slate), -40.0, dtype=torch.float32, device=dev)
+
+        p_m = torch.where(
+            seen_mask[:, None, :],
+            torch.sigmoid(main_all_s.clamp(-40.0, 40.0)),
+            torch.zeros_like(main_all_s),
+        )
+        p_u = torch.where(
+            unseen_mask[:, None, :],
+            torch.sigmoid(unseen_all_s.clamp(-40.0, 40.0)),
+            torch.zeros_like(unseen_all_s),
+        )
+
+        if f_cand >= 43:
+            item_peak = candidate_features[..., 42].float().clamp(0.0, 1.0)[:, None, :]
+            item_qty_z = candidate_features[..., 4].float().clamp(-1.0, 1.0)[:, None, :]
+        else:
+            item_peak = torch.zeros((b_size, 1, c_slate), dtype=torch.float32, device=dev)
+            item_qty_z = torch.zeros((b_size, 1, c_slate), dtype=torch.float32, device=dev)
+
+        weighted_due_count = (
+            torch.log1p((p_m * item_peak).sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP
+        ).clamp(0.0, 1.0)
+        qty_due_sum = (p_m * item_qty_z).sum(dim=-1)
+        weighted_qty_due = (
+            torch.sign(qty_due_sum) * torch.log1p(qty_due_sum.abs()) / ESMM_LOG_NORM_CAP
+        ).clamp(-1.0, 1.0)
+        seen_prob_sum = (torch.log1p(p_m.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
+        seen_prob_max = p_m.max(dim=-1).values.clamp(0.0, 1.0)
+        unseen_prob_sum = (torch.log1p(p_u.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
+        unseen_prob_max = p_u.max(dim=-1).values.clamp(0.0, 1.0)
+
+        span_summaries = torch.stack(
+            [
+                weighted_due_count,
+                weighted_qty_due,
+                seen_prob_sum,
+                seen_prob_max,
+                unseen_prob_sum,
+                unseen_prob_max,
+            ],
+            dim=-1,
+        )
+
+        ind_emb = self.industry_embedding(industry_id)
+        cust_base = torch.cat(
+            [customer_features.float(), ind_emb.float(), profile_5, raw_aff_4], dim=-1
+        )
+        span_eye = torch.eye(n_spans, dtype=torch.float32, device=dev).unsqueeze(0).expand(b_size, -1, -1)
+        gate_in = torch.cat(
+            [cust_base.unsqueeze(1).expand(-1, n_spans, -1), span_summaries, span_eye], dim=-1
+        ).to(dtype=ind_emb.dtype)
+        gate_out = self.esmm_order_head(gate_in)
+        return gate_out[..., 0], gate_out[..., 1], has_seen
 
     @torch.no_grad()
     def precompute_product_vectors(self, prod_inputs: Mapping[str, Any]) -> torch.Tensor:
@@ -570,24 +827,48 @@ class StandaloneWave2BE2ERanker(nn.Module):
         for block in self.mlp_blocks:
             hidden = block(hidden)
         main_logits = self.main_head(hidden).squeeze(-1).masked_fill(~candidate_mask, -torch.inf)
-        main_mh: Optional[np.ndarray] = None
+        main_mh_t: Optional[torch.Tensor] = None
         if self.item_horizon_head is not None:
-            main_mh = (
-                self.item_horizon_head(hidden)
-                .masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
-                .squeeze(0)
-                .cpu()
-                .numpy()
-            )
+            main_mh_t = self.item_horizon_head(hidden).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
         unseen_logits, unseen_mh_t = self.option_a_head(
             v_exp, h_att, candidate_features, cust_mlp_feats=cust_mlp_feats
         )
         unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
-        unseen_mh: Optional[np.ndarray] = None
         if unseen_mh_t is not None:
-            unseen_mh = (
-                unseen_mh_t.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf).squeeze(0).cpu().numpy()
+            unseen_mh_t = unseen_mh_t.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+
+        if self.esmm_order_head is not None:
+            esmm_order_logits, esmm_any_unseen_logits, has_seen = self._compute_esmm_gates(
+                customer_features=customer_features,
+                industry_id=industry_id,
+                sequence=sequence,
+                attention_mask=attention_mask,
+                seq_product_ids=seq_product_ids,
+                candidate_features=candidate_features,
+                candidate_mask=candidate_mask,
+                cond_main_1d=main_logits,
+                cond_main_h=main_mh_t,
+                cond_unseen_1d=unseen_logits,
+                cond_unseen_h=unseen_mh_t,
             )
+            ord_1d = esmm_order_logits[:, 0:1]
+            un_gate_1d = esmm_any_unseen_logits[:, 0:1]
+            ord_h = esmm_order_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
+            un_gate_h = esmm_any_unseen_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
+
+            main_logits = combine_esmm_logits(ord_1d, main_logits).masked_fill(~candidate_mask, -torch.inf)
+            if main_mh_t is not None and ord_h is not None:
+                main_mh_t = combine_esmm_logits(ord_h, main_mh_t).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+            unseen_logits = combine_esmm_unseen_logits(
+                ord_1d, un_gate_1d, unseen_logits, has_seen[:, None]
+            ).masked_fill(~candidate_mask, -torch.inf)
+            if unseen_mh_t is not None and ord_h is not None and un_gate_h is not None:
+                unseen_mh_t = combine_esmm_unseen_logits(
+                    ord_h, un_gate_h, unseen_mh_t, has_seen[:, None, None]
+                ).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+
+        main_mh = main_mh_t.squeeze(0).cpu().numpy() if main_mh_t is not None else None
+        unseen_mh = unseen_mh_t.squeeze(0).cpu().numpy() if unseen_mh_t is not None else None
         return (
             main_logits.squeeze(0).cpu().numpy(),
             unseen_logits.squeeze(0).cpu().numpy(),
@@ -695,6 +976,7 @@ class LiveTestInferenceEngine:
         self.use_repeat_rich_44 = self.num_candidate_features == 44 and self.num_customer_features == 14
         self.use_timing_43 = self.num_candidate_features in (43, 44) and self.num_customer_features in (11, 14)
         self.has_multi_horizon = self.model.num_item_future_horizons >= len(ITEM_FUTURE_HORIZON_NAMES)
+        self.esmm_order_gate = bool(self.model.esmm_order_gate)
         self.num_cust_mlp_features = int(self.model.num_cust_mlp_features)
 
         # Precompute product vectors via live ProductTower once at startup
@@ -769,61 +1051,35 @@ class LiveTestInferenceEngine:
 
         # Compute company directory counts and STRICTLY pre-query causal gap priors:
         # 1. Prefer frozen train-only `gap_priors` stored inside the checkpoint (zero future leakage).
-        # 2. Otherwise compute empirical priors strictly from purchases BEFORE the earliest evaluation case
-        #    (`prior_cutoff_day`), so no future purchase after a historical query can ever leak into priors.
-        prior_cutoff_day = int(pred_days.min()) if len(pred_days) > 0 else 0
-        all_cust_gaps: List[float] = []
-        prod_gaps: Dict[int, List[float]] = {}
+        # 2. Otherwise compute empirical priors strictly from purchases BEFORE `cutoff_day`
+        #    (defaulting to the earliest evaluation case, and recomputing strictly `< query_day`
+        #    for any historical request earlier than that cutoff).
+        self._default_prior_cutoff_day = int(pred_days.min()) if len(pred_days) > 0 else 0
+        self._fallback_prior_cache: Dict[int, Tuple[float, float, np.ndarray, np.ndarray]] = {}
         cust_ord_counts: Dict[str, int] = {}
         cust_last_day: Dict[str, int] = {}
-        for cid, (h_days, h_bns, _h_qtys) in p["cust_bn_hist"].items():
+        for cid, (h_days, _h_bns, _h_qtys) in p["cust_bn_hist"].items():
             if len(h_days) == 0:
                 continue
             uniq_all = np.unique(h_days)
             cust_ord_counts[cid] = int(len(uniq_all))
             cust_last_day[cid] = int(uniq_all[-1])
-            stop_prior = int(h_days.searchsorted(prior_cutoff_day, side="left"))
-            if stop_prior <= 0:
-                continue
-            sub_d = h_days[:stop_prior]
-            sub_b = h_bns[:stop_prior]
-            uniq_d = np.unique(sub_d)
-            if len(uniq_d) >= 2:
-                all_cust_gaps.extend(np.diff(uniq_d).astype(np.float64).tolist())
-            by_bn: Dict[int, List[int]] = {}
-            for d_v, b_v in zip(sub_d.tolist(), sub_b.tolist()):
-                lst = by_bn.setdefault(int(b_v), [])
-                if not lst or lst[-1] != int(d_v):
-                    lst.append(int(d_v))
-            for b_v, d_list in by_bn.items():
-                if len(d_list) >= 2:
-                    prod_gaps.setdefault(b_v, []).extend(np.diff(np.asarray(d_list, dtype=np.float64)).tolist())
 
         if (
             self._ck_gap_priors is not None
             and "product_median_gap_days" in self._ck_gap_priors
             and "product_std_gap_days" in self._ck_gap_priors
         ):
+            self._has_ck_gap_priors = True
             self._fb_cust_med = float(self._ck_gap_priors.get("global_cust_median_gap_days", 30.0))
             self._fb_cust_std = float(self._ck_gap_priors.get("global_cust_std_gap_days", 15.0))
             self._bn_prior_med = np.asarray(self._ck_gap_priors["product_median_gap_days"], dtype=np.float32)
             self._bn_prior_std = np.asarray(self._ck_gap_priors["product_std_gap_days"], dtype=np.float32)
         else:
-            if all_cust_gaps:
-                g_arr = np.asarray(all_cust_gaps, dtype=np.float64)
-                self._fb_cust_med = float(max(1.0, float(np.median(g_arr))))
-                self._fb_cust_std = _robust_gap_std(g_arr, fallback_std=15.0)
-            else:
-                self._fb_cust_med = 30.0
-                self._fb_cust_std = 15.0
-
-            self._bn_prior_med = np.full(self.n_bn, self._fb_cust_med, dtype=np.float32)
-            self._bn_prior_std = np.full(self.n_bn, self._fb_cust_std, dtype=np.float32)
-            for b_v, g_list in prod_gaps.items():
-                if 0 <= b_v < self.n_bn and g_list:
-                    arr = np.asarray(g_list, dtype=np.float64)
-                    self._bn_prior_med[b_v] = float(max(1.0, float(np.median(arr))))
-                    self._bn_prior_std[b_v] = _robust_gap_std(arr, fallback_std=self._fb_cust_std)
+            self._has_ck_gap_priors = False
+            self._fb_cust_med, self._fb_cust_std, self._bn_prior_med, self._bn_prior_std = (
+                self._compute_fallback_priors_before(self._default_prior_cutoff_day)
+            )
 
         # Build deduplicated company directory sorted by order volume descending
         directory: List[Dict[str, Any]] = []
@@ -853,6 +1109,59 @@ class LiveTestInferenceEngine:
         directory.sort(key=lambda r: (-r["total_orders"], r["company_name"]))
         self._company_directory = directory
 
+    def _compute_fallback_priors_before(self, cutoff_day: int) -> Tuple[float, float, np.ndarray, np.ndarray]:
+        """Compute empirical fallback gap priors strictly from purchases `< cutoff_day` (cached per cutoff)."""
+        key = int(cutoff_day)
+        cached = self._fallback_prior_cache.get(key)
+        if cached is not None:
+            return cached
+        all_cust_gaps: List[float] = []
+        prod_gaps: Dict[int, List[float]] = {}
+        for _cid, (h_days, h_bns, _h_qtys) in self.payload["cust_bn_hist"].items():
+            if len(h_days) == 0:
+                continue
+            stop_prior = int(h_days.searchsorted(key, side="left"))
+            if stop_prior <= 0:
+                continue
+            sub_d = h_days[:stop_prior]
+            sub_b = h_bns[:stop_prior]
+            uniq_d = np.unique(sub_d)
+            if len(uniq_d) >= 2:
+                all_cust_gaps.extend(np.diff(uniq_d).astype(np.float64).tolist())
+            by_bn: Dict[int, List[int]] = {}
+            for d_v, b_v in zip(sub_d.tolist(), sub_b.tolist()):
+                lst = by_bn.setdefault(int(b_v), [])
+                if not lst or lst[-1] != int(d_v):
+                    lst.append(int(d_v))
+            for b_v, d_list in by_bn.items():
+                if len(d_list) >= 2:
+                    prod_gaps.setdefault(b_v, []).extend(np.diff(np.asarray(d_list, dtype=np.float64)).tolist())
+
+        if all_cust_gaps:
+            g_arr = np.asarray(all_cust_gaps, dtype=np.float64)
+            fb_cust_med = float(max(1.0, float(np.median(g_arr))))
+            fb_cust_std = _robust_gap_std(g_arr, fallback_std=15.0)
+        else:
+            fb_cust_med = 30.0
+            fb_cust_std = 15.0
+
+        bn_prior_med = np.full(self.n_bn, fb_cust_med, dtype=np.float32)
+        bn_prior_std = np.full(self.n_bn, fb_cust_std, dtype=np.float32)
+        for b_v, g_list in prod_gaps.items():
+            if 0 <= b_v < self.n_bn and g_list:
+                arr = np.asarray(g_list, dtype=np.float64)
+                bn_prior_med[b_v] = float(max(1.0, float(np.median(arr))))
+                bn_prior_std[b_v] = _robust_gap_std(arr, fallback_std=fb_cust_std)
+
+        result = (fb_cust_med, fb_cust_std, bn_prior_med, bn_prior_std)
+        self._fallback_prior_cache[key] = result
+        return result
+
+    def _resolve_priors_for_query(self, query_day: int) -> Tuple[float, float, np.ndarray, np.ndarray]:
+        if not self._has_ck_gap_priors and int(query_day) < self._default_prior_cutoff_day:
+            return self._compute_fallback_priors_before(int(query_day))
+        return self._fb_cust_med, self._fb_cust_std, self._bn_prior_med, self._bn_prior_std
+
     def _compute_timing_and_waits(
         self, cid: str, query_day: int, allowed: Optional[np.ndarray] = None
     ) -> Tuple[
@@ -866,6 +1175,7 @@ class LiveTestInferenceEngine:
         np.ndarray,
     ]:
         """Compute strictly causal customer/item timing, `cust_extra_3`, `item_last10`, & wait indicators `< query_day`."""
+        fb_cust_med, fb_cust_std, bn_prior_med, bn_prior_std = self._resolve_priors_for_query(query_day)
         item_t2 = np.zeros((self.n_bn, 2), dtype=np.float32)
         item_last10 = np.zeros((self.n_bn,), dtype=np.float32)
         item_waits: Dict[int, Dict[str, Any]] = {}
@@ -889,7 +1199,7 @@ class LiveTestInferenceEngine:
             uniq_d = np.unique(sub_d)
             prior_odays = uniq_d.tolist()
             cust_t4, cust_med, cust_std = _standalone_cust_timing(
-                prior_odays, query_day, fallback_med=self._fb_cust_med, fallback_std=self._fb_cust_std
+                prior_odays, query_day, fallback_med=fb_cust_med, fallback_std=fb_cust_std
             )
             if cust_med is not None:
                 c_reg = float(cust_med / (cust_med + max(3.0, cust_std)))
@@ -917,8 +1227,8 @@ class LiveTestInferenceEngine:
                     p_days,
                     p_qtys,
                     query_day,
-                    prior_med=float(self._bn_prior_med[bi]),
-                    prior_std=float(self._bn_prior_std[bi]),
+                    prior_med=float(bn_prior_med[bi]),
+                    prior_std=float(bn_prior_std[bi]),
                 )
                 item_t2[bi, 0] = float(due_z)
                 item_t2[bi, 1] = float(peak)
@@ -933,7 +1243,7 @@ class LiveTestInferenceEngine:
                 med_g = (
                     float(np.clip(np.median(np.diff(p_days)), 1.0, 365.0))
                     if len(p_days) >= 2
-                    else float(self._bn_prior_med[bi])
+                    else float(bn_prior_med[bi])
                 )
                 bn_live[bi] = (len(p_days), float(p_qtys.sum()), delta_d, med_g)
                 item_waits[bi] = _wait_indicator_uk(
@@ -963,7 +1273,28 @@ class LiveTestInferenceEngine:
         item_t2: np.ndarray,
         cust_extra_3: Optional[np.ndarray] = None,
         item_last10: Optional[np.ndarray] = None,
+        uniq_d: Optional[np.ndarray] = None,
+        query_day: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        need_legacy_43_8 = (
+            (self.num_candidate_features == 43 and not self.use_timing_43) or self.num_customer_features == 8
+        )
+        legacy_item_dd: Optional[np.ndarray] = None
+        legacy_cust_dd: Optional[float] = None
+        if need_legacy_43_8:
+            if query_day is not None:
+                fb_cust_med, _fb_cust_std, bn_prior_med, _bn_prior_std = self._resolve_priors_for_query(int(query_day))
+            else:
+                fb_cust_med, bn_prior_med = self._fb_cust_med, self._bn_prior_med
+            legacy_item_dd, legacy_cust_dd_calc = _compute_legacy_due_delta_43_8(
+                cand_42_np,
+                uniq_d if uniq_d is not None else np.zeros(0, dtype=np.int64),
+                int(query_day) if query_day is not None else 0,
+                fb_cust_med,
+                bn_prior_med,
+            )
+            legacy_cust_dd = legacy_cust_dd_calc if query_day is not None else float(cust_t4[0])
+
         if self.use_repeat_rich_44 and self.num_candidate_features == 44:
             cand_in = np.empty((self.n_bn, 44), dtype=np.float32)
             cand_in[:, :4] = cand_42_np[:, :4]
@@ -978,10 +1309,10 @@ class LiveTestInferenceEngine:
             cand_in[:, 5:42] = cand_42_np[:, 5:42]
             cand_in[:, 42] = item_t2[:, 1]
         elif self.num_candidate_features == 43:
-            # Legacy 43D/8D due-delta checkpoint: keep cand_42 intact and append item due-delta as col 42
+            # Legacy 43D/8D due-delta checkpoint: exact original cand_42 + append_item_due_delta_feature col 42
             cand_in = np.empty((self.n_bn, 43), dtype=np.float32)
             cand_in[:, :42] = cand_42_np
-            cand_in[:, 42] = item_t2[:, 0]
+            cand_in[:, 42] = legacy_item_dd if legacy_item_dd is not None else item_t2[:, 0]
         else:
             cand_in = cand_42_np.astype(np.float32, copy=False)
 
@@ -991,7 +1322,8 @@ class LiveTestInferenceEngine:
         elif self.num_customer_features == 11:
             cust_in = np.concatenate([cust_7_np, cust_t4], axis=-1).astype(np.float32)
         elif self.num_customer_features == 8:
-            cust_in = np.concatenate([cust_7_np, cust_t4[:1]], axis=-1).astype(np.float32)
+            c_dd = np.asarray([legacy_cust_dd if legacy_cust_dd is not None else float(cust_t4[0])], dtype=np.float32)
+            cust_in = np.concatenate([cust_7_np, c_dd], axis=-1).astype(np.float32)
         else:
             cust_in = cust_7_np.astype(np.float32, copy=False)
         return cand_in, cust_in
@@ -1102,6 +1434,7 @@ class LiveTestInferenceEngine:
             "cohort_counts": {k: len(v) for k, v in self.cohorts.items()},
             "supports_live_inference": True,
             "has_multi_horizon": self.has_multi_horizon,
+            "esmm_order_gate": self.esmm_order_gate,
             "horizons": list(HORIZON_KEYS),
             "default_as_of_date": self._max_data_date_str,
             "total_companies": len(self._company_directory),
@@ -1251,7 +1584,14 @@ class LiveTestInferenceEngine:
                 cust_7_np[2] = 0.0
 
             cand_in, cust_in = self._assemble_model_inputs(
-                cand_42_np, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
+                cand_42_np,
+                cust_7_np,
+                cust_t4,
+                item_t2,
+                cust_extra_3,
+                item_last10,
+                uniq_d=uniq_d,
+                query_day=query_day,
             )
             seq, att_mask, seq_pids, seq_dates = self._build_live_sequence(cid, query_day, self.model.max_seq_len)
 
@@ -1469,7 +1809,14 @@ class LiveTestInferenceEngine:
                 self._compute_timing_and_waits(cid, q_day, allowed=allowed)
             )
             cand_in, cust_in = self._assemble_model_inputs(
-                cand_42_np, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
+                cand_42_np,
+                cust_7_np,
+                cust_t4,
+                item_t2,
+                cust_extra_3,
+                item_last10,
+                uniq_d=_uniq_d,
+                query_day=q_day,
             )
             seq = p["sequence"][i : i + 1].float()
             att_mask = p["attention_mask"][i : i + 1].long()

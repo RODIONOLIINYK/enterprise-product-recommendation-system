@@ -656,15 +656,56 @@ def _fit_platt_2param_chunked(
 
     # Initialize from empirical base-rate log-odds with slope a = 1.0
     base_p = float(np.clip(n_pos / float(n_total), 1e-6, 1.0 - 1e-6))
-    a = 1.0
-    b = math.log(base_p / (1.0 - base_p))
+    a_init = 1.0
+    b_init = math.log(base_p / (1.0 - base_p))
+    inv_n = 1.0 / float(n_total)
 
-    z_dev: Optional[torch.Tensor] = None
-    y_dev: Optional[torch.Tensor] = None
-    flat_z_cpu: Optional[np.ndarray] = None
-    flat_y_cpu: Optional[np.ndarray] = None
-    use_cuda_platt = False
+    def _run_newton(eval_fn) -> Tuple[float, float, float]:
+        a = a_init
+        b = b_init
+        cur_loss, grad, hess = eval_fn(a, b)
+        for _ in range(int(max_iter)):
+            if float(np.linalg.norm(grad)) < 1e-7:
+                break
+            try:
+                step = np.linalg.solve(hess + np.eye(2) * 1e-8, grad)
+            except np.linalg.LinAlgError:
+                break
+            # Backtracking line search keeping a > 0.05
+            alpha = 1.0
+            accepted = False
+            for _ in range(12):
+                cand_a = max(0.05, a - alpha * float(step[0]))
+                cand_b = float(np.clip(b - alpha * float(step[1]), -30.0, 30.0))
+                cand_loss, cand_grad, cand_hess = eval_fn(cand_a, cand_b)
+                if cand_loss <= cur_loss + 1e-12:
+                    a, b = cand_a, cand_b
+                    cur_loss, grad, hess = cand_loss, cand_grad, cand_hess
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+        return float(a), float(b), float(cur_loss)
+
+    def _assemble_lgh(
+        a_v: float, b_v: float, loss_sum: float, g_a: float, g_b: float, h_aa: float, h_ab: float, h_bb: float
+    ) -> Tuple[float, np.ndarray, np.ndarray]:
+        loss = loss_sum * inv_n + 0.5 * l2_reg * ((a_v - 1.0) ** 2 + b_v**2)
+        grad = np.array([g_a * inv_n + l2_reg * (a_v - 1.0), g_b * inv_n + l2_reg * b_v], dtype=np.float64)
+        hess = np.array(
+            [
+                [h_aa * inv_n + l2_reg, h_ab * inv_n],
+                [h_ab * inv_n, h_bb * inv_n + l2_reg],
+            ],
+            dtype=np.float64,
+        )
+        return loss, grad, hess
+
+    # Try chunked CUDA float64 Newton-Raphson; fall back cleanly to CPU on ANY CUDA allocation/runtime error.
     if n_total >= 500_000 and torch.cuda.is_available():
+        z_dev: Optional[torch.Tensor] = None
+        y_dev: Optional[torch.Tensor] = None
         try:
             with torch.no_grad():
                 z_chunks = []
@@ -678,12 +719,42 @@ def _fit_platt_2param_chunked(
                 z_dev = torch.from_numpy(np.concatenate(z_chunks)).to(device="cuda", dtype=torch.float64)
                 y_dev = torch.from_numpy(np.concatenate(y_chunks)).to(device="cuda", dtype=torch.float64)
                 del z_chunks, y_chunks
-                use_cuda_platt = True
+
+            cuda_chunk = 4_000_000
+
+            def _cuda_lgh(a_v: float, b_v: float) -> Tuple[float, np.ndarray, np.ndarray]:
+                assert z_dev is not None and y_dev is not None
+                with torch.no_grad():
+                    acc = torch.zeros(6, device=z_dev.device, dtype=torch.float64)
+                    n_el = int(z_dev.numel())
+                    for c0 in range(0, n_el, cuda_chunk):
+                        zc_sub = z_dev[c0 : c0 + cuda_chunk]
+                        yc_sub = y_dev[c0 : c0 + cuda_chunk]
+                        zc = a_v * zc_sub + b_v
+                        p = torch.sigmoid(zc)
+                        diff = p - yc_sub
+                        w = p * (1.0 - p)
+                        acc[0] += torch.nn.functional.binary_cross_entropy_with_logits(zc, yc_sub, reduction="sum")
+                        acc[1] += torch.dot(diff, zc_sub)
+                        acc[2] += diff.sum()
+                        acc[3] += torch.dot(w, zc_sub * zc_sub)
+                        acc[4] += torch.dot(w, zc_sub)
+                        acc[5] += w.sum()
+                    stats = acc.cpu().numpy()
+                return _assemble_lgh(a_v, b_v, *(float(x) for x in stats))
+
+            return _run_newton(_cuda_lgh)
         except RuntimeError:
-            z_dev = None
-            y_dev = None
-            use_cuda_platt = False
-    elif n_total <= 4_000_000:
+            del z_dev, y_dev
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    pass
+
+    flat_z_cpu: Optional[np.ndarray] = None
+    flat_y_cpu: Optional[np.ndarray] = None
+    if n_total <= 4_000_000:
         z_chunks = []
         y_chunks = []
         for s0 in range(0, n_rows, int(chunk_size)):
@@ -695,26 +766,8 @@ def _fit_platt_2param_chunked(
         flat_z_cpu = np.concatenate(z_chunks)
         flat_y_cpu = np.concatenate(y_chunks)
 
-    def _loss_grad_hess(a_v: float, b_v: float) -> Tuple[float, np.ndarray, np.ndarray]:
-        if use_cuda_platt and z_dev is not None and y_dev is not None:
-            with torch.no_grad():
-                zc = a_v * z_dev + b_v
-                p = torch.sigmoid(zc)
-                bce_sum = torch.nn.functional.binary_cross_entropy_with_logits(zc, y_dev, reduction="sum")
-                diff = p - y_dev
-                w = p * (1.0 - p)
-                stats = torch.stack(
-                    [
-                        bce_sum,
-                        torch.dot(diff, z_dev),
-                        diff.sum(),
-                        torch.dot(w, z_dev * z_dev),
-                        torch.dot(w, z_dev),
-                        w.sum(),
-                    ]
-                ).cpu().numpy()
-                loss_sum, g_a, g_b, h_aa, h_ab, h_bb = (float(x) for x in stats)
-        elif flat_z_cpu is not None and flat_y_cpu is not None:
+    def _cpu_lgh(a_v: float, b_v: float) -> Tuple[float, np.ndarray, np.ndarray]:
+        if flat_z_cpu is not None and flat_y_cpu is not None:
             zc = a_v * flat_z_cpu + b_v
             p = _stable_sigmoid(zc)
             loss_sum = float(_stable_bce_from_logits(zc, flat_y_cpu).sum())
@@ -746,42 +799,9 @@ def _fit_platt_2param_chunked(
                 h_aa += float(np.dot(w, z * z))
                 h_ab += float(np.dot(w, z))
                 h_bb += float(w.sum())
-        inv_n = 1.0 / float(n_total)
-        loss = loss_sum * inv_n + 0.5 * l2_reg * ((a_v - 1.0) ** 2 + b_v**2)
-        grad = np.array([g_a * inv_n + l2_reg * (a_v - 1.0), g_b * inv_n + l2_reg * b_v], dtype=np.float64)
-        hess = np.array(
-            [
-                [h_aa * inv_n + l2_reg, h_ab * inv_n],
-                [h_ab * inv_n, h_bb * inv_n + l2_reg],
-            ],
-            dtype=np.float64,
-        )
-        return loss, grad, hess
+        return _assemble_lgh(a_v, b_v, loss_sum, g_a, g_b, h_aa, h_ab, h_bb)
 
-    cur_loss, grad, hess = _loss_grad_hess(a, b)
-    for _ in range(int(max_iter)):
-        if float(np.linalg.norm(grad)) < 1e-7:
-            break
-        try:
-            step = np.linalg.solve(hess + np.eye(2) * 1e-8, grad)
-        except np.linalg.LinAlgError:
-            break
-        # Backtracking line search keeping a > 0.05
-        alpha = 1.0
-        accepted = False
-        for _ in range(12):
-            cand_a = max(0.05, a - alpha * float(step[0]))
-            cand_b = float(np.clip(b - alpha * float(step[1]), -30.0, 30.0))
-            cand_loss, cand_grad, cand_hess = _loss_grad_hess(cand_a, cand_b)
-            if cand_loss <= cur_loss + 1e-12:
-                a, b = cand_a, cand_b
-                cur_loss, grad, hess = cand_loss, cand_grad, cand_hess
-                accepted = True
-                break
-            alpha *= 0.5
-        if not accepted:
-            break
-    return float(a), float(b), float(cur_loss)
+    return _run_newton(_cpu_lgh)
 
 
 def fit_oof_platt_calibration(

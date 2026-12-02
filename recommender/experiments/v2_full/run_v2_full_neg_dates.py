@@ -521,6 +521,7 @@ def _score_split_with_due_delta(
     prod_inputs_dev: Mapping[str, Any],
     dev: torch.device,
     batch_size: int = 128,
+    eval_batch_size: Optional[int] = None,
     item_timing2_mm: Optional[np.ndarray] = None,
     cust_timing4: Optional[torch.Tensor] = None,
     item_last10_mm: Optional[np.ndarray] = None,
@@ -541,7 +542,12 @@ def _score_split_with_due_delta(
     on_tpu = is_tpu_device(dev)
     on_cuda = dev.type == "cuda"
     use_bf16 = bool(amp and supports_native_bf16(dev))
-    eval_bs = max(int(batch_size), 256) if (on_cuda and not on_tpu) else int(batch_size)
+    if eval_batch_size is not None:
+        eval_bs = max(1, int(eval_batch_size))
+    elif on_cuda and not on_tpu and int(batch_size) >= STAGE2_BATCH_SIZE:
+        eval_bs = max(int(batch_size), 256)
+    else:
+        eval_bs = max(1, int(batch_size))
     with wave2_autocast_context(dev, use_bf16):
         v_bn = model.precompute_product_vectors(prod_inputs_dev)
     if on_tpu:
@@ -723,6 +729,7 @@ def score_combined_pos_neg_validation(
     prod_inputs_dev: Mapping[str, Any],
     dev: torch.device,
     batch_size: int = 128,
+    eval_batch_size: Optional[int] = None,
     va_pos_item_timing2_mm: Optional[np.ndarray] = None,
     va_neg_item_timing2_mm: Optional[np.ndarray] = None,
     va_pos_cust_timing4: Optional[torch.Tensor] = None,
@@ -777,6 +784,7 @@ def score_combined_pos_neg_validation(
         prod_inputs_dev=prod_inputs_dev,
         dev=dev,
         batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
         item_timing2_mm=va_pos_item_timing2_mm,
         cust_timing4=va_pos_cust_timing4,
         item_last10_mm=va_pos_item_last10_mm,
@@ -800,6 +808,7 @@ def score_combined_pos_neg_validation(
         prod_inputs_dev=prod_inputs_dev,
         dev=dev,
         batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
         item_timing2_mm=va_neg_item_timing2_mm,
         cust_timing4=va_neg_cust_timing4,
         item_last10_mm=va_neg_item_last10_mm,
@@ -1011,6 +1020,7 @@ def evaluate_on_returning_calendar(
     prod_inputs_dev: Mapping[str, Any],
     dev: torch.device,
     batch_size: int = 128,
+    eval_batch_size: Optional[int] = None,
     include_due_delta_features: bool = True,
     use_replenishment_timing_43: bool = True,
     use_repeat_rich_44: bool = False,
@@ -1034,6 +1044,7 @@ def evaluate_on_returning_calendar(
         prod_inputs_dev=prod_inputs_dev,
         dev=dev,
         batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
         item_timing2_mm=calendar_bundle.get("neg_va_item_timing2_mm"),
         item_last10_mm=calendar_bundle.get("neg_va_item_last10_mm"),
         cust_extra3=calendar_bundle.get("neg_va_cust_extra3"),
@@ -1096,13 +1107,18 @@ def evaluate_on_returning_calendar(
         include_extra_variants=False,
     )
     val_stats = (cal_manifest.get("sampling_stats") or {}).get("val") or {}
+    n_unmod_pos = int(val_stats.get("unmodeled_positive_days", 0))
+    n_total_sampled = int(n_pos_sub + n_neg_sub + n_unmod_pos)
     return {
         "calendar_cache_identity": cal_manifest.get("identity"),
         "population_pairs": val_stats.get("population_pairs"),
-        "sample_pairs": int(n_pos_sub + n_neg_sub),
+        "sample_pairs": n_total_sampled,
+        "evaluated_pairs": int(n_pos_sub + n_neg_sub),
         "positive_dates": n_pos_sub,
+        "unmodeled_positive_days": n_unmod_pos,
         "negative_dates": n_neg_sub,
-        "true_buy_day_rate": float(n_pos_sub / max(n_pos_sub + n_neg_sub, 1)),
+        "true_buy_day_rate": float((n_pos_sub + n_unmod_pos) / max(n_total_sampled, 1)),
+        "modeled_buy_day_rate": float(n_pos_sub / max(n_total_sampled, 1)),
         "raw_combined": cal_ev["raw_combined"],
         "oof_prob_calibrated": cal_ev.get("oof_prob_calibrated"),
     }
@@ -1225,6 +1241,7 @@ def train_and_eval_negative_dates(
     seed: int = SEED,
     epochs: int = STAGE2_EPOCHS,
     batch_size: int = STAGE2_BATCH_SIZE,
+    eval_batch_size: Optional[int] = None,
     optimizer_name: str = "adamw",
     lr: Optional[float] = None,
     muon_lr: Optional[float] = None,
@@ -1849,6 +1866,7 @@ def train_and_eval_negative_dates(
             prod_inputs_dev=prod_inputs_dev,
             dev=dev,
             batch_size=batch_size,
+            eval_batch_size=eval_batch_size,
             va_pos_item_timing2_mm=va_pos_item_timing2_mm,
             va_neg_item_timing2_mm=neg_va_item_timing2_mm,
             va_pos_cust_timing4=va_pos_cust_timing4,
@@ -2026,6 +2044,7 @@ def train_and_eval_negative_dates(
             prod_inputs_dev=prod_inputs_dev,
             dev=dev,
             batch_size=batch_size,
+            eval_batch_size=eval_batch_size,
             va_pos_item_timing2_mm=va_pos_item_timing2_mm,
             va_neg_item_timing2_mm=neg_va_item_timing2_mm,
             va_pos_cust_timing4=va_pos_cust_timing4,
@@ -2059,6 +2078,7 @@ def train_and_eval_negative_dates(
                 prod_inputs_dev=prod_inputs_dev,
                 dev=dev,
                 batch_size=batch_size,
+                eval_batch_size=eval_batch_size,
                 include_due_delta_features=use_due,
                 use_replenishment_timing_43=use_t43,
                 use_repeat_rich_44=use_rr44,
@@ -2087,6 +2107,9 @@ def train_and_eval_negative_dates(
         "seed": int(seed),
         "epochs": int(epochs),
         "batch_size": int(batch_size),
+        "eval_batch_size": (None if eval_batch_size is None else int(eval_batch_size)),
+        "eval_precision": ("bf16" if use_bf16 else "fp32"),
+        "amp_requested": bool(amp),
         "optimizer_config": optimizer_cfg,
         "gap_priors_summary": (
             {
@@ -2252,6 +2275,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     neg_manifest: Optional[Mapping[str, Any]] = None,
     dev: torch.device,
     batch_size: int = 128,
+    eval_batch_size: Optional[int] = None,
     amp: bool = False,
     out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -2289,6 +2313,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     prod_inputs_dev = _to_dev_prod_inputs(shared_meta["prod_inputs"], dev)
 
     want_mh_eval = multi_horizon_data is not None and getattr(model, "item_horizon_head", None) is not None
+    use_bf16 = bool(amp and supports_native_bf16(dev))
     scored = score_combined_pos_neg_validation(
         model,
         va_pos_meta=va_pos_meta,
@@ -2300,6 +2325,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
         prod_inputs_dev=prod_inputs_dev,
         dev=dev,
         batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
         va_pos_item_timing2_mm=va_pos_item_timing2_mm,
         va_neg_item_timing2_mm=neg_va_item_timing2_mm,
         va_pos_cust_timing4=va_pos_cust_timing4,
@@ -2328,6 +2354,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
             prod_inputs_dev=prod_inputs_dev,
             dev=dev,
             batch_size=batch_size,
+            eval_batch_size=eval_batch_size,
             include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
             use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
             use_repeat_rich_44=bool(eff_cfg.get("use_repeat_rich_44", False)),
@@ -2347,6 +2374,10 @@ def evaluate_existing_checkpoint_on_neg_dates(
         "checkpoint_path": str(checkpoint_path),
         "checkpoint_sha256": file_digest(checkpoint_path),
         "epoch": ck.get("epoch") if isinstance(ck, Mapping) else None,
+        "eval_precision": ("bf16" if use_bf16 else "fp32"),
+        "amp_requested": bool(amp),
+        "batch_size": int(batch_size),
+        "eval_batch_size": (None if eval_batch_size is None else int(eval_batch_size)),
         "neg_order_share": realized_val_share,
         "split_counts": {"val_pos": n_pos, "val_neg": n_neg},
         "inferred_feature_dims": {
@@ -2382,6 +2413,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--epochs", type=int, default=STAGE2_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=STAGE2_BATCH_SIZE)
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=None,
+        help="Optional explicit evaluation batch size override (default: honors --batch-size; only boosts to 256 on CUDA when --batch-size >= 128).",
+    )
     parser.add_argument("--optimizer", choices=SUPPORTED_OPTIMIZERS, default="adamw")
     parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw/muon, 1e-2 sgdm).")
     parser.add_argument(
@@ -2731,6 +2768,7 @@ def main() -> None:
             neg_manifest=neg_manifest,
             dev=dev,
             batch_size=args.batch_size,
+            eval_batch_size=args.eval_batch_size,
             amp=args.amp,
             out_path=out_p,
         )
@@ -2787,6 +2825,7 @@ def main() -> None:
         seed=args.seed,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        eval_batch_size=args.eval_batch_size,
         optimizer_name=args.optimizer,
         lr=args.lr,
         muon_lr=args.muon_lr,

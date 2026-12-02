@@ -3454,3 +3454,369 @@ def test_single_pass_multi_horizon_eval_matches_standalone_exactly():
                 assert single_pass[h_name][k] == pytest.approx(v, abs=1e-6)
             else:
                 assert single_pass[h_name][k] == v
+
+
+def test_calendar_sampler_handles_unmodeled_only_buy_days():
+    """Regression test: sample_returning_calendar neither crashes with KeyError nor mislabels unmodeled buy days."""
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_universe
+    from recommender.experiments.v2_full.config import TEST_START_V2, TRAIN_CUTOFF_V2
+    from recommender.experiments.v2_full.negative_dates import sample_returning_calendar
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    class _DummyPool:
+        def eligible_on(self, _ts):
+            return ["P1", "P2"]
+
+    d_train = pd.Timestamp("2025-12-01")
+    d_val_modeled = pd.Timestamp("2026-03-10")
+    d_val_unmodeled = pd.Timestamp("2026-03-20")
+    d_val_empty = pd.Timestamp("2026-03-30")
+    purchases = pd.DataFrame(
+        [
+            {"customer_id": "C1", "purchase_date": d_train, "product_id": "P1", "quantity": 1.0},
+            {"customer_id": "C1", "purchase_date": d_val_modeled, "product_id": "P1", "quantity": 1.0},
+            # C1 buys ONLY an unmodeled product P_UNMOD on 2026-03-20 (absent from val_meta)
+            {"customer_id": "C1", "purchase_date": d_val_unmodeled, "product_id": "P_UNMOD", "quantity": 1.0},
+            # Another customer buys on 2026-03-30 so it is a valid trading day where C1 did NOT buy
+            {"customer_id": "C2", "purchase_date": d_train, "product_id": "P2", "quantity": 1.0},
+            {"customer_id": "C2", "purchase_date": d_val_empty, "product_id": "P2", "quantity": 1.0},
+        ]
+    )
+    cat = pd.DataFrame(
+        {
+            "product_id": ["P1", "P2"],
+            "product_name": ["Prod 1", "Prod 2"],
+            "base_name": ["prod 1", "prod 2"],
+            "product_category": ["CAT", "CAT"],
+            "item_type": ["ТОВАР", "ТОВАР"],
+            "is_blocked": [False, False],
+        }
+    )
+    univ = build_base_name_universe(["P1", "P2"], cat, purchases, train_cutoff=TRAIN_CUTOFF_V2)
+    val_meta = {
+        "customer_ids": ["C1", "C2"],
+        "prediction_days": torch.tensor(
+            [
+                float((d_val_modeled - PURCHASE_DATE_ORIGIN).days),
+                float((d_val_empty - PURCHASE_DATE_ORIGIN).days),
+            ],
+            dtype=torch.float32,
+        ),
+    }
+    neg_baskets, stats = sample_returning_calendar(
+        purchases,
+        ["P1", "P2"],
+        univ,
+        _DummyPool(),
+        val_meta,
+        train_cutoff=TRAIN_CUTOFF_V2,
+        test_start=TEST_START_V2,
+        min_pool_size=2,
+        sample_size=100,
+        seed=42,
+    )
+    # 2 customers x 3 validation trading days = 6 pairs:
+    #   2 modeled positives ((C1, d_val_modeled), (C2, d_val_empty))
+    #   1 unmodeled-only positive ((C1, d_val_unmodeled))
+    #   3 true negative dates
+    assert stats["population_pairs"] == 6
+    assert stats["sample_pairs"] == 6
+    assert len(stats["positive_rows"]) == 2
+    assert stats["unmodeled_positive_days"] == 1
+    assert stats["sampled_total"] == len(neg_baskets) == 3
+    neg_pairs = {(b.customer, b.date) for b in neg_baskets}
+    assert ("C1", d_val_unmodeled) not in neg_pairs
+
+
+def test_eval_batch_size_override_and_eval_precision_metadata(tmp_path: Path, monkeypatch):
+    """Regression tests: small batch_size / eval_batch_size honored on CUDA, and eval_precision recorded."""
+    from recommender.experiments.v2_full import multi_horizon as mh_mod
+    from recommender.experiments.v2_full import run_v2_full_neg_dates as run_mod
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_ITEM_FUTURE_HORIZONS,
+        evaluate_multi_horizon_item_validation,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        _make_wave2_model,
+        _score_split_with_due_delta,
+        evaluate_existing_checkpoint_on_neg_dates,
+    )
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    n_bn, n_tr_bn, seq_len = 8, 6, 6
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=81)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=82)
+    for m in (va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+        "num_cust_cycle_horizons": 0,
+    }
+    mdl = _make_wave2_model(sh, cfg, training_aux=False, seed=42, dev=torch.device("cpu"))
+
+    seen_bs: list[int] = []
+    orig_fwd = mdl.forward
+
+    def _recording_fwd(*args, **kwargs):
+        seen_bs.append(int(kwargs["candidate_features"].shape[0]))
+        return orig_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(mdl, "forward", _recording_fwd)
+
+    # Explicit eval_batch_size=3 must chunk 10 rows as [3, 3, 3, 1]
+    _score_split_with_due_delta(
+        mdl,
+        split_meta=va_p,
+        cand38_mm=va_p_c38,
+        extra5_mm=va_p_e5,
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=torch.device("cpu"),
+        batch_size=128,
+        eval_batch_size=3,
+    )
+    assert seen_bs == [3, 3, 3, 1]
+
+    # Small batch_size=4 must NOT be boosted to 256 even when device claims cuda
+    seen_bs.clear()
+    _score_split_with_due_delta(
+        mdl,
+        split_meta=va_p,
+        cand38_mm=va_p_c38,
+        extra5_mm=va_p_e5,
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=torch.device("cpu"),
+        batch_size=4,
+    )
+    assert seen_bs == [4, 4, 2]
+
+    # Same eval_batch_size honoring in evaluate_multi_horizon_item_validation
+    dummy_mh = {
+        "cust_targets": torch.zeros((10, 8), dtype=torch.bool),
+        "cust_valid": torch.ones((10, 8), dtype=torch.bool),
+        "item_valid": torch.ones((10, 4), dtype=torch.bool),
+        "item_csr_indptr": torch.zeros((4, 11), dtype=torch.long),
+        "item_csr_indices": [torch.zeros(0, dtype=torch.int16) for _ in range(4)],
+    }
+    seen_bs.clear()
+    evaluate_multi_horizon_item_validation(
+        mdl,
+        va_pos_meta=va_p,
+        va_neg_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        va_neg_cand38_mm=va_n_c38,
+        va_neg_extra5_mm=va_n_e5,
+        va_pos_mh=dummy_mh,
+        va_neg_mh=dummy_mh,
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=torch.device("cpu"),
+        batch_size=128,
+        eval_batch_size=3,
+    )
+    assert seen_bs == [3, 3, 3, 3, 3, 3, 2]
+
+    # evaluate_existing_checkpoint_on_neg_dates records eval_precision & amp_requested
+    ckpt_p = tmp_path / "prec_ckpt.pt"
+    torch.save({"model_state_dict": mdl.state_dict(), "model_cfg": cfg, "epoch": 2}, ckpt_p)
+    rep_fp32 = evaluate_existing_checkpoint_on_neg_dates(
+        ckpt_p,
+        shared_meta=sh,
+        va_pos_meta=va_p,
+        neg_va_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        neg_va_cand38_mm=va_n_c38,
+        neg_va_extra5_mm=va_n_e5,
+        model_cfg=cfg,
+        dev=torch.device("cpu"),
+        batch_size=4,
+        eval_batch_size=3,
+        amp=False,
+    )
+    assert rep_fp32["eval_precision"] == "fp32"
+    assert rep_fp32["amp_requested"] is False
+    assert rep_fp32["eval_batch_size"] == 3
+
+    monkeypatch.setattr(run_mod, "supports_native_bf16", lambda _d: True)
+    rep_bf16 = evaluate_existing_checkpoint_on_neg_dates(
+        ckpt_p,
+        shared_meta=sh,
+        va_pos_meta=va_p,
+        neg_va_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        neg_va_cand38_mm=va_n_c38,
+        neg_va_extra5_mm=va_n_e5,
+        model_cfg=cfg,
+        dev=torch.device("cpu"),
+        batch_size=4,
+        amp=True,
+    )
+    assert rep_bf16["eval_precision"] == "bf16"
+    assert rep_bf16["amp_requested"] is True
+    assert hasattr(mh_mod, "evaluate_multi_horizon_item_validation")
+
+
+def test_multi_horizon_accumulator_mps_matches_cpu():
+    """Regression test: MultiHorizonItemAccumulator.update runs cleanly on MPS (float32 accum) and matches CPU."""
+    from recommender.experiments.v2_full.multi_horizon import MultiHorizonItemAccumulator
+
+    rng = np.random.default_rng(19)
+    n_rows, n_bn, n_h = 12, 8, 4
+    lg_m = torch.from_numpy(rng.standard_normal((n_rows, n_bn, n_h)).astype(np.float32))
+    lg_u = torch.from_numpy(rng.standard_normal((n_rows, n_bn, n_h)).astype(np.float32))
+    alw = torch.ones((n_rows, n_bn), dtype=torch.bool)
+    alw[:, -1] = False
+    unseen = torch.zeros((n_rows, n_bn), dtype=torch.bool)
+    unseen[:, 3:] = True
+    tgt = torch.from_numpy(rng.uniform(0.0, 1.0, size=(n_rows, n_h, n_bn)) < 0.2)
+    valid = torch.ones((n_rows, n_h), dtype=torch.bool)
+    valid[0, 3] = False
+
+    acc_cpu = MultiHorizonItemAccumulator()
+    acc_cpu.update(
+        mh_main=lg_m,
+        mh_unseen=lg_u,
+        allowed_bn=alw,
+        unseen_bn=unseen,
+        mh_item_targets=tgt,
+        mh_item_valid=valid,
+    )
+    res_cpu = acc_cpu.finalize()
+
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available on this host")
+
+    mps_dev = torch.device("mps")
+    acc_mps = MultiHorizonItemAccumulator()
+    acc_mps.update(
+        mh_main=lg_m.to(mps_dev),
+        mh_unseen=lg_u.to(mps_dev),
+        allowed_bn=alw.to(mps_dev),
+        unseen_bn=unseen.to(mps_dev),
+        mh_item_targets=tgt.to(mps_dev),
+        mh_item_valid=valid.to(mps_dev),
+    )
+    res_mps = acc_mps.finalize()
+    for h_name in res_cpu:
+        for k, v in res_cpu[h_name].items():
+            if isinstance(v, float):
+                assert res_mps[h_name][k] == pytest.approx(v, abs=1e-5)
+            else:
+                assert res_mps[h_name][k] == v
+
+
+def test_platt_calibration_cuda_newton_oom_fallback_matches_cpu(monkeypatch):
+    """Regression test: CUDA allocation failure inside the Newton step falls back cleanly to CPU chunked fit."""
+    from recommender.experiments.v2_full import confident_metrics as cm
+
+    rng = np.random.default_rng(77)
+    # >= 500_000 active pairs so the CUDA fast-path is entered
+    z = rng.standard_normal((5000, 105)).astype(np.float32)
+    p = 1.0 / (1.0 + np.exp(-(1.3 * z - 0.7)))
+    y = rng.uniform(0.0, 1.0, size=(5000, 105)) < p
+    mask = np.ones((5000, 105), dtype=bool)
+    mask[:, -1] = False
+
+    a_ref, b_ref, _ = cm._fit_platt_2param_chunked(z, y, mask)
+
+    # Simulate CUDA being available, copy succeeding, and allocation failing inside the Newton step
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    orig_to = torch.Tensor.to
+    orig_sigmoid = torch.sigmoid
+
+    def _fake_to(self, *args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kw = dict(kwargs)
+            kw["device"] = "cpu"
+            return orig_to(self, *args, **kw)
+        if args and str(args[0]) == "cuda":
+            return orig_to(self, "cpu", *args[1:], **kwargs)
+        return orig_to(self, *args, **kwargs)
+
+    call_count = {"n": 0}
+
+    def _oom_sigmoid(t):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("CUDA out of memory during Newton step")
+        return orig_sigmoid(t)
+
+    monkeypatch.setattr(torch.Tensor, "to", _fake_to)
+    monkeypatch.setattr(torch, "sigmoid", _oom_sigmoid)
+
+    a_fb, b_fb, _ = cm._fit_platt_2param_chunked(z, y, mask)
+    assert call_count["n"] >= 1
+    assert a_fb == pytest.approx(a_ref, abs=1e-9)
+    assert b_fb == pytest.approx(b_ref, abs=1e-9)
+
+
+def test_colab_notebook_review_fixes_guarded_and_compiles(tmp_path: Path):
+    """Regression test for Colab notebook fixes: cache names, optional 30% ref guard, precision gate, load-only Cell 8."""
+    import json
+
+    nb_path = Path("notebooks/colab_v2_full_negative_dates.ipynb")
+    nb = json.loads(nb_path.read_text())
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    for idx, src in enumerate(code_cells):
+        compile(src, f"colab_cell_{idx}", "exec")
+
+    # Finding #5: Drive sync scans actual builder directory names
+    sync_cell = next(c for c in code_cells if "DERIVED_CACHE_NAMESPACES" in c)
+    assert '"multi_horizon_targets"' in sync_cell
+    assert '"repeat_rich_v1"' in sync_cell
+    assert '"repeat_rich_44"' not in sync_cell
+
+    # Finding #2: Reference reuse checks effective eval_precision
+    ref_cell = next(c for c in code_cells if "EXPECTED_REF_EVAL_PRECISION =" in c)
+    assert 'actual_prec = rep.get("eval_precision", "fp32")' in ref_cell
+    assert "actual_prec == EXPECTED_REF_EVAL_PRECISION" in ref_cell
+
+    # Finding #6: Historical RUN_NEXT_GEN_2EXPS block is strictly load-only (no retraining under nor075 names)
+    ng_cell = next(c for c in code_cells if "RUN_NEXT_GEN_2EXPS" in c)
+    assert "load-only" in ng_cell.lower()
+    assert "run_module(" not in ng_cell
+
+    # Finding #1: Optional 30% comparison must NOT crash when 30% ref report is absent, even if 50% ref is mandatory
+    import ast
+
+    cmp_cell = next(c for c in code_cells if "def verify_matching_cache_identity" in c)
+    assert 'if share_str != "0.50" and share_str not in ref_cache_ids:' in cmp_cell
+    tree = ast.parse(cmp_cell)
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "verify_matching_cache_identity"
+    )
+    fn_src = ast.get_source_segment(cmp_cell, fn_node)
+    assert fn_src is not None
+    ns = {"ref_cache_ids": {"0.50": "id_50"}}
+    exec(fn_src, ns)
+    verify_fn = ns["verify_matching_cache_identity"]
+    doc_30 = {"negative_date_cache_manifest": {"identity": "id_30"}}
+    doc_50_ok = {"negative_date_cache_manifest": {"identity": "id_50"}}
+    doc_50_bad = {"negative_date_cache_manifest": {"identity": "wrong_50"}}
+    # Optional 30% comparison (require_ref=False) returns identity without raising when 30% ref is absent
+    assert verify_fn("arm_30", "0.30", doc_30, require_ref=False) == "id_30"
+    # Mandatory check (require_ref=True) still raises when ref is missing or mismatched
+    with pytest.raises(ValueError):
+        verify_fn("arm_30", "0.30", doc_30, require_ref=True)
+    assert verify_fn("arm_50", "0.50", doc_50_ok, require_ref=True) == "id_50"
+    with pytest.raises(ValueError):
+        verify_fn("arm_50", "0.50", doc_50_bad, require_ref=True)

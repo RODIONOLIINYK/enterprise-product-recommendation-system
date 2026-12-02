@@ -90,9 +90,10 @@ def _build_synthetic_bundle_and_ckpt(
     }
 
     cids = ["C001", "C001", "C002", "C002", "C003", "C001"]
-    pred_days = np.array([2200, 2225, 2210, 2240, 2230, 2255], dtype=np.int64)
+    # 2025-01-01 origin: day 373 = 2026-01-09 .. day 428 = 2026-03-05
+    pred_days = np.array([373, 398, 383, 413, 403, 428], dtype=np.int64)
     dates_str = [
-        (pd.Timestamp("2020-01-01") + pd.Timedelta(days=int(d))).strftime("%Y-%m-%d") for d in pred_days
+        (pd.Timestamp("2025-01-01") + pd.Timedelta(days=int(d))).strftime("%Y-%m-%d") for d in pred_days
     ]
 
     allowed_bn = np.ones((n_cases, n_bn), dtype=bool)
@@ -104,19 +105,19 @@ def _build_synthetic_bundle_and_ckpt(
 
     cust_bn_hist = {
         "C001": (
-            np.array([2140, 2170, 2200, 2225], dtype=np.int64),
+            np.array([313, 343, 373, 398], dtype=np.int64),
             np.array([0, 1, 0, 2], dtype=np.int64),
             np.array([10.0, 20.0, 12.0, 15.0], dtype=np.float32),
         ),
         "C002": (
-            np.array([2180, 2210], dtype=np.int64),
+            np.array([353, 383], dtype=np.int64),
             np.array([3, 4], dtype=np.int64),
             np.array([5.0, 8.0], dtype=np.float32),
         ),
     }
     cust_sku_hist = {
-        "C001": (np.array([2140, 2170, 2200], dtype=np.int64), np.array([0, 1, 0], dtype=np.int64)),
-        "C002": (np.array([2180], dtype=np.int64), np.array([3], dtype=np.int64)),
+        "C001": (np.array([313, 343, 373], dtype=np.int64), np.array([0, 1, 0], dtype=np.int64)),
+        "C002": (np.array([353], dtype=np.int64), np.array([3], dtype=np.int64)),
     }
     bn_to_sku_idxs = [[i] for i in range(n_bn)]
     bn_to_sku_idxs[0] = [0, 12]
@@ -165,7 +166,7 @@ def _build_synthetic_bundle_and_ckpt(
         "sequence": torch.zeros((n_cases, seq_len, 9), dtype=torch.float32),
         "attention_mask": torch.ones((n_cases, seq_len), dtype=torch.long),
         "seq_product_ids": torch.ones((n_cases, seq_len), dtype=torch.long),
-        "seq_purchase_dates": torch.full((n_cases, seq_len), 5.8, dtype=torch.float32),
+        "seq_purchase_dates": torch.full((n_cases, seq_len), 350.0 / 365.25, dtype=torch.float32),
         "prediction_days": torch.from_numpy(pred_days),
         "customer_ids": cids,
         "dates_str": dates_str,
@@ -177,7 +178,7 @@ def _build_synthetic_bundle_and_ckpt(
         "sku_labels": [f"SKU-{i:03d} (20L)" for i in range(n_skus)],
         "sku_cont": ["20L"] * n_skus,
         "bn_to_sku_idxs": bn_to_sku_idxs,
-        "sku_sale_days": {i: np.array([2100, 2150], dtype=np.int64) for i in range(n_skus)},
+        "sku_sale_days": {i: np.array([273, 323], dtype=np.int64) for i in range(n_skus)},
         "cust_bn_hist": cust_bn_hist,
         "cust_sku_hist": cust_sku_hist,
         "companies": {
@@ -534,7 +535,7 @@ def test_standalone_live_demo_causal_priors_and_43d8d_warmup(tmp_path: Path):
                 "C2": {"nm": "Comp 2", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""},
             },
             "customer_ids": ["C1"],
-            "dates_str": ["2020-05-10"],
+            "dates_str": ["2025-05-11"],
             "prediction_days": torch.tensor([130], dtype=torch.float32),
             "target_bn_lists": [[0]],
             "new_target_bn_lists": [[]],
@@ -633,8 +634,8 @@ def test_standalone_live_demo_date_matched_and_bundle_sha_guard(tmp_path: Path):
     ckpt = tmp_path / "ckpt_42.pt"
     torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_42).state_dict()}, ckpt)
 
-    # Case 0 at day 130 (2020-05-10): bn 3 is INELIGIBLE (allowed=[1,1,1,0]), fin=[10, 5, 0]
-    # Case 1 at day 200 (2020-07-19): bn 3 is ELIGIBLE (allowed=[1,1,1,1]), fin=[90, 45, 50]
+    # Case 0 at day 130 (2025-05-11): bn 3 is INELIGIBLE (allowed=[1,1,1,0]), fin=[10, 5, 0]
+    # Case 1 at day 200 (2025-07-20): bn 3 is ELIGIBLE (allowed=[1,1,1,1]), fin=[90, 45, 50]
     allowed_mat = np.packbits(np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.uint8), axis=1)
     unseen_mat = np.packbits(np.array([[0, 1, 1, 1], [0, 1, 1, 1]], dtype=np.uint8), axis=1)
     sku_allowed_mat = np.packbits(np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.uint8), axis=1)
@@ -670,7 +671,7 @@ def test_standalone_live_demo_date_matched_and_bundle_sha_guard(tmp_path: Path):
         "sku_sale_days": {i: np.array([10 if i < 3 else 180], dtype=np.int64) for i in range(n_skus)},
         "companies": {"C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""}},
         "customer_ids": ["C1", "C1"],
-        "dates_str": ["2020-05-10", "2020-07-19"],
+        "dates_str": ["2025-05-11", "2025-07-20"],
         "prediction_days": torch.tensor([130, 200], dtype=torch.float32),
         "target_bn_lists": [[0], [0]],
         "new_target_bn_lists": [[], []],
@@ -704,14 +705,452 @@ def test_standalone_live_demo_date_matched_and_bundle_sha_guard(tmp_path: Path):
     assert eng.bundle_checkpoint_match is False
     assert eng.cal_a == pytest.approx(1.0) and eng.cal_b == pytest.approx(0.0)
 
-    # P1: historical live_infer on day 130 (2020-05-10) must NOT score bn 3 and must NOT use day 200 financial ratios!
-    res_early = eng.live_infer("C1", as_of_date="2020-05-10", top_k=10)
+    # P1: historical live_infer on day 130 (2025-05-11) must NOT score bn 3 and must NOT use day 200 financial ratios!
+    res_early = eng.live_infer("C1", as_of_date="2025-05-11", top_k=10)
     assert res_early["el"] == 3
     assert all(row["bn"] != "bn3" for row in res_early["preds"])
     assert res_early["customer"]["prep"] == 10
     assert res_early["customer_readiness"]["cumulative_method"] == "independent_window_approximation"
 
-    # Pre-case date (2020-04-10, day 100): bn 3 still ineligible via causal sku_sale_days (< 100), fin zeroed
-    res_pre = eng.live_infer("C1", as_of_date="2020-04-10", top_k=10)
+    # Pre-case date (2025-04-11, day 100): bn 3 still ineligible via causal sku_sale_days (< 100), fin zeroed
+    res_pre = eng.live_infer("C1", as_of_date="2025-04-11", top_k=10)
     assert res_pre["el"] == 3
     assert res_pre["customer"]["prep"] == 0
+
+
+def test_standalone_live_demo_origin_causality_and_historical_priors(tmp_path: Path):
+    """Regression tests for P1 writer-origin causality (2025-01-01) and P1 historical fallback gap-prior leakage."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import (
+        CUST_14_REPLENISHMENT_MLP_INDICES,
+        PURCHASE_ORIGIN,
+        LiveTestInferenceEngine,
+        StandaloneWave2BE2ERanker,
+    )
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    assert PURCHASE_ORIGIN.isoformat() == PURCHASE_DATE_ORIGIN.strftime("%Y-%m-%d") == "2025-01-01"
+
+    n_bn, n_skus, seq_len = 4, 4, 4
+    arch_44 = {
+        "product_attr_vocab_sizes": {
+            "category": 2, "subcategory": 2, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2,
+        },
+        "num_cities": 4,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 8,
+        "d_model": 16,
+        "num_heads": 2,
+        "memory_layers": 1,
+        "memory_ffn_dim": 32,
+        "max_seq_len": seq_len,
+        "mlp_widths": (32, 16),
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+        "pure_v_query": True,
+        "num_candidate_features": 44,
+        "num_customer_features": 14,
+        "num_pairwise_bias_features": 44,
+        "num_item_future_horizons": 4,
+        "cust_mlp_feature_indices": CUST_14_REPLENISHMENT_MLP_INDICES,
+    }
+    ckpt = tmp_path / "ckpt_44_no_priors.pt"
+    # Deliberately omit gap_priors so fallback prior computation is exercised
+    torch.save({"model_state_dict": StandaloneWave2BE2ERanker(arch_44).state_dict()}, ckpt)
+
+    day_jan06 = int((pd.Timestamp("2025-01-06") - PURCHASE_DATE_ORIGIN).days)  # 5
+    day_jan20 = int((pd.Timestamp("2025-01-20") - PURCHASE_DATE_ORIGIN).days)  # 19
+
+    def _write_bundle(path: Path, *, include_c2_days_44_52: bool) -> None:
+        h_hist = {
+            "C1": (
+                np.array([day_jan06, day_jan20], dtype=np.int64),
+                np.array([0, 1], dtype=np.int64),
+                np.array([10.0, 20.0], dtype=np.float32),
+            ),
+            "C2": (
+                np.array([10, 20] + ([44, 48, 52] if include_c2_days_44_52 else []), dtype=np.int64),
+                np.array([0, 0] + ([0, 0, 0] if include_c2_days_44_52 else []), dtype=np.int64),
+                np.array([1.0, 1.0] + ([1.0, 1.0, 1.0] if include_c2_days_44_52 else []), dtype=np.float32),
+            ),
+        }
+        payload = {
+            "meta": {"num_cases": 1, "num_formulations": n_bn, "num_skus": n_skus, "calibration": {"a": 1.0, "b": 0.0}},
+            "arch": arch_44,
+            "prod_inputs": {
+                "text_embedding": torch.zeros((n_bn, 1024), dtype=torch.float32),
+                "demand_features": torch.zeros((n_bn, 8), dtype=torch.float32),
+                "attr_ids": {k: torch.zeros((n_bn,), dtype=torch.long) for k in arch_44["product_attr_vocab_sizes"]},
+            },
+            "flags": {
+                "trained_c": np.array([True]),
+                "trained_p": np.array([True]),
+                "trained_cp": np.array([True]),
+                "first_observed": np.array([False]),
+                "has_new_ret": np.array([False]),
+            },
+            "bn_meta": [{"nm": f"bn{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+            "sku_labels": [f"SKU{i}" for i in range(n_skus)],
+            "sku_cont": ["20L"] * n_skus,
+            "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+            "sku_sale_days": {i: np.array([1], dtype=np.int64) for i in range(n_skus)},
+            "companies": {
+                "C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""},
+                "C2": {"nm": "Comp 2", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""},
+            },
+            "customer_ids": ["C1"],
+            "dates_str": ["2025-05-11"],
+            "prediction_days": torch.tensor([130], dtype=torch.float32),
+            "target_bn_lists": [[0]],
+            "new_target_bn_lists": [[]],
+            "sku_target_lists": [[0]],
+            "unmodeled_targets": [[]],
+            "allowed_bn_packed": np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1),
+            "unseen_bn_packed": np.packbits(np.array([[0, 0, 1, 1]], dtype=np.uint8), axis=1),
+            "sku_allowed_packed": np.packbits(np.ones((1, n_skus), dtype=np.uint8), axis=1),
+            "cust_text_idx": torch.tensor([0], dtype=torch.long),
+            "cust_text_table": torch.zeros((1, 1024), dtype=torch.float32),
+            "city_id": torch.tensor([1], dtype=torch.long),
+            "region_id": torch.tensor([1], dtype=torch.long),
+            "industry_id": torch.tensor([1], dtype=torch.long),
+            "cust_7": torch.zeros((1, 7), dtype=torch.float32),
+            "sequence": torch.zeros((1, seq_len, 9), dtype=torch.float32),
+            "attention_mask": torch.tensor([[1, 0, 0, 0]], dtype=torch.long),
+            "seq_product_ids": torch.tensor([[1, 0, 0, 0]], dtype=torch.long),
+            "seq_purchase_dates": torch.tensor([[float(day_jan06) / 365.25, 0.0, 0.0, 0.0]], dtype=torch.float32),
+            "cand_42_embedded": torch.zeros((1, n_bn, 42), dtype=torch.float16),
+            "cust_bn_hist": h_hist,
+            "cust_sku_hist": {"C1": (np.array([day_jan06, day_jan20], dtype=np.int64), np.array([0, 1], dtype=np.int64))},
+            "cust_fin": torch.zeros((1, 3), dtype=torch.int32),
+            "cust_stats": torch.zeros((1, 4), dtype=torch.int32),
+        }
+        with gzip.open(path, "wb") as gz:
+            torch.save(payload, gz)
+
+    b_base = tmp_path / "b_base.pt.gz"
+    b_fut = tmp_path / "b_fut.pt.gz"
+    _write_bundle(b_base, include_c2_days_44_52=False)
+    _write_bundle(b_fut, include_c2_days_44_52=True)
+
+    eng_base = LiveTestInferenceEngine(checkpoint_path=ckpt, bundle_path=b_base)
+    eng_fut = LiveTestInferenceEngine(checkpoint_path=ckpt, bundle_path=b_fut)
+
+    # Finding #7: Jan 11, 2025 request must include Jan 6 purchase and MUST NOT include Jan 20 purchase
+    res_jan11 = eng_base.live_infer("C1", as_of_date="2025-01-11", top_k=10)
+    assert [h["dt"] for h in res_jan11["hist"]] == ["2025-01-06"]
+    assert res_jan11["customer"]["ord"] == 1
+    assert res_jan11["customer"]["last"] == 5
+
+    # Finding #8: Historical day-40 request (2025-02-10) must be completely invariant to C2 purchases on days 44..52
+    ct4_a, it2_a, ce3_a, _, _, _, _, _ = eng_base._compute_timing_and_waits("C1", 40, allowed=np.ones(n_bn, dtype=bool))
+    ct4_b, it2_b, ce3_b, _, _, _, _, _ = eng_fut._compute_timing_and_waits("C1", 40, allowed=np.ones(n_bn, dtype=bool))
+    assert np.allclose(ct4_a, ct4_b, atol=1e-7)
+    assert np.allclose(it2_a, it2_b, atol=1e-7)
+    assert np.allclose(ce3_a, ce3_b, atol=1e-7)
+    res_40_a = eng_base.live_infer("C1", as_of_date="2025-02-10", top_k=10)
+    res_40_b = eng_fut.live_infer("C1", as_of_date="2025-02-10", top_k=10)
+    assert res_40_a["preds"] == res_40_b["preds"]
+
+
+def test_standalone_live_demo_legacy_43d_8d_matches_original_due_delta(tmp_path: Path):
+    """Regression test for P2 legacy 43D/8D checkpoints receiving exact original due-delta formulas."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import (
+        LiveTestInferenceEngine,
+        StandaloneWave2BE2ERanker,
+    )
+    from recommender.experiments.v2_full.negative_dates import (
+        append_item_due_delta_feature,
+        compute_cust_due_delta_norm,
+    )
+
+    n_bn, n_skus, seq_len = 4, 4, 4
+    arch_43_8 = {
+        "product_attr_vocab_sizes": {
+            "category": 2, "subcategory": 2, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2,
+        },
+        "num_cities": 4,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 8,
+        "d_model": 16,
+        "num_heads": 2,
+        "memory_layers": 1,
+        "memory_ffn_dim": 32,
+        "max_seq_len": seq_len,
+        "mlp_widths": (32, 16),
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+        "pure_v_query": True,
+        "num_candidate_features": 43,
+        "num_customer_features": 8,
+        "num_pairwise_bias_features": 43,
+        "num_item_future_horizons": 0,
+        "cust_mlp_feature_indices": (),
+    }
+    prod_med = np.array([25.0, 40.0, 15.0, 30.0], dtype=np.float32)
+    prod_std = np.array([10.0, 12.0, 6.0, 15.0], dtype=np.float32)
+    ckpt = tmp_path / "ckpt_43_8.pt"
+    torch.save(
+        {
+            "model_state_dict": StandaloneWave2BE2ERanker(arch_43_8).state_dict(),
+            "gap_priors": {
+                "global_cust_median_gap_days": 22.0,
+                "global_cust_std_gap_days": 9.0,
+                "product_median_gap_days": prod_med,
+                "product_std_gap_days": prod_std,
+            },
+        },
+        ckpt,
+    )
+
+    # C1 bought bn 0 twice with wildly different quantities (1.0 then 10.0 -> qty-adjusted timing differs from legacy urgency!)
+    # and bn 1 once (fallback to product_prior_median_gap_days[1]=40.0)
+    cand42 = np.zeros((1, n_bn, 42), dtype=np.float32)
+    cand42[0, 0, 0] = 1.0
+    cand42[0, 0, 3] = np.log1p(30.0) / np.log1p(365.0)
+    cand42[0, 0, 4] = min(1.0, (30.0 / 20.0) / 5.0)  # urgency = 0.30 -> 5*0.30 - 1 = +0.50
+    cand42[0, 1, 0] = 1.0
+    cand42[0, 1, 3] = np.log1p(15.0) / np.log1p(365.0)
+    cand42[0, 1, 4] = 0.0  # bought once -> fallback to prod_med[1] = 40.0
+
+    payload = {
+        "meta": {"num_cases": 1, "num_formulations": n_bn, "num_skus": n_skus, "calibration": {"a": 1.0, "b": 0.0}},
+        "arch": arch_43_8,
+        "prod_inputs": {
+            "text_embedding": torch.zeros((n_bn, 1024), dtype=torch.float32),
+            "demand_features": torch.zeros((n_bn, 8), dtype=torch.float32),
+            "attr_ids": {k: torch.zeros((n_bn,), dtype=torch.long) for k in arch_43_8["product_attr_vocab_sizes"]},
+        },
+        "flags": {
+            "trained_c": np.array([True]),
+            "trained_p": np.array([True]),
+            "trained_cp": np.array([True]),
+            "first_observed": np.array([False]),
+            "has_new_ret": np.array([False]),
+        },
+        "bn_meta": [{"nm": f"bn{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+        "sku_labels": [f"SKU{i}" for i in range(n_skus)],
+        "sku_cont": ["20L"] * n_skus,
+        "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+        "sku_sale_days": {i: np.array([1], dtype=np.int64) for i in range(n_skus)},
+        "companies": {"C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""}},
+        "customer_ids": ["C1"],
+        "dates_str": ["2025-05-11"],
+        "prediction_days": torch.tensor([130], dtype=torch.float32),
+        "target_bn_lists": [[0]],
+        "new_target_bn_lists": [[]],
+        "sku_target_lists": [[0]],
+        "unmodeled_targets": [[]],
+        "allowed_bn_packed": np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1),
+        "unseen_bn_packed": np.packbits(np.array([[0, 0, 1, 1]], dtype=np.uint8), axis=1),
+        "sku_allowed_packed": np.packbits(np.ones((1, n_skus), dtype=np.uint8), axis=1),
+        "cust_text_idx": torch.tensor([0], dtype=torch.long),
+        "cust_text_table": torch.zeros((1, 1024), dtype=torch.float32),
+        "city_id": torch.tensor([1], dtype=torch.long),
+        "region_id": torch.tensor([1], dtype=torch.long),
+        "industry_id": torch.tensor([1], dtype=torch.long),
+        "cust_7": torch.zeros((1, 7), dtype=torch.float32),
+        "sequence": torch.zeros((1, seq_len, 9), dtype=torch.float32),
+        "attention_mask": torch.tensor([[1, 1, 1, 0]], dtype=torch.long),
+        "seq_product_ids": torch.tensor([[1, 1, 2, 0]], dtype=torch.long),
+        "seq_purchase_dates": torch.tensor([[80.0 / 365.25, 100.0 / 365.25, 115.0 / 365.25, 0.0]], dtype=torch.float32),
+        "cand_42_embedded": torch.from_numpy(cand42.astype(np.float16)),
+        "cust_bn_hist": {
+            "C1": (
+                np.array([80, 100, 115], dtype=np.int64),
+                np.array([0, 0, 1], dtype=np.int64),
+                np.array([1.0, 10.0, 2.0], dtype=np.float32),
+            )
+        },
+        "cust_sku_hist": {"C1": (np.array([80, 100, 115], dtype=np.int64), np.array([0, 0, 1], dtype=np.int64))},
+        "cust_fin": torch.zeros((1, 3), dtype=torch.int32),
+        "cust_stats": torch.zeros((1, 4), dtype=torch.int32),
+    }
+    bundle_p = tmp_path / "bundle_43_8.pt.gz"
+    with gzip.open(bundle_p, "wb") as gz:
+        torch.save(payload, gz)
+
+    eng = LiveTestInferenceEngine(checkpoint_path=ckpt, bundle_path=bundle_p)
+    assert eng.num_candidate_features == 43 and eng.num_customer_features == 8 and not eng.use_timing_43
+
+    ct4, it2, ce3, il10, _, _, _, uniq_d = eng._compute_timing_and_waits("C1", 130, allowed=np.ones(n_bn, dtype=bool))
+    cand_in, cust_in = eng._assemble_model_inputs(
+        cand42[0], np.zeros(7, dtype=np.float32), ct4, it2, ce3, il10, uniq_d=uniq_d, query_day=130
+    )
+
+    ref_cand43 = append_item_due_delta_feature(
+        cand42,
+        cust_median_gap_days=np.array([17.5], dtype=np.float32),
+        product_prior_median_gap_days=prod_med,
+        fallback_cust_median_gap_days=22.0,
+    )[0]
+    ref_cust_dd = float(
+        compute_cust_due_delta_norm(
+            torch.tensor([130.0]),
+            torch.tensor([[80.0 / 365.25, 100.0 / 365.25, 115.0 / 365.25, 0.0]]),
+            torch.tensor([[1, 1, 1, 0]]),
+            cust_median_gap_days=torch.tensor([17.5]),
+            fallback_cust_median_gap_days=22.0,
+        ).item()
+    )
+    assert np.allclose(cand_in, ref_cand43, atol=1e-6)
+    assert cust_in[7] == pytest.approx(ref_cust_dd, abs=1e-6)
+    # Confirm legacy col 42 actually differs from quantity-adjusted item_t2[:, 0] on bn 0
+    assert abs(float(cand_in[0, 42]) - float(it2[0, 0])) > 0.1
+
+
+def test_standalone_live_demo_esmm_strict_load_and_parity(tmp_path: Path):
+    """Regression test: standalone demo loads ESMM checkpoints with strict=True and matches Wave2BE2ERanker.forward."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import LiveTestInferenceEngine
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    n_bn, n_skus, seq_len = 6, 6, 8
+    attr_vocabs = {
+        "category": 3, "subcategory": 3, "business_line": 2, "tier": 2, "unit": 2, "country_of_origin": 2,
+    }
+    real_model = Wave2BE2ERanker(
+        product_attr_vocab_sizes=attr_vocabs,
+        num_cities=5,
+        num_regions=4,
+        num_industries=4,
+        num_demand_features=8,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        active_seq_stat_indices=(0, 1, 5, 6, 8),
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        unseen_attn_aux_enabled=False,
+        d_model=16,
+        num_heads=2,
+        memory_ffn_dim=32,
+        memory_layers=1,
+        max_seq_len=seq_len,
+        mlp_widths=(32, 16),
+        attr_emb_dim=16,
+        dropout=0.0,
+        aux_60d_enabled=False,
+        num_item_future_horizons=4,
+        num_cust_cycle_horizons=0,
+        cust_mlp_feature_indices=(0, 1, 2),
+        esmm_order_gate=True,
+        seed=42,
+    )
+    real_model.eval()
+    ckpt_path = tmp_path / "esmm_ckpt.pt"
+    torch.save({"model_state_dict": real_model.state_dict(), "epoch": 3}, ckpt_path)
+
+    rng = np.random.default_rng(7)
+    prod_inputs = {
+        "text_embedding": torch.from_numpy(rng.standard_normal((n_bn, 1024)).astype(np.float32)),
+        "demand_features": torch.from_numpy(rng.uniform(0.0, 1.0, size=(n_bn, 8)).astype(np.float32)),
+        "attr_ids": {k: torch.randint(0, v, (n_bn,), dtype=torch.long) for k, v in attr_vocabs.items()},
+    }
+    base_arch = {
+        "product_attr_vocab_sizes": attr_vocabs,
+        "num_cities": 5,
+        "num_regions": 4,
+        "num_industries": 4,
+        "num_demand_features": 8,
+        "d_model": 16,
+        "num_heads": 2,
+        "memory_layers": 1,
+        "memory_ffn_dim": 32,
+        "max_seq_len": seq_len,
+        "mlp_widths": (32, 16),
+        "active_seq_stat_indices": (0, 1, 5, 6, 8),
+        "pure_v_query": True,
+        "num_candidate_features": 42,
+        "num_customer_features": 7,
+        "num_pairwise_bias_features": 42,
+    }
+    payload = {
+        "meta": {"num_cases": 1, "num_formulations": n_bn, "num_skus": n_skus, "calibration": {"a": 1.0, "b": 0.0}},
+        "arch": base_arch,
+        "prod_inputs": prod_inputs,
+        "flags": {
+            "trained_c": np.array([True]),
+            "trained_p": np.array([True]),
+            "trained_cp": np.array([True]),
+            "first_observed": np.array([False]),
+            "has_new_ret": np.array([False]),
+        },
+        "bn_meta": [{"nm": f"bn{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+        "sku_labels": [f"SKU{i}" for i in range(n_skus)],
+        "sku_cont": ["20L"] * n_skus,
+        "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+        "sku_sale_days": {i: np.array([1], dtype=np.int64) for i in range(n_skus)},
+        "companies": {"C1": {"nm": "Comp 1", "ct": "Kyiv", "rg": "UA", "ind": "Auto", "desc": ""}},
+        "customer_ids": ["C1"],
+        "dates_str": ["2025-05-11"],
+        "prediction_days": torch.tensor([130], dtype=torch.float32),
+        "target_bn_lists": [[0]],
+        "new_target_bn_lists": [[]],
+        "sku_target_lists": [[0]],
+        "unmodeled_targets": [[]],
+        "allowed_bn_packed": np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1),
+        "unseen_bn_packed": np.packbits(np.array([[0, 0, 1, 1, 1, 1]], dtype=np.uint8), axis=1),
+        "sku_allowed_packed": np.packbits(np.ones((1, n_skus), dtype=np.uint8), axis=1),
+        "cust_text_idx": torch.tensor([0], dtype=torch.long),
+        "cust_text_table": torch.from_numpy(rng.standard_normal((1, 1024)).astype(np.float32)),
+        "city_id": torch.tensor([1], dtype=torch.long),
+        "region_id": torch.tensor([2], dtype=torch.long),
+        "industry_id": torch.tensor([3], dtype=torch.long),
+        "cust_7": torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, 7)).astype(np.float32)),
+        "sequence": torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, seq_len, 9)).astype(np.float32)),
+        "attention_mask": torch.tensor([[1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long),
+        "seq_product_ids": torch.tensor([[1, 2, 1, 0, 0, 0, 0, 0]], dtype=torch.long),
+        "seq_purchase_dates": torch.tensor([[60.0 / 365.25, 90.0 / 365.25, 110.0 / 365.25, 0, 0, 0, 0, 0]], dtype=torch.float32),
+        "cand_42_embedded": torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, n_bn, 42)).astype(np.float16)),
+        "cust_bn_hist": {
+            "C1": (np.array([60, 90, 110], dtype=np.int64), np.array([0, 1, 0], dtype=np.int64), np.array([5.0, 8.0, 6.0], dtype=np.float32))
+        },
+        "cust_sku_hist": {"C1": (np.array([60, 90, 110], dtype=np.int64), np.array([0, 1, 0], dtype=np.int64))},
+        "cust_fin": torch.zeros((1, 3), dtype=torch.int32),
+        "cust_stats": torch.zeros((1, 4), dtype=torch.int32),
+    }
+    bundle_p = tmp_path / "esmm_bundle.pt.gz"
+    with gzip.open(bundle_p, "wb") as gz:
+        torch.save(payload, gz)
+
+    eng = LiveTestInferenceEngine(checkpoint_path=ckpt_path, bundle_path=bundle_p)
+    assert eng.esmm_order_gate is True
+    assert eng.num_candidate_features == 44 and eng.num_customer_features == 14
+    assert eng.model.cust_mlp_feature_indices == (0, 1, 2)
+
+    # Exact forward parity against Wave2BE2ERanker on both warm (has_seen=True) and cold (has_seen=False) inputs
+    for has_seen_flag in (True, False):
+        cand_44 = torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, n_bn, 44)).astype(np.float32))
+        cand_44[:, :, 0] = 0.0
+        if has_seen_flag:
+            cand_44[:, :2, 0] = 1.0
+        cust_14 = torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, 14)).astype(np.float32))
+        cand_mask = torch.tensor([[True, True, True, True, True, False]])
+        kw = dict(
+            company_text_embedding=payload["cust_text_table"],
+            city_id=payload["city_id"],
+            region_id=payload["region_id"],
+            industry_id=payload["industry_id"],
+            customer_features=cust_14,
+            sequence=payload["sequence"],
+            attention_mask=payload["attention_mask"],
+            seq_product_ids=payload["seq_product_ids"],
+            seq_purchase_dates=payload["seq_purchase_dates"],
+            prediction_day=torch.tensor([130.0], dtype=torch.float32),
+            candidate_features=cand_44,
+            candidate_mask=cand_mask,
+        )
+        with torch.no_grad():
+            ref = real_model(**kw, prod_inputs=prod_inputs, return_aux=False)
+            s_m, s_u, mh_m, mh_u = eng.model.score_single(**kw, v_bn=eng.v_bn)
+        valid = cand_mask[0].numpy()
+        assert np.allclose(s_m[valid], ref["output"].logits[0].numpy()[valid], atol=1e-5)
+        assert np.allclose(s_u[valid], ref["unseen_logits"][0].numpy()[valid], atol=1e-5)
+        assert not np.isfinite(s_m[~valid]).any() and not np.isfinite(s_u[~valid]).any()
+        assert mh_m is not None and mh_u is not None
+        assert np.allclose(mh_m[valid], ref["item_horizon_logits"][0].numpy()[valid], atol=1e-5)
+        assert np.allclose(mh_u[valid], ref["unseen_item_horizon_logits"][0].numpy()[valid], atol=1e-5)

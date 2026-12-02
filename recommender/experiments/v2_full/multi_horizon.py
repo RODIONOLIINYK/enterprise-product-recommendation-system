@@ -866,26 +866,27 @@ class MultiHorizonItemAccumulator:
             bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_f, reduction="none")
             brier = (probs - tgt_f).pow(2)
 
-            alw_f = alw_h.to(torch.float64)
-            pos_f = (tgt_h & alw_h).to(torch.float64)
+            acc_dtype = torch.float32 if lg_h.device.type == "mps" else torch.float64
+            alw_f = alw_h.to(acc_dtype)
+            pos_f = (tgt_h & alw_h).to(acc_dtype)
             neg_m = (~tgt_h) & alw_h
-            neg_f = neg_m.to(torch.float64)
-            probs64 = probs.to(torch.float64)
-            bce64 = bce.to(torch.float64)
+            neg_f = neg_m.to(acc_dtype)
+            probs_acc = probs.to(acc_dtype)
+            bce_acc = bce.to(acc_dtype)
 
             # Single device->host scalar vector transfer instead of 10+ `.item()` syncs per horizon
             scalars = torch.stack(
                 [
-                    (bce64 * alw_f).sum(),
-                    (brier.to(torch.float64) * alw_f).sum(),
+                    (bce_acc * alw_f).sum(),
+                    (brier.to(acc_dtype) * alw_f).sum(),
                     alw_f.sum(),
-                    (probs64 * pos_f).sum(),
+                    (probs_acc * pos_f).sum(),
                     pos_f.sum(),
-                    (probs64 * neg_f).sum(),
-                    (bce64 * neg_f).sum(),
+                    (probs_acc * neg_f).sum(),
+                    (bce_acc * neg_f).sum(),
                     neg_f.sum(),
-                    ((probs >= 0.5) & neg_m).sum().to(torch.float64),
-                    ((probs >= 0.8) & neg_m).sum().to(torch.float64),
+                    ((probs >= 0.5) & neg_m).sum().to(acc_dtype),
+                    ((probs >= 0.8) & neg_m).sum().to(acc_dtype),
                 ]
             ).cpu().numpy()
             self.bce_sum[h_i] += float(scalars[0])
@@ -1036,8 +1037,10 @@ def evaluate_multi_horizon_item_validation(
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
     amp: bool = False,
+    eval_batch_size: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
+    from .config import STAGE2_BATCH_SIZE
     from .negative_dates import build_mixed_wave2_batch
     from .wave2_utils import supports_native_bf16, wave2_autocast_context
 
@@ -1049,7 +1052,12 @@ def evaluate_multi_horizon_item_validation(
     on_cuda = dev.type == "cuda"
     with wave2_autocast_context(dev, use_bf16):
         v_bn = model.precompute_product_vectors(prod_inputs_dev)
-    eval_bs = max(int(batch_size), 256) if on_cuda else int(batch_size)
+    if eval_batch_size is not None:
+        eval_bs = max(1, int(eval_batch_size))
+    elif on_cuda and int(batch_size) >= STAGE2_BATCH_SIZE:
+        eval_bs = max(int(batch_size), 256)
+    else:
+        eval_bs = max(1, int(batch_size))
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
     n_tot = n_pos + n_neg

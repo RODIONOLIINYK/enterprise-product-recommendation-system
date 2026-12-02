@@ -811,18 +811,24 @@ def sample_returning_calendar(purchases, product_ids, universe, pool, val_meta, 
     slots = np.searchsorted(cumulative, sampled, side="right")
     starts = np.array([0, *cumulative[:-1]])
     positives, negatives = [], []
+    unmodeled_positive_days = 0
     empty_bn, empty_sku = np.zeros(n_bn, bool), np.zeros(len(product_ids), bool)
     for slot, cid_idx in zip(slots, sampled - starts[slots], strict=True):
         ts, day, allowed, sku_mask = calendar[slot]
         cid = customers[cid_idx]
-        if day in buy_sets[cid]:
+        if (cid, day) in positive_rows:
             positives.append(positive_rows[cid, day])
+        elif day in buy_sets[cid]:
+            # Purchase day containing only unmodeled products: excluded from val_meta,
+            # so neither crash on lookup nor mislabel as an empty negative date.
+            unmodeled_positive_days += 1
         else:
             owned, _ = _prior_owned_bn_before(cid, day, timelines, events, n_bn)
             negatives.append(DatedBasket(cid, ts, False, empty_bn, empty_bn, allowed,
                                          allowed & ~owned, empty_sku, sku_mask))
     return negatives, {"population_pairs": population, "sample_pairs": len(sampled),
-                       "positive_rows": positives, "sampled_total": len(negatives)}
+                       "positive_rows": positives, "unmodeled_positive_days": unmodeled_positive_days,
+                       "sampled_total": len(negatives)}
 
 
 def _negative_cache_identity(
