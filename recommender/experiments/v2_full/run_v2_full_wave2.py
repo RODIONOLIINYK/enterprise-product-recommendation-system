@@ -132,7 +132,6 @@ from .train_v2_full_baseline import (
 )
 from .wave2_utils import (
     WeightedRankerLoss,
-    noisy_or_date_loss,
     compute_recency_sample_weights,
     ensure_v2_sequences_for_length,
     is_tpu_device,
@@ -454,22 +453,14 @@ def compute_wave2_weighted_separated_losses(
     def date_kwargs(flags):
         if is_negative_date is None:
             return {}
-        return {"is_negative_date": flags, "include_date_loss": False}
+        return {"is_negative_date": flags}
 
     def unseen_date_kwargs(flags):
         if unseen_zero_target_bce_mask:
             # Downweight ALL zero-unseen baskets (both repeat-only positive orders and negative dates)
-            # via `empty_date = ~row_has_pos` inside WeightedRankerLoss, while keeping date-level
-            # Noisy-OR strictly in `routed_date_loss` above.
-            return {"is_negative_date": None, "include_date_loss": False}
+            # via `empty_date = ~row_has_pos` inside WeightedRankerLoss.
+            return {"is_negative_date": None}
         return date_kwargs(flags)
-
-    routed_date_loss = None
-    if is_negative_date is not None and main_loss_fn.noisy_or_date_weight:
-        routed = main_logits if gen_unseen_logits is None else torch.where(unseen, gen_unseen_logits, main_logits)
-        routed_date_loss = main_loss_fn.noisy_or_date_weight * noisy_or_date_loss(
-            routed.float(), allowed, neg_date_mask, sample_weight
-        )
 
     if use_static:
         b_size = main_logits.size(0)
@@ -575,8 +566,7 @@ def compute_wave2_weighted_separated_losses(
             total_loss = total_loss + float(unseen_head_weight) * l_opt_a
 
         return {
-            "loss": total_loss if routed_date_loss is None else total_loss + routed_date_loss,
-            "date_loss": routed_date_loss,
+            "loss": total_loss,
             "main_loss": l_main,
             "aux_60d_loss": l_aux,
             "option_a_loss": l_opt_a,
@@ -698,8 +688,7 @@ def compute_wave2_weighted_separated_losses(
         total_loss = torch.zeros((), dtype=torch.float32, device=dev, requires_grad=True)
 
     return {
-        "loss": total_loss if routed_date_loss is None else total_loss + routed_date_loss,
-            "date_loss": routed_date_loss,
+        "loss": total_loss,
         "main_loss": l_main,
         "aux_60d_loss": l_aux,
         "option_a_loss": l_opt_a,

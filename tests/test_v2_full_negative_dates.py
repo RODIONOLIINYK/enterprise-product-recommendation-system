@@ -65,7 +65,6 @@ def test_weighted_ranker_loss_confident_fp_and_noisy_or():
     r_def = default_loss(logits, targets, candidate_mask=cmask)
     assert torch.allclose(r_ref["loss"], r_def["loss"], atol=1e-6)
     assert float(r_def["cfp_loss"].item()) == 0.0
-    assert float(r_def["noisy_or_loss"].item()) == 0.0
 
     # Confident FP penalty must punish z=+3 (p~0.95) drastically harder than z=-3 (p~0.05) on all-negative rows
     cfp_loss_fn = WeightedRankerLoss(
@@ -73,7 +72,6 @@ def test_weighted_ranker_loss_confident_fp_and_noisy_or():
         listwise_weight=0.0,
         confident_fp_weight=1.0,
         confident_fp_gamma=2.0,
-        noisy_or_date_weight=0.5,
     )
     z_hi = torch.full((1, 10), -6.0)
     z_hi[0, 0] = 3.0  # ONE confident wrong prediction
@@ -87,9 +85,6 @@ def test_weighted_ranker_loss_confident_fp_and_noisy_or():
     out_hi = cfp_loss_fn(z_hi, y_zero, candidate_mask=m_all)
     out_lo = cfp_loss_fn(z_lo, y_zero, candidate_mask=m_all)
     assert float(out_hi["cfp_loss"].item()) > 100.0 * float(out_lo["cfp_loss"].item())
-    # Noisy-OR on negative date == sum_c softplus(z_c) (un-diluted by C=10!)
-    expected_nor = float(torch.nn.functional.softplus(z_hi.detach()).sum().item())
-    assert abs(float(out_hi["noisy_or_loss"].item()) - expected_nor) < 1e-5
 
     out_hi["loss"].backward()
     out_lo["loss"].backward()
@@ -123,9 +118,7 @@ def test_separated_losses_include_all_negative_in_both_heads_and_static_parity()
     aux60 = torch.zeros(b, c, dtype=torch.bool)
     full_w = torch.zeros(b, dtype=torch.bool)
 
-    loss_fn = WeightedRankerLoss(
-        pos_weight=1.0, listwise_weight=1.0, confident_fp_weight=1.0, noisy_or_date_weight=0.5
-    )
+    loss_fn = WeightedRankerLoss(pos_weight=1.0, listwise_weight=1.0, confident_fp_weight=1.0)
 
     out_dyn = compute_wave2_weighted_separated_losses(
         main_logits=main_lg,
@@ -703,7 +696,6 @@ def test_end_to_end_negative_dates_train_and_eval_smoke(tmp_path: Path):
         batch_size=8,
         pos_weight=1.0,
         confident_fp_weight=1.0,
-        noisy_or_date_weight=0.5,
         dev=torch.device("cpu"),
     )
     assert (out_dir / "best_calibrated.pt").is_file()
@@ -970,24 +962,9 @@ def test_audit_regressions_isolation_noisy_or_priors_calendar_and_loader(tmp_pat
         evaluate_on_returning_calendar,
     )
     from recommender.experiments.v2_full.run_v2_full_wave2 import compute_wave2_weighted_separated_losses
-    from recommender.experiments.v2_full.wave2_utils import noisy_or_date_loss
 
     # Medium #1: zero IQR must still cap outlier raw_std at min_std = 3.0
     assert robust_gap_std([30, 30, 30, 30, 120], fallback_std=15.0) == pytest.approx(3.0)
-
-    # High #2: Noisy-OR backward pass stays finite at -20 (fp32/TPU path) & exact (~50, grad ~-1) at -50
-    for z_val in (-20.0, -50.0):
-        for is_neg_flag in (False, True):
-            z = torch.tensor([[z_val]], dtype=torch.float32, requires_grad=True)
-            mask = torch.ones((1, 1), dtype=torch.bool)
-            neg_d = torch.tensor([is_neg_flag], dtype=torch.bool)
-            loss = noisy_or_date_loss(z, mask, neg_d)
-            loss.backward()
-            assert torch.isfinite(loss)
-            assert z.grad is not None and torch.isfinite(z.grad).all()
-            if not is_neg_flag and z_val == -50.0:
-                assert float(loss.item()) == pytest.approx(50.0, rel=1e-4)
-                assert float(z.grad.item()) == pytest.approx(-1.0, rel=1e-4)
 
     # High #2 (eval NLL) & Medium #3 (logit-based AUC/AP at saturating logits 40 vs 50)
     ev_ext = evaluate_confident_predictions(
@@ -1124,8 +1101,8 @@ def test_audit_regressions_isolation_noisy_or_priors_calendar_and_loader(tmp_pat
             item_out_paths={"val": tmp_path / "bad.npy"}, test_start=TEST_START_V2,
         )
 
-    # High #6: Unseen-only real basket uses explicit is_negative_date & single routed date loss
-    loss_fn = WeightedRankerLoss(pos_weight=1.0, listwise_weight=1.0, noisy_or_date_weight=0.5, neg_date_bce_multiplier=4.0)
+    # High #6: Unseen-only real basket uses explicit is_negative_date cleanly
+    loss_fn = WeightedRankerLoss(pos_weight=1.0, listwise_weight=1.0, neg_date_bce_multiplier=4.0)
     res_loss = compute_wave2_weighted_separated_losses(
         main_logits=torch.zeros((2, 4), requires_grad=True),
         main_aux_60d_logits=None,
@@ -1145,7 +1122,7 @@ def test_audit_regressions_isolation_noisy_or_priors_calendar_and_loader(tmp_pat
         is_negative_date=torch.tensor([False, True]),
         include_all_negative_in_unseen=True,
     )
-    assert res_loss["date_loss"] is not None and torch.isfinite(res_loss["loss"])
+    assert res_loss["loss"] is not None and torch.isfinite(res_loss["loss"])
 
     # High #7: Representative returning calendar sampler + evaluation helper
     va_pairs = (
@@ -1263,7 +1240,6 @@ def test_sum_per_basket_bce_weight_07_and_output_bias_init():
         bce_reduction="sum_per_basket",
         listwise_weight=1.0,
         confident_fp_weight=0.0,
-        noisy_or_date_weight=0.0,
     )
     out = loss_sum(logits, targets, candidate_mask=cmask, sample_weight=weights, is_negative_date=torch.tensor([False, True, True]))
 
@@ -1278,7 +1254,6 @@ def test_sum_per_basket_bce_weight_07_and_output_bias_init():
     assert torch.allclose(out["list_loss"], expected_lw, atol=1e-6)
     assert torch.allclose(out["loss"], expected_total, atol=1e-6)
     assert float(out["cfp_loss"]) == 0.0
-    assert float(out["noisy_or_loss"]) == 0.0
 
     # Padded row invariance: removing row 2 gives identical loss & gradients
     out_unpadded = loss_sum(
@@ -2170,15 +2145,14 @@ def test_opt_a_zero_unseen_bce_weight_and_routed_noisy_or():
 
     main_fn = WeightedRankerLoss(
         pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
-        noisy_or_date_weight=0.5,
     )
     opt_a_full = WeightedRankerLoss(
         pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
-        noisy_or_date_weight=0.5, neg_date_bce_multiplier=1.0,
+        neg_date_bce_multiplier=1.0,
     )
     opt_a_025 = WeightedRankerLoss(
         pos_weight=1.0, bce_weight=0.7, bce_reduction="sum_per_basket", listwise_weight=1.0, listwise_mode="rcr",
-        noisy_or_date_weight=0.5, neg_date_bce_multiplier=0.25,
+        neg_date_bce_multiplier=0.25,
     )
 
     out_base = compute_wave2_weighted_separated_losses(
@@ -2204,9 +2178,8 @@ def test_opt_a_zero_unseen_bce_weight_and_routed_noisy_or():
         is_negative_date=is_neg, include_all_negative_in_unseen=True, unseen_zero_target_bce_mask=True,
         static_shapes=True,
     )
-    # Main loss and routed date loss are completely identical; static & dynamic paths match identically.
+    # Main loss is completely identical; static & dynamic paths match identically.
     assert float(out_base["main_loss"].detach()) == pytest.approx(float(out_025_dyn["main_loss"].detach()), rel=1e-6)
-    assert float(out_base["date_loss"].detach()) == pytest.approx(float(out_025_dyn["date_loss"].detach()), rel=1e-6)
     assert float(out_025_dyn["option_a_loss"].detach()) == pytest.approx(float(out_025_static["option_a_loss"].detach()), rel=1e-6)
 
     # Verify repeat-only positive row (Row 1) WAS downweighted to 0.25x (differs from using is_negative_date alone!)
@@ -2400,7 +2373,6 @@ def test_repeat_rich_44_cust14_causality_and_end_to_end_smoke(tmp_path: Path):
         neg_tr_extra5_mm=tr_n_e5,
         neg_va_extra5_mm=va_n_e5,
         multi_horizon_data=mh_bundle,
-        noisy_or_date_weight=0.5,
         opt_a_zero_unseen_bce_weight=0.25,
         listwise_mode="rcr",
         model_cfg=rr_cfg,
@@ -2412,7 +2384,6 @@ def test_repeat_rich_44_cust14_causality_and_end_to_end_smoke(tmp_path: Path):
         dev=torch.device("cpu"),
     )
     assert summary["loss_config"]["opt_a_zero_unseen_bce_weight"] == pytest.approx(0.25)
-    assert summary["loss_config"]["noisy_or_date_weight"] == pytest.approx(0.5)
     ev_rep = evaluate_existing_checkpoint_on_neg_dates(
         out_dir / "best_calibrated.pt",
         shared_meta=sh,
@@ -2700,14 +2671,12 @@ def test_opt_a_listwise_weight_and_two_row_epoch_logging(tmp_path: Path, capsys)
         batch_size=4,
         listwise_weight=2.0,
         opt_a_listwise_weight=4.0,
-        noisy_or_date_weight=0.75,
         dev=torch.device("cpu"),
         amp=False,
     )
     out_txt = capsys.readouterr().out
     assert summary["loss_config"]["listwise_weight"] == pytest.approx(2.0)
     assert summary["loss_config"]["opt_a_listwise_weight"] == pytest.approx(4.0)
-    assert summary["loss_config"]["noisy_or_date_weight"] == pytest.approx(0.75)
     assert "optA_lw=4.0" in out_txt
     assert "PureU@10=" in out_txt and "New@10=" in out_txt
     assert "  Cal&Dates: RawNegBCE=" in out_txt and "MaxP_ROC=" in out_txt and "Platt(" in out_txt
@@ -3145,7 +3114,7 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         "pos_val": _mk_mh_split(8, 43),
         "neg_val": _mk_mh_split(8, 44),
     }
-    # Verify genuine positive future-span targets on negative dates work with horizon_noisy_or_weight
+    # Verify genuine positive future-span targets on negative dates produce finite gradients
     h_loss_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.26, bce_reduction="sum_per_basket", listwise_weight=0.32, listwise_mode="rcr")
     h_main = torch.randn((4, n_bn, 4), requires_grad=True)
     h_un = torch.randn((4, n_bn, 4), requires_grad=True)
@@ -3161,7 +3130,6 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         unseen_bn=torch.tensor([[i >= 4 for i in range(n_bn)]] * 4),
         first_observed=torch.zeros((4,), dtype=torch.bool),
         horizon_loss_fn=h_loss_fn,
-        horizon_noisy_or_weight=0.10,
     )
     assert torch.isfinite(hl)
     hl.backward()
@@ -3229,7 +3197,7 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
     inferred_esmm = _infer_wave2_cfg_from_state(st, base_tiny)
     assert inferred_esmm["esmm_order_gate"] is True
 
-    # Run B: Muon + Equal 5-Span Weighting (0.26 / 0.32 / 0.10 across all 5 spans)
+    # Run B: Muon + Equal 5-Span Weighting (0.26 BCE / 0.32 RCR across all 5 spans)
     eq_dir = tmp_path / "muon_eq5span"
     s_eq = train_and_eval_negative_dates(
         run_name="smoke_muon_eq5span",
@@ -3249,7 +3217,6 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         multi_horizon_data=mh_data,
         item_horizon_bce_weight=0.26,
         item_horizon_listwise_weight=0.32,
-        item_horizon_noisy_or_weight=0.10,
         model_cfg=base_tiny,
         out_dir=eq_dir,
         seed=42,
@@ -3260,8 +3227,7 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         weight_decay=1e-2,
         bce_weight=0.26,
         listwise_weight=0.32,
-        noisy_or_date_weight=0.10,
         dev=torch.device("cpu"),
     )
     assert s_eq["optimizer_config"]["optimizer"] == "muon"
-    assert abs(s_eq["loss_config"]["item_horizon_noisy_or_weight"] - 0.10) < 1e-6
+    assert abs(s_eq["loss_config"]["item_horizon_bce_weight"] - 0.26) < 1e-6

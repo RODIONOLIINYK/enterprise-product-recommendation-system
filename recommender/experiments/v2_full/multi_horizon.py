@@ -45,7 +45,7 @@ from recommender.shared_data import atomic_torch_save
 from .config import PREPARED_ROOT, TEST_START_V2, TRAIN_CUTOFF_V2, load_v2_development_purchases
 from .provenance import input_digest
 from .replenishment_timing import validate_development_events
-from .wave2_utils import esmm_order_bce_loss, noisy_or_date_loss
+from .wave2_utils import esmm_order_bce_loss
 
 MULTI_HORIZON_CACHE_VERSION: int = 1
 
@@ -661,7 +661,6 @@ def compute_multi_horizon_item_losses(
     valid_batch_mask: Optional[torch.Tensor] = None,
     separated_main_targets: bool = True,
     unseen_head_weight: float = 1.0,
-    horizon_noisy_or_weight: float = 0.0,
     esmm_order_future_logits: Optional[torch.Tensor] = None,
     esmm_cond_main_horizon_logits: Optional[torch.Tensor] = None,
     esmm_cond_unseen_horizon_logits: Optional[torch.Tensor] = None,
@@ -671,8 +670,8 @@ def compute_multi_horizon_item_losses(
     """Compute disjoint future-interval item losses (`1_7d, 8_16d, 17_30d, 31_60d`) on Main & Option A heads.
 
     Strictly applies right-censoring validity mask `item_valid[:, h]` (`q_day + hi < TRAIN_CUTOFF_V2`).
-    Supports optional routed Noisy-OR per span (`horizon_noisy_or_weight > 0`) and ESMM factorization
-    (`esmm_order_future_logits` + conditional positive-window ranking + joint all-window BCE).
+    Supports optional ESMM factorization (`esmm_order_future_logits` + conditional positive-window
+    ranking + joint all-window BCE).
     """
     dev = item_targets.device
     b_size = item_targets.size(0)
@@ -786,19 +785,6 @@ def compute_multi_horizon_item_losses(
             total = total + float(unseen_head_weight) * eff_unseen_loss_fn(
                 lg_u, y_u * mask_u.float(), candidate_mask=mask_u, sample_weight=w_u
             )["loss"]
-
-        if float(horizon_noisy_or_weight) > 0.0 and main_horizon_logits is not None:
-            lg_mh = main_horizon_logits[:, :, h_i]
-            routed_h = (
-                lg_mh
-                if unseen_horizon_logits is None
-                else torch.where(unseen, unseen_horizon_logits[:, :, h_i], lg_mh)
-            )
-            mask_h = allowed & h_valid[:, None]
-            w_h = torch.where(h_valid, w_base, zeros_w)
-            total = total + float(horizon_noisy_or_weight) * noisy_or_date_loss(
-                routed_h.float(), mask_h, ~has_any_buy_h, w_h
-            )
 
     return total
 

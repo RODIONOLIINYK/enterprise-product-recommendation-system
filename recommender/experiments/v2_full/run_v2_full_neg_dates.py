@@ -1161,7 +1161,6 @@ def train_and_eval_negative_dates(
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
     item_horizon_bce_weight: float = 0.15,
     item_horizon_listwise_weight: float = 0.15,
-    item_horizon_noisy_or_weight: float = 0.0,
     cust_cycle_bce_weight: float = 0.0,
     cust_cycle_pair_weight: float = 0.0,
     esmm_order_bce_weight: float = 0.5,
@@ -1190,7 +1189,6 @@ def train_and_eval_negative_dates(
     listwise_mode: str = "rcr",
     confident_fp_weight: float = 0.0,
     confident_fp_gamma: float = 2.0,
-    noisy_or_date_weight: float = 0.0,
     neg_date_bce_multiplier: float = 1.0,
     opt_a_zero_unseen_bce_weight: float = 1.0,
     init_output_bias: Optional[float] = -6.0,
@@ -1287,8 +1285,6 @@ def train_and_eval_negative_dates(
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
 
     use_esmm = bool(getattr(model, "esmm_order_gate", False))
-    eff_noisy_or_w = 0.0 if use_esmm else float(noisy_or_date_weight)
-    eff_horizon_noisy_or_w = 0.0 if use_esmm else float(item_horizon_noisy_or_weight)
     main_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
@@ -1297,7 +1293,6 @@ def train_and_eval_negative_dates(
         listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
-        noisy_or_date_weight=eff_noisy_or_w,
         neg_date_bce_multiplier=(1.0 if use_esmm else neg_date_bce_multiplier),
     ).to(dev)
     aux_loss_fn = WeightedRankerLoss(
@@ -1317,7 +1312,6 @@ def train_and_eval_negative_dates(
         listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
-        noisy_or_date_weight=eff_noisy_or_w,
         neg_date_bce_multiplier=(
             opt_a_zero_unseen_w if use_opt_a_zero_mask else (1.0 if use_esmm else neg_date_bce_multiplier)
         ),
@@ -1329,7 +1323,6 @@ def train_and_eval_negative_dates(
             bce_weight=float(esmm_joint_bce_weight),
             bce_reduction=bce_reduction,
             listwise_mode=listwise_mode,
-            noisy_or_date_weight=0.0,
             neg_date_bce_multiplier=neg_date_bce_multiplier,
         ).to(dev)
         if (use_esmm and float(esmm_joint_bce_weight) > 0.0)
@@ -1342,7 +1335,6 @@ def train_and_eval_negative_dates(
             bce_weight=float(esmm_horizon_joint_bce_weight),
             bce_reduction=bce_reduction,
             listwise_mode=listwise_mode,
-            noisy_or_date_weight=0.0,
         ).to(dev)
         if (use_esmm and multi_horizon_data is not None and float(esmm_horizon_joint_bce_weight) > 0.0)
         else None
@@ -1421,8 +1413,7 @@ def train_and_eval_negative_dates(
         f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}({listwise_mode}), "
         f"optA_lw={eff_opt_a_lw}, aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
-        f"noisy_or_w={eff_noisy_or_w}, mh_bce={item_horizon_bce_weight}, mh_lw={item_horizon_listwise_weight}, "
-        f"mh_nor={eff_horizon_noisy_or_w}, esmm={use_esmm}"
+        f"mh_bce={item_horizon_bce_weight}, mh_lw={item_horizon_listwise_weight}, esmm={use_esmm}"
         + (
             f"(ord={esmm_order_bce_weight},jnt={esmm_joint_bce_weight},h_ord={esmm_horizon_order_bce_weight},h_jnt={esmm_horizon_joint_bce_weight})"
             if use_esmm
@@ -1686,7 +1677,6 @@ def train_and_eval_negative_dates(
                     valid_batch_mask=valid_batch_mask,
                     separated_main_targets=separated_main,
                     unseen_head_weight=unseen_head_weight,
-                    horizon_noisy_or_weight=eff_horizon_noisy_or_w,
                     esmm_order_future_logits=(
                         res["esmm_order_logits"][:, 1:]
                         if (use_esmm and res.get("esmm_order_logits") is not None)
@@ -2061,7 +2051,6 @@ def train_and_eval_negative_dates(
             "aux_60d_enabled": bool(model.aux_60d_enabled),
             "confident_fp_weight": float(confident_fp_weight),
             "confident_fp_gamma": float(confident_fp_gamma),
-            "noisy_or_date_weight": float(noisy_or_date_weight),
             "neg_date_bce_multiplier": float(neg_date_bce_multiplier),
             "opt_a_zero_unseen_bce_weight": float(opt_a_zero_unseen_w),
             "init_output_bias": None if init_output_bias is None else float(init_output_bias),
@@ -2070,7 +2059,6 @@ def train_and_eval_negative_dates(
             "multi_horizon_cycles": multi_horizon_data is not None,
             "item_horizon_bce_weight": float(item_horizon_bce_weight),
             "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
-            "item_horizon_noisy_or_weight": float(eff_horizon_noisy_or_w),
             "esmm_order_gate": bool(use_esmm),
             "esmm_order_bce_weight": float(esmm_order_bce_weight) if use_esmm else 0.0,
             "esmm_joint_bce_weight": float(esmm_joint_bce_weight) if use_esmm else 0.0,
@@ -2422,7 +2410,6 @@ def main() -> None:
     )
     parser.add_argument("--confident-fp-weight", type=float, default=0.0)
     parser.add_argument("--confident-fp-gamma", type=float, default=2.0)
-    parser.add_argument("--noisy-or-date-weight", type=float, default=0.0)
     parser.add_argument("--neg-date-bce-multiplier", type=float, default=1.0)
     parser.add_argument(
         "--opt-a-zero-unseen-bce-weight",
@@ -2451,12 +2438,6 @@ def main() -> None:
     )
     parser.add_argument("--item-horizon-bce-weight", type=float, default=0.15)
     parser.add_argument("--item-horizon-listwise-weight", type=float, default=0.15)
-    parser.add_argument(
-        "--item-horizon-noisy-or-weight",
-        type=float,
-        default=0.0,
-        help="Optional routed Noisy-OR weight per future item span (for equal 5-span weighting experiments).",
-    )
     parser.add_argument(
         "--esmm-order-gate",
         action="store_true",
@@ -2717,7 +2698,6 @@ def main() -> None:
         multi_horizon_data=mh_data,
         item_horizon_bce_weight=args.item_horizon_bce_weight,
         item_horizon_listwise_weight=args.item_horizon_listwise_weight,
-        item_horizon_noisy_or_weight=args.item_horizon_noisy_or_weight,
         cust_cycle_bce_weight=args.cust_cycle_bce_weight,
         cust_cycle_pair_weight=args.cust_cycle_pair_weight,
         esmm_order_bce_weight=args.esmm_order_bce_weight,
@@ -2746,7 +2726,6 @@ def main() -> None:
         listwise_mode=args.listwise_mode,
         confident_fp_weight=args.confident_fp_weight,
         confident_fp_gamma=args.confident_fp_gamma,
-        noisy_or_date_weight=args.noisy_or_date_weight,
         neg_date_bce_multiplier=args.neg_date_bce_multiplier,
         opt_a_zero_unseen_bce_weight=args.opt_a_zero_unseen_bce_weight,
         init_output_bias=None if args.no_init_output_bias else float(args.init_output_bias),
