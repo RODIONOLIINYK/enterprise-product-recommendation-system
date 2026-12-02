@@ -89,6 +89,7 @@ from .multi_horizon import (
     materialize_mixed_multi_horizon_batch,
     move_multi_horizon_batch_to_device,
 )
+from .muon import HybridMuonAdamW
 from .negative_dates import (
     NUM_CAND_43_FEATURES,
     NUM_CUST_8_FEATURES,
@@ -134,6 +135,7 @@ from .train_v2_full_baseline import rank_eligible_formulations, sync_outputs_to_
 from .wave2_utils import (
     WeightedRankerLoss,
     compute_recency_sample_weights,
+    esmm_order_bce_loss,
     is_tpu_device,
     resolve_wave2_device,
     supports_native_bf16,
@@ -173,7 +175,7 @@ DEFAULT_NEG_DATES_MODEL_CFG: Dict[str, Any] = {
 }
 
 
-SUPPORTED_OPTIMIZERS = ("adamw", "sgdm")
+SUPPORTED_OPTIMIZERS = ("adamw", "sgdm", "muon")
 
 
 def build_optimizer(
@@ -184,11 +186,50 @@ def build_optimizer(
     momentum: float = 0.9,
     weight_decay: Optional[float] = None,
     nesterov: bool = False,
+    model: Optional[torch.nn.Module] = None,
+    muon_lr: Optional[float] = None,
+    muon_momentum: float = 0.95,
+    muon_ns_steps: int = 5,
 ) -> Tuple[torch.optim.Optimizer, Dict[str, Any]]:
-    """Construct AdamW or SGDM (`torch.optim.SGD` with momentum) with clean per-optimizer defaults."""
+    """Construct AdamW, SGDM, or Hybrid Muon+AdamW with clean per-optimizer defaults."""
     name = str(optimizer_name).strip().lower()
     if name not in SUPPORTED_OPTIMIZERS:
         raise ValueError(f"Unsupported optimizer {optimizer_name!r}. Expected one of {SUPPORTED_OPTIMIZERS}.")
+    if name == "muon":
+        if model is None:
+            raise ValueError("optimizer_name='muon' requires `model` for 2D-hidden vs. AdamW parameter partitioning.")
+        eff_lr = 1e-3 if lr is None else float(lr)
+        eff_muon_lr = eff_lr if muon_lr is None else float(muon_lr)
+        eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
+        param_list = [p for p in model.parameters() if p.requires_grad]
+        all_cuda = bool(param_list) and all(
+            isinstance(p, torch.Tensor) and p.device.type == "cuda" for p in param_list
+        )
+        opt: torch.optim.Optimizer = HybridMuonAdamW(
+            model,
+            lr=eff_lr,
+            muon_lr=eff_muon_lr,
+            weight_decay=eff_wd,
+            muon_weight_decay=eff_wd,
+            momentum=float(muon_momentum),
+            nesterov=True,
+            ns_steps=int(muon_ns_steps),
+            fused_adamw=all_cuda,
+        )
+        ps = getattr(opt, "partition_summary", {})
+        cfg = {
+            "optimizer": "muon",
+            "lr": eff_lr,
+            "muon_lr": eff_muon_lr,
+            "weight_decay": eff_wd,
+            "muon_momentum": float(muon_momentum),
+            "muon_ns_steps": int(muon_ns_steps),
+            "fused_adamw": all_cuda,
+            "muon_params": int(ps.get("muon_params", 0)),
+            "adamw_params": int(ps.get("adamw_params", 0)),
+            "muon_param_fraction": float(ps.get("muon_param_fraction", 0.0)),
+        }
+        return opt, cfg
     if name == "adamw":
         eff_lr = 1e-3 if lr is None else float(lr)
         eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
@@ -199,9 +240,7 @@ def build_optimizer(
         use_fused = False
         if all_cuda:
             try:
-                opt: torch.optim.Optimizer = torch.optim.AdamW(
-                    param_list, lr=eff_lr, weight_decay=eff_wd, fused=True
-                )
+                opt = torch.optim.AdamW(param_list, lr=eff_lr, weight_decay=eff_wd, fused=True)
                 use_fused = True
             except (TypeError, RuntimeError):
                 opt = torch.optim.AdamW(param_list, lr=eff_lr, weight_decay=eff_wd)
@@ -459,6 +498,7 @@ def _make_wave2_model(
         num_item_future_horizons=int(model_cfg.get("num_item_future_horizons", 0)),
         num_cust_cycle_horizons=(int(model_cfg.get("num_cust_cycle_horizons", 0)) if training_aux else 0),
         cust_mlp_feature_indices=cust_mlp_idx,
+        esmm_order_gate=bool(model_cfg.get("esmm_order_gate", False)),
         seed=seed,
     ).to(dev)
 
@@ -1121,8 +1161,13 @@ def train_and_eval_negative_dates(
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
     item_horizon_bce_weight: float = 0.15,
     item_horizon_listwise_weight: float = 0.15,
+    item_horizon_noisy_or_weight: float = 0.0,
     cust_cycle_bce_weight: float = 0.0,
     cust_cycle_pair_weight: float = 0.0,
+    esmm_order_bce_weight: float = 0.5,
+    esmm_joint_bce_weight: float = 0.35,
+    esmm_horizon_order_bce_weight: float = 0.15,
+    esmm_horizon_joint_bce_weight: float = 0.075,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     out_dir: Path,
@@ -1131,6 +1176,9 @@ def train_and_eval_negative_dates(
     batch_size: int = STAGE2_BATCH_SIZE,
     optimizer_name: str = "adamw",
     lr: Optional[float] = None,
+    muon_lr: Optional[float] = None,
+    muon_momentum: float = 0.95,
+    muon_ns_steps: int = 5,
     momentum: float = 0.9,
     weight_decay: Optional[float] = None,
     nesterov: bool = False,
@@ -1220,6 +1268,10 @@ def train_and_eval_negative_dates(
         momentum=momentum,
         weight_decay=weight_decay,
         nesterov=nesterov,
+        model=model,
+        muon_lr=muon_lr,
+        muon_momentum=muon_momentum,
+        muon_ns_steps=muon_ns_steps,
     )
     use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
     train_model: Any = model
@@ -1234,6 +1286,9 @@ def train_and_eval_negative_dates(
     eff_eta_min = min(float(STAGE2_ETA_MIN), float(optimizer_cfg["lr"]) * 0.01)
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
 
+    use_esmm = bool(getattr(model, "esmm_order_gate", False))
+    eff_noisy_or_w = 0.0 if use_esmm else float(noisy_or_date_weight)
+    eff_horizon_noisy_or_w = 0.0 if use_esmm else float(item_horizon_noisy_or_weight)
     main_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
@@ -1242,8 +1297,8 @@ def train_and_eval_negative_dates(
         listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
-        noisy_or_date_weight=noisy_or_date_weight,
-        neg_date_bce_multiplier=neg_date_bce_multiplier,
+        noisy_or_date_weight=eff_noisy_or_w,
+        neg_date_bce_multiplier=(1.0 if use_esmm else neg_date_bce_multiplier),
     ).to(dev)
     aux_loss_fn = WeightedRankerLoss(
         pos_weight=max(1.0, min(5.0, pos_weight)),
@@ -1262,9 +1317,36 @@ def train_and_eval_negative_dates(
         listwise_mode=listwise_mode,
         confident_fp_weight=confident_fp_weight,
         confident_fp_gamma=confident_fp_gamma,
-        noisy_or_date_weight=noisy_or_date_weight,
-        neg_date_bce_multiplier=(opt_a_zero_unseen_w if use_opt_a_zero_mask else neg_date_bce_multiplier),
+        noisy_or_date_weight=eff_noisy_or_w,
+        neg_date_bce_multiplier=(
+            opt_a_zero_unseen_w if use_opt_a_zero_mask else (1.0 if use_esmm else neg_date_bce_multiplier)
+        ),
     ).to(dev)
+    esmm_joint_loss_fn = (
+        WeightedRankerLoss(
+            pos_weight=pos_weight,
+            listwise_weight=0.0,
+            bce_weight=float(esmm_joint_bce_weight),
+            bce_reduction=bce_reduction,
+            listwise_mode=listwise_mode,
+            noisy_or_date_weight=0.0,
+            neg_date_bce_multiplier=neg_date_bce_multiplier,
+        ).to(dev)
+        if (use_esmm and float(esmm_joint_bce_weight) > 0.0)
+        else None
+    )
+    esmm_horizon_joint_loss_fn = (
+        WeightedRankerLoss(
+            pos_weight=pos_weight,
+            listwise_weight=0.0,
+            bce_weight=float(esmm_horizon_joint_bce_weight),
+            bce_reduction=bce_reduction,
+            listwise_mode=listwise_mode,
+            noisy_or_date_weight=0.0,
+        ).to(dev)
+        if (use_esmm and multi_horizon_data is not None and float(esmm_horizon_joint_bce_weight) > 0.0)
+        else None
+    )
     unseen_60d_loss_fn = WeightedRankerLoss(
         pos_weight=max(1.0, min(5.0, pos_weight)),
         listwise_weight=listwise_weight,
@@ -1339,7 +1421,14 @@ def train_and_eval_negative_dates(
         f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}({listwise_mode}), "
         f"optA_lw={eff_opt_a_lw}, aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
-        f"noisy_or_w={noisy_or_date_weight}, neg_bce_mult={neg_date_bce_multiplier}, "
+        f"noisy_or_w={eff_noisy_or_w}, mh_bce={item_horizon_bce_weight}, mh_lw={item_horizon_listwise_weight}, "
+        f"mh_nor={eff_horizon_noisy_or_w}, esmm={use_esmm}"
+        + (
+            f"(ord={esmm_order_bce_weight},jnt={esmm_joint_bce_weight},h_ord={esmm_horizon_order_bce_weight},h_jnt={esmm_horizon_joint_bce_weight})"
+            if use_esmm
+            else ""
+        )
+        + f", neg_bce_mult={neg_date_bce_multiplier}, "
         f"optA_zero_unseen_w={opt_a_zero_unseen_w}, repeat_rich_44={use_rr44}, "
         f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}, "
         f"compile={compiled_active}, workers={eff_workers}, prefetch={eff_prefetch}",
@@ -1449,48 +1538,138 @@ def train_and_eval_negative_dates(
             with wave2_autocast_context(dev, use_bf16):
                 res = train_model(**inp, prod_inputs=prod_inputs_dev, train_bn_limit=n_train_bn, return_aux=True)
 
-            loss_dict = compute_wave2_weighted_separated_losses(
-                main_logits=res["output"].logits,
-                main_aux_60d_logits=(
-                    res["aux_60d_logits"]
-                    if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                    else None
-                ),
-                gen_unseen_logits=res["unseen_logits"] if option_a else None,
-                gen_unseen_aux_60d_logits=(
-                    res["unseen_aux_60d_logits"]
-                    if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                    else None
-                ),
-                allowed_bn=meta_b["allowed_bn"],
-                unseen_bn=meta_b["unseen_bn"],
-                target_bn=meta_b["target_bn"],
-                aux_60d_bn=(
-                    meta_b["aux_60d_bn"]
-                    if meta_b["aux_60d_bn"] is not None
-                    else torch.zeros_like(meta_b["target_bn"])
-                ),
-                full_window=(
-                    meta_b["full_window"]
-                    if meta_b["full_window"] is not None
-                    else torch.zeros_like(meta_b["first_observed"])
-                ),
-                first_observed=meta_b["first_observed"],
-                main_loss_fn=main_loss_fn,
-                main_aux_loss_fn=aux_loss_fn,
-                unseen_next_loss_fn=unseen_next_loss_fn,
-                unseen_60d_loss_fn=unseen_60d_loss_fn,
-                unseen_head_weight=unseen_head_weight,
-                separated_main_targets=separated_main,
-                sample_weight=meta_b["sample_weight"],
-                static_shapes=use_static_loss,
-                valid_batch_mask=valid_batch_mask,
-                is_negative_date=meta_b["is_negative_date"],
-                include_all_negative_in_unseen=True,
-                unseen_zero_target_bce_mask=use_opt_a_zero_mask,
-            )
-            loss = loss_dict["loss"]
-            assert loss is not None
+            if use_esmm:
+                neg_mask_1d = meta_b["is_negative_date"].bool()
+                pos_mask_1d = ~neg_mask_1d
+                pos_valid_mask = pos_mask_1d if valid_batch_mask is None else (pos_mask_1d & valid_batch_mask.bool())
+                ret_valid_mask = (~meta_b["first_observed"].bool())
+                if valid_batch_mask is not None:
+                    ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
+
+                # 1. Pure conditional 1d ranking (0.7*BCE + 1.0*RCR) strictly on positive buy days
+                loss_dict = compute_wave2_weighted_separated_losses(
+                    main_logits=res["esmm_cond_main_logits"],
+                    main_aux_60d_logits=(
+                        res["aux_60d_logits"]
+                        if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                        else None
+                    ),
+                    gen_unseen_logits=res["esmm_cond_unseen_logits"] if option_a else None,
+                    gen_unseen_aux_60d_logits=(
+                        res["unseen_aux_60d_logits"]
+                        if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                        else None
+                    ),
+                    allowed_bn=meta_b["allowed_bn"],
+                    unseen_bn=meta_b["unseen_bn"],
+                    target_bn=meta_b["target_bn"],
+                    aux_60d_bn=(
+                        meta_b["aux_60d_bn"]
+                        if meta_b["aux_60d_bn"] is not None
+                        else torch.zeros_like(meta_b["target_bn"])
+                    ),
+                    full_window=(
+                        meta_b["full_window"]
+                        if meta_b["full_window"] is not None
+                        else torch.zeros_like(meta_b["first_observed"])
+                    ),
+                    first_observed=meta_b["first_observed"],
+                    main_loss_fn=main_loss_fn,
+                    main_aux_loss_fn=aux_loss_fn,
+                    unseen_next_loss_fn=unseen_next_loss_fn,
+                    unseen_60d_loss_fn=unseen_60d_loss_fn,
+                    unseen_head_weight=unseen_head_weight,
+                    separated_main_targets=separated_main,
+                    sample_weight=meta_b["sample_weight"],
+                    static_shapes=True,
+                    valid_batch_mask=pos_valid_mask,
+                    is_negative_date=None,
+                    include_all_negative_in_unseen=True,
+                    unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+                )
+                loss = loss_dict["loss"]
+                assert loss is not None
+
+                # 2. Exact scalar 1d order-gate BCE across ALL returning dates (pos + neg; excludes FO-only shortcut)
+                if float(esmm_order_bce_weight) > 0.0 and res.get("esmm_order_logits") is not None:
+                    loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
+                        res["esmm_order_logits"][:, 0].float(),
+                        pos_mask_1d.float(),
+                        ret_valid_mask,
+                        meta_b["sample_weight"],
+                    )
+
+                # 3. End-to-end joint calibration BCE on p_order * p(item|order) across ALL dates (pos + neg)
+                if esmm_joint_loss_fn is not None:
+                    joint_ld = compute_wave2_weighted_separated_losses(
+                        main_logits=res["output"].logits,
+                        main_aux_60d_logits=None,
+                        gen_unseen_logits=res["unseen_logits"] if option_a else None,
+                        gen_unseen_aux_60d_logits=None,
+                        allowed_bn=meta_b["allowed_bn"],
+                        unseen_bn=meta_b["unseen_bn"],
+                        target_bn=meta_b["target_bn"],
+                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
+                        full_window=torch.zeros_like(meta_b["first_observed"]),
+                        first_observed=meta_b["first_observed"],
+                        main_loss_fn=esmm_joint_loss_fn,
+                        main_aux_loss_fn=aux_loss_fn,
+                        unseen_next_loss_fn=esmm_joint_loss_fn,
+                        unseen_60d_loss_fn=unseen_60d_loss_fn,
+                        unseen_head_weight=unseen_head_weight,
+                        separated_main_targets=separated_main,
+                        sample_weight=meta_b["sample_weight"],
+                        static_shapes=True,
+                        valid_batch_mask=valid_batch_mask,
+                        is_negative_date=meta_b["is_negative_date"],
+                        include_all_negative_in_unseen=True,
+                        unseen_zero_target_bce_mask=False,
+                    )
+                    if joint_ld["loss"] is not None:
+                        loss = loss + joint_ld["loss"]
+            else:
+                loss_dict = compute_wave2_weighted_separated_losses(
+                    main_logits=res["output"].logits,
+                    main_aux_60d_logits=(
+                        res["aux_60d_logits"]
+                        if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                        else None
+                    ),
+                    gen_unseen_logits=res["unseen_logits"] if option_a else None,
+                    gen_unseen_aux_60d_logits=(
+                        res["unseen_aux_60d_logits"]
+                        if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
+                        else None
+                    ),
+                    allowed_bn=meta_b["allowed_bn"],
+                    unseen_bn=meta_b["unseen_bn"],
+                    target_bn=meta_b["target_bn"],
+                    aux_60d_bn=(
+                        meta_b["aux_60d_bn"]
+                        if meta_b["aux_60d_bn"] is not None
+                        else torch.zeros_like(meta_b["target_bn"])
+                    ),
+                    full_window=(
+                        meta_b["full_window"]
+                        if meta_b["full_window"] is not None
+                        else torch.zeros_like(meta_b["first_observed"])
+                    ),
+                    first_observed=meta_b["first_observed"],
+                    main_loss_fn=main_loss_fn,
+                    main_aux_loss_fn=aux_loss_fn,
+                    unseen_next_loss_fn=unseen_next_loss_fn,
+                    unseen_60d_loss_fn=unseen_60d_loss_fn,
+                    unseen_head_weight=unseen_head_weight,
+                    separated_main_targets=separated_main,
+                    sample_weight=meta_b["sample_weight"],
+                    static_shapes=use_static_loss,
+                    valid_batch_mask=valid_batch_mask,
+                    is_negative_date=meta_b["is_negative_date"],
+                    include_all_negative_in_unseen=True,
+                    unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+                )
+                loss = loss_dict["loss"]
+                assert loss is not None
 
             if mh_b is not None and item_horizon_loss_fn is not None:
                 mh_item_loss = compute_multi_horizon_item_losses(
@@ -1507,6 +1686,18 @@ def train_and_eval_negative_dates(
                     valid_batch_mask=valid_batch_mask,
                     separated_main_targets=separated_main,
                     unseen_head_weight=unseen_head_weight,
+                    horizon_noisy_or_weight=eff_horizon_noisy_or_w,
+                    esmm_order_future_logits=(
+                        res["esmm_order_logits"][:, 1:]
+                        if (use_esmm and res.get("esmm_order_logits") is not None)
+                        else None
+                    ),
+                    esmm_cond_main_horizon_logits=res.get("esmm_cond_item_horizon_logits") if use_esmm else None,
+                    esmm_cond_unseen_horizon_logits=(
+                        res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
+                    ),
+                    esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
+                    esmm_horizon_order_bce_weight=float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
                 )
                 loss = loss + mh_item_loss
                 if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
@@ -1879,6 +2070,12 @@ def train_and_eval_negative_dates(
             "multi_horizon_cycles": multi_horizon_data is not None,
             "item_horizon_bce_weight": float(item_horizon_bce_weight),
             "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
+            "item_horizon_noisy_or_weight": float(eff_horizon_noisy_or_w),
+            "esmm_order_gate": bool(use_esmm),
+            "esmm_order_bce_weight": float(esmm_order_bce_weight) if use_esmm else 0.0,
+            "esmm_joint_bce_weight": float(esmm_joint_bce_weight) if use_esmm else 0.0,
+            "esmm_horizon_order_bce_weight": float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
+            "esmm_horizon_joint_bce_weight": float(esmm_horizon_joint_bce_weight) if use_esmm else 0.0,
             "cust_cycle_bce_weight": float(cust_cycle_bce_weight),
             "cust_cycle_pair_weight": float(cust_cycle_pair_weight),
         },
@@ -1951,6 +2148,7 @@ def _infer_wave2_cfg_from_state(
         eff_cfg["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
     else:
         eff_cfg["num_item_future_horizons"] = 0
+    eff_cfg["esmm_order_gate"] = any(k.startswith("esmm_order_head.") for k in state)
     eff_cfg["num_cust_cycle_horizons"] = 0
     mlp_layer_ids = sorted(
         int(k.split(".")[1])
@@ -2157,7 +2355,15 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=STAGE2_EPOCHS)
     parser.add_argument("--batch-size", type=int, default=STAGE2_BATCH_SIZE)
     parser.add_argument("--optimizer", choices=SUPPORTED_OPTIMIZERS, default="adamw")
-    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw, 1e-2 sgdm).")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw/muon, 1e-2 sgdm).")
+    parser.add_argument(
+        "--muon-lr",
+        type=float,
+        default=None,
+        help="Optional Muon LR override for 2D hidden weight matrices (default: matches --lr via Moonlight RMS scaling).",
+    )
+    parser.add_argument("--muon-momentum", type=float, default=0.95, help="Nesterov momentum beta for Muon groups.")
+    parser.add_argument("--muon-ns-steps", type=int, default=5, help="Newton-Schulz orthogonalization steps for Muon.")
     parser.add_argument("--momentum", type=float, default=0.9, help="Momentum for SGDM.")
     parser.add_argument("--weight-decay", type=float, default=None, help="Weight decay (default: 1e-2 adamw, 1e-4 sgdm).")
     parser.add_argument("--nesterov", action="store_true", help="Enable Nesterov momentum for SGDM.")
@@ -2245,6 +2451,25 @@ def main() -> None:
     )
     parser.add_argument("--item-horizon-bce-weight", type=float, default=0.15)
     parser.add_argument("--item-horizon-listwise-weight", type=float, default=0.15)
+    parser.add_argument(
+        "--item-horizon-noisy-or-weight",
+        type=float,
+        default=0.0,
+        help="Optional routed Noisy-OR weight per future item span (for equal 5-span weighting experiments).",
+    )
+    parser.add_argument(
+        "--esmm-order-gate",
+        action="store_true",
+        help=(
+            "Enable Zero-Inflated / ESMM factorization P(item in span h) = p_order(h) * p(item | order in span h). "
+            "Supervises p_order across all dates, conditional Main/Option A BCE+RCR strictly on positive dates, "
+            "and joint end-to-end calibration BCE across all dates."
+        ),
+    )
+    parser.add_argument("--esmm-order-bce-weight", type=float, default=0.5)
+    parser.add_argument("--esmm-joint-bce-weight", type=float, default=0.35)
+    parser.add_argument("--esmm-horizon-order-bce-weight", type=float, default=0.15)
+    parser.add_argument("--esmm-horizon-joint-bce-weight", type=float, default=0.075)
     parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.0)
     parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.0)
     parser.add_argument("--recency-half-life", type=float, default=365.0)
@@ -2375,6 +2600,7 @@ def main() -> None:
         "aux_60d_enabled": not use_mh,
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
         "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if enable_cust_cycle else 0,
+        "esmm_order_gate": bool(args.esmm_order_gate),
     }
 
     mh_data: Optional[Dict[str, Any]] = None
@@ -2491,8 +2717,13 @@ def main() -> None:
         multi_horizon_data=mh_data,
         item_horizon_bce_weight=args.item_horizon_bce_weight,
         item_horizon_listwise_weight=args.item_horizon_listwise_weight,
+        item_horizon_noisy_or_weight=args.item_horizon_noisy_or_weight,
         cust_cycle_bce_weight=args.cust_cycle_bce_weight,
         cust_cycle_pair_weight=args.cust_cycle_pair_weight,
+        esmm_order_bce_weight=args.esmm_order_bce_weight,
+        esmm_joint_bce_weight=args.esmm_joint_bce_weight,
+        esmm_horizon_order_bce_weight=args.esmm_horizon_order_bce_weight,
+        esmm_horizon_joint_bce_weight=args.esmm_horizon_joint_bce_weight,
         model_cfg=model_cfg,
         gap_priors=gap_priors,
         out_dir=out_dir,
@@ -2501,6 +2732,9 @@ def main() -> None:
         batch_size=args.batch_size,
         optimizer_name=args.optimizer,
         lr=args.lr,
+        muon_lr=args.muon_lr,
+        muon_momentum=args.muon_momentum,
+        muon_ns_steps=args.muon_ns_steps,
         momentum=args.momentum,
         weight_decay=args.weight_decay,
         nesterov=args.nesterov,

@@ -185,6 +185,25 @@ def noisy_or_date_loss(logits, candidate_mask, is_negative_date, sample_weight=N
     return ((losses * weights).sum() / torch.where(denom > 0, denom, 1.0)).to(logits.dtype)
 
 
+def esmm_order_bce_loss(
+    order_logits: torch.Tensor,
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    sample_weight: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Weighted binary cross-entropy for ESMM scalar order-gate `P(buy any item)`."""
+    dtype = torch.float64 if order_logits.device.type == "cpu" else torch.float32
+    lg = order_logits.to(dtype)
+    tgt = targets.to(device=lg.device, dtype=dtype)
+    vm = valid_mask.to(device=lg.device, dtype=torch.bool)
+    bce = F.binary_cross_entropy_with_logits(lg, tgt, reduction="none")
+    w = vm.to(dtype)
+    if sample_weight is not None:
+        w = w * sample_weight.to(device=lg.device, dtype=dtype)
+    denom = w.sum()
+    return ((bce * w).sum() / torch.where(denom > 0, denom, 1.0)).to(order_logits.dtype)
+
+
 class WeightedRankerLoss(nn.Module):
     """Per-basket weighted Multi-Label BCE + Listwise Softmax Cross-Entropy Loss.
 

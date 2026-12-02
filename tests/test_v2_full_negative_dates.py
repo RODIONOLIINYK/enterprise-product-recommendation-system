@@ -2971,3 +2971,297 @@ def test_l4_pipeline_optimizations_parity_and_determinism():
     seq_out = [b.tolist() for _, b in _iter_prefetched_batches(iter(batches), lambda x: x * 2, num_workers=0, prefetch=1)]
     par_out = [b.tolist() for _, b in _iter_prefetched_batches(iter(batches), lambda x: x * 2, num_workers=2, prefetch=4)]
     assert par_out == seq_out
+
+
+def test_hybrid_muon_optimizer_partition_ns5_and_scheduler() -> None:
+    """Verify NS-5 orthogonalization, exact Muon/AdamW parameter partitioning, and scheduler stepping."""
+    from recommender.experiments.v2_full.muon import (
+        HybridMuonAdamW,
+        partition_muon_parameters,
+        zeropower_via_newtonschulz5,
+    )
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    torch.manual_seed(42)
+    for shape in ((16, 32), (32, 16), (24, 24)):
+        g = torch.randn(shape)
+        if shape[0] == shape[1]:
+            g = g + 2.0 * torch.eye(shape[0])
+        u = zeropower_via_newtonschulz5(g, steps=5)
+        assert u.shape == shape and torch.isfinite(u).all()
+        # Quintic NS-5 (3.4445, -4.7750, 2.0315) maps singular values tightly around 1.0 (designed ~[0.5, 1.3])
+        sv = torch.linalg.svdvals(u)
+        assert float(sv.min()) > 0.50 and float(sv.max()) < 1.35
+        gram = u @ u.T if shape[0] <= shape[1] else u.T @ u
+        eye = torch.eye(min(shape))
+        assert float((gram - eye).abs().mean()) < 0.08
+    # Zero gradient must stay finite (no NaN)
+    z_out = zeropower_via_newtonschulz5(torch.zeros((16, 32)), steps=5)
+    assert torch.isfinite(z_out).all() and float(z_out.abs().max()) == 0.0
+
+    attr_vocabs = {k: 6 for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes=attr_vocabs,
+        num_cities=10,
+        num_regions=6,
+        num_industries=8,
+        num_demand_features=12,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        d_model=32,
+        num_heads=4,
+        memory_ffn_dim=64,
+        memory_layers=2,
+        max_seq_len=8,
+        mlp_widths=(64, 32),
+        aux_60d_enabled=False,
+        num_item_future_horizons=4,
+        cust_mlp_feature_indices=(0, 1, 2, 7, 8, 9, 10, 11, 12, 13),
+        esmm_order_gate=True,
+        seed=42,
+    )
+    m2d, mqkv, adamw, summary = partition_muon_parameters(model)
+    all_trainable = [p for p in model.parameters() if p.requires_grad]
+    assert len(m2d) + len(mqkv) + len(adamw) == len(all_trainable)
+    assert summary["total_params"] == sum(p.numel() for p in all_trainable)
+    assert summary["muon_param_fraction"] > 0.85
+    # Packed QKV in_proj_weight tensors go to muon_qkv (2 memory layers + 1 cross_attention = 3)
+    assert len(mqkv) == 3
+    assert all(n.endswith("in_proj_weight") for n in summary["muon_qkv_names"])
+    # Embeddings, 3D tensors, biases, norms, and readout heads MUST stay in AdamW
+    adamw_set = set(summary["adamw_names"])
+    for req_adamw in (
+        "city_embedding.weight",
+        "type_embedding.weight",
+        "pos_embedding",
+        "statistics_attention_weights",
+        "main_head.weight",
+        "item_horizon_head.weight",
+        "option_a_head.main_head.weight",
+        "option_a_head.item_horizon_head.weight",
+        "esmm_order_head.4.weight",
+    ):
+        assert req_adamw in adamw_set, f"{req_adamw} must be routed to AdamW, not Muon"
+    assert "esmm_order_head.0.weight" in set(summary["muon_names"])
+
+    opt, cfg = build_optimizer(
+        all_trainable,
+        optimizer_name="muon",
+        lr=1e-3,
+        weight_decay=1e-2,
+        model=model,
+    )
+    assert isinstance(opt, HybridMuonAdamW)
+    assert cfg["optimizer"] == "muon" and cfg["muon_params"] == summary["muon_params"]
+    sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=4, eta_min=1e-5)
+
+    # Verify parameter update + CosineAnnealingLR + state_dict round-trip
+    before_w = model.mlp_blocks[0][0].weight.detach().clone()
+    before_head = model.main_head.weight.detach().clone()
+    for p in all_trainable:
+        p.grad = torch.randn_like(p) * 0.05
+    opt.step()
+    sch.step()
+    assert not torch.equal(model.mlp_blocks[0][0].weight, before_w)
+    assert not torch.equal(model.main_head.weight, before_head)
+    assert all(torch.isfinite(p).all() for p in all_trainable)
+    sd = opt.state_dict()
+    opt.load_state_dict(sd)
+    assert all(g["lr"] < 1e-3 for g in opt.param_groups)
+
+
+def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> None:
+    """Verify ESMM combine_esmm_logits stability, checkpoint auto-detect, and E2E Muon+ESMM & Equal-5-Span runs."""
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_ITEM_FUTURE_HORIZONS,
+        compute_multi_horizon_item_losses,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _infer_wave2_cfg_from_state
+    from recommender.experiments.v2_full.wave2b_models import (
+        combine_esmm_logits,
+        strip_wave2b_training_aux,
+    )
+
+    # 1. combine_esmm_logits exactness, extreme stability, -inf preservation, and finite grads
+    o = torch.tensor([[0.0], [20.0], [-40.0]], requires_grad=True)
+    c = torch.tensor([[0.0, -2.0, -float("inf")], [20.0, -5.0, -float("inf")], [-40.0, 5.0, -float("inf")]], requires_grad=True)
+    j = combine_esmm_logits(o, c)
+    assert torch.isneginf(j[:, 2]).all()
+    assert torch.isfinite(j[:, :2]).all()
+    # Exact check at (0.0, 0.0): sigmoid(0)*sigmoid(0) = 0.25 -> logit(0.25) = -ln(3)
+    assert abs(float(j[0, 0].item()) - (-float(np.log(3.0)))) < 1e-5
+    # Exact check at (0.0, -2.0)
+    p_ref = float(torch.sigmoid(torch.tensor(0.0)) * torch.sigmoid(torch.tensor(-2.0)))
+    assert abs(float(torch.sigmoid(j[0, 1]).item()) - p_ref) < 1e-5
+    j[:, :2].sum().backward()
+    assert o.grad is not None and torch.isfinite(o.grad).all()
+    assert c.grad is not None and torch.isfinite(c.grad[:, :2]).all()
+
+    # 2. Synthetic E2E 1-epoch training for BOTH Muon+ESMM (M2a) AND Muon+Equal-5-Span (M2b)
+    n_bn, n_tr_bn, seq_len = 12, 10, 8
+    tr_base = int((pd.Timestamp("2025-10-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=False, seed=31
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=tr_base, is_neg=True, seed=32
+    )
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=33
+    )
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=34
+    )
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+
+    def _mk_mh_split(n_rows: int, seed_v: int) -> dict:
+        r = np.random.default_rng(seed_v)
+        indptr = np.zeros((NUM_ITEM_FUTURE_HORIZONS, n_rows + 1), dtype=np.int64)
+        idx_lists = []
+        for h in range(NUM_ITEM_FUTURE_HORIZONS):
+            flat = []
+            for row in range(n_rows):
+                k = int(r.integers(0, 3))
+                if k > 0:
+                    flat.extend(sorted(r.choice(n_tr_bn, size=k, replace=False).tolist()))
+                indptr[h, row + 1] = len(flat)
+            idx_lists.append(torch.tensor(flat, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_rows, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_rows, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_rows, NUM_ITEM_FUTURE_HORIZONS), dtype=torch.bool),
+            "item_csr_indptr": torch.from_numpy(indptr),
+            "item_csr_indices": idx_lists,
+        }
+
+    mh_data = {
+        "pos_train": _mk_mh_split(12, 41),
+        "neg_train": _mk_mh_split(12, 42),
+        "pos_val": _mk_mh_split(8, 43),
+        "neg_val": _mk_mh_split(8, 44),
+    }
+    # Verify genuine positive future-span targets on negative dates work with horizon_noisy_or_weight
+    h_loss_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.26, bce_reduction="sum_per_basket", listwise_weight=0.32, listwise_mode="rcr")
+    h_main = torch.randn((4, n_bn, 4), requires_grad=True)
+    h_un = torch.randn((4, n_bn, 4), requires_grad=True)
+    h_tgt = torch.zeros((4, 4, n_bn), dtype=torch.bool)
+    h_tgt[0, 0, 1] = True
+    h_tgt[2, 2, 5] = True  # genuine future purchase on a negative 1d date
+    hl = compute_multi_horizon_item_losses(
+        main_horizon_logits=h_main,
+        unseen_horizon_logits=h_un,
+        item_targets=h_tgt,
+        item_valid=torch.ones((4, 4), dtype=torch.bool),
+        allowed_bn=torch.ones((4, n_bn), dtype=torch.bool),
+        unseen_bn=torch.tensor([[i >= 4 for i in range(n_bn)]] * 4),
+        first_observed=torch.zeros((4,), dtype=torch.bool),
+        horizon_loss_fn=h_loss_fn,
+        horizon_noisy_or_weight=0.10,
+    )
+    assert torch.isfinite(hl)
+    hl.backward()
+    assert h_main.grad is not None and torch.isfinite(h_main.grad).all()
+    assert h_un.grad is not None and torch.isfinite(h_un.grad).all()
+
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    shared_meta = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    base_tiny = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+    }
+    # Run A: Muon + ESMM
+    esmm_dir = tmp_path / "muon_esmm"
+    esmm_cfg = {**base_tiny, "esmm_order_gate": True}
+    s_esmm = train_and_eval_negative_dates(
+        run_name="smoke_muon_esmm",
+        shared_meta=shared_meta,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_data,
+        model_cfg=esmm_cfg,
+        out_dir=esmm_dir,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        optimizer_name="muon",
+        lr=1e-3,
+        weight_decay=1e-2,
+        esmm_order_bce_weight=0.5,
+        esmm_joint_bce_weight=0.35,
+        esmm_horizon_order_bce_weight=0.15,
+        esmm_horizon_joint_bce_weight=0.075,
+        dev=torch.device("cpu"),
+    )
+    assert s_esmm["optimizer_config"]["optimizer"] == "muon"
+    assert s_esmm["loss_config"]["esmm_order_gate"] is True
+    # Verify saved checkpoint preserves esmm_order_head.* and auto-infers esmm_order_gate=True
+    ckpt = torch.load(esmm_dir / "best_calibrated.pt", map_location="cpu", weights_only=False)
+    st = ckpt["model_state_dict"]
+    assert any(k.startswith("esmm_order_head.") for k in st)
+    assert any(k.startswith("esmm_order_head.") for k in strip_wave2b_training_aux(st))
+    inferred_esmm = _infer_wave2_cfg_from_state(st, base_tiny)
+    assert inferred_esmm["esmm_order_gate"] is True
+
+    # Run B: Muon + Equal 5-Span Weighting (0.26 / 0.32 / 0.10 across all 5 spans)
+    eq_dir = tmp_path / "muon_eq5span"
+    s_eq = train_and_eval_negative_dates(
+        run_name="smoke_muon_eq5span",
+        shared_meta=shared_meta,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_data,
+        item_horizon_bce_weight=0.26,
+        item_horizon_listwise_weight=0.32,
+        item_horizon_noisy_or_weight=0.10,
+        model_cfg=base_tiny,
+        out_dir=eq_dir,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        optimizer_name="muon",
+        lr=1e-3,
+        weight_decay=1e-2,
+        bce_weight=0.26,
+        listwise_weight=0.32,
+        noisy_or_date_weight=0.10,
+        dev=torch.device("cpu"),
+    )
+    assert s_eq["optimizer_config"]["optimizer"] == "muon"
+    assert abs(s_eq["loss_config"]["item_horizon_noisy_or_weight"] - 0.10) < 1e-6
