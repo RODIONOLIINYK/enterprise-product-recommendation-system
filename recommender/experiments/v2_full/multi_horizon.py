@@ -662,10 +662,12 @@ def compute_multi_horizon_item_losses(
     separated_main_targets: bool = True,
     unseen_head_weight: float = 1.0,
     esmm_order_future_logits: Optional[torch.Tensor] = None,
+    esmm_any_unseen_future_logits: Optional[torch.Tensor] = None,
     esmm_cond_main_horizon_logits: Optional[torch.Tensor] = None,
     esmm_cond_unseen_horizon_logits: Optional[torch.Tensor] = None,
     esmm_horizon_joint_loss_fn: Optional[Any] = None,
     esmm_horizon_order_bce_weight: float = 0.0,
+    esmm_horizon_unseen_gate_bce_weight: float = 0.0,
 ) -> torch.Tensor:
     """Compute disjoint future-interval item losses (`1_7d, 8_16d, 17_30d, 31_60d`) on Main & Option A heads.
 
@@ -699,7 +701,8 @@ def compute_multi_horizon_item_losses(
         has_any_buy_h = (tgt_h & allowed).any(dim=-1)
 
         if use_esmm:
-            # 1. Exact order-gate BCE across ALL uncensored rows for span h
+            has_any_unseen_h = (tgt_h & unseen & allowed).any(dim=-1)
+            # 1. Exact discrete gate BCE: p_order across ALL uncensored rows; p_any_unseen on returning buy windows
             if float(esmm_horizon_order_bce_weight) > 0.0:
                 total = total + float(esmm_horizon_order_bce_weight) * esmm_order_bce_loss(
                     esmm_order_future_logits[:, h_i].float(),
@@ -707,8 +710,15 @@ def compute_multi_horizon_item_losses(
                     h_valid,
                     w_base,
                 )
+            if esmm_any_unseen_future_logits is not None and float(esmm_horizon_unseen_gate_bce_weight) > 0.0:
+                total = total + float(esmm_horizon_unseen_gate_bce_weight) * esmm_order_bce_loss(
+                    esmm_any_unseen_future_logits[:, h_i].float(),
+                    has_any_unseen_h.float(),
+                    h_valid & has_any_buy_h & returning,
+                    w_base,
+                )
 
-            # 2. Pure conditional ranking (BCE + RCR) strictly on positive-window rows
+            # 2. Pure conditional ranking (BCE + RCR): Main on all returning buy windows, Option A ONLY on unseen-buy windows
             pos_h_valid = h_valid & has_any_buy_h
             if esmm_cond_main_horizon_logits is not None:
                 if separated_main_targets:
@@ -726,8 +736,9 @@ def compute_multi_horizon_item_losses(
             if esmm_cond_unseen_horizon_logits is not None:
                 unseen_m = unseen & allowed
                 y_u = (tgt_h & unseen_m).float()
-                mask_u = unseen_m & pos_h_valid[:, None]
-                w_u = torch.where(pos_h_valid, w_base, zeros_w)
+                unseen_h_valid = h_valid & has_any_unseen_h
+                mask_u = unseen_m & unseen_h_valid[:, None]
+                w_u = torch.where(unseen_h_valid, w_base, zeros_w)
                 lg_cu = esmm_cond_unseen_horizon_logits[:, :, h_i].float()
                 eff_unseen_loss_fn = horizon_loss_fn if unseen_horizon_loss_fn is None else unseen_horizon_loss_fn
                 total = total + float(unseen_head_weight) * eff_unseen_loss_fn(

@@ -215,16 +215,15 @@ class _Wave2BCandidateAttention(nn.Module):
         return head.score_masked_with_horizons(v_exp, h_att, unseen_tab, return_aux, cust_mlp_feats=cust_mlp_feats)
 
 
-def combine_esmm_logits(order_logit: torch.Tensor, cond_logit: torch.Tensor) -> torch.Tensor:
-    """Compute exact joint logit `logit(sigmoid(order_logit) * sigmoid(cond_logit))` stably.
+def _combine_esmm_logp_with_cond(gate_logp: torch.Tensor, cond_logit: torch.Tensor) -> torch.Tensor:
+    """Compute exact joint logit `logit(exp(gate_logp) * sigmoid(cond_logit))` stably.
 
     Works across all float32/bf16 ranges without underflow or NaN, preserving `-inf` masks.
     """
     orig_dtype = cond_logit.dtype
     finite_mask = torch.isfinite(cond_logit)
     safe_cond = torch.where(finite_mask, cond_logit, torch.zeros_like(cond_logit)).float()
-    safe_order = order_logit.float()
-    log_p = F.logsigmoid(safe_order) + F.logsigmoid(safe_cond)
+    log_p = gate_logp.float() + F.logsigmoid(safe_cond)
     # Split at -ln(2): -expm1(log_p) is exact near 0; log1p(-exp(log_p)) is exact for large negative log_p.
     neg_ln2 = -0.6931471805599453
     log_p_high = log_p.clamp_max(-1e-7)
@@ -236,6 +235,35 @@ def combine_esmm_logits(order_logit: torch.Tensor, cond_logit: torch.Tensor) -> 
     )
     joint = (log_p - log_1mp).to(dtype=orig_dtype)
     return torch.where(finite_mask, joint, cond_logit)
+
+
+def combine_esmm_logits(order_logit: torch.Tensor, cond_logit: torch.Tensor) -> torch.Tensor:
+    """Compute exact joint logit `logit(sigmoid(order_logit) * sigmoid(cond_logit))` stably."""
+    return _combine_esmm_logp_with_cond(F.logsigmoid(order_logit.float()), cond_logit)
+
+
+def combine_esmm_unseen_logits(
+    order_logit: torch.Tensor,
+    any_unseen_logit: torch.Tensor,
+    cond_unseen_logit: torch.Tensor,
+    has_seen: torch.Tensor,
+) -> torch.Tensor:
+    """Compute exact 3-factor unseen logit `logit(p_order * p_any_unseen * p_unseen)` stably.
+
+    For cold-start customers (`~has_seen`), `p_any_unseen` is exact `1.0` (`log(1.0) = 0.0`).
+    """
+    ord_logp = F.logsigmoid(order_logit.float())
+    un_gate_logp = torch.where(
+        has_seen.bool(),
+        F.logsigmoid(any_unseen_logit.float()),
+        torch.zeros_like(ord_logp),
+    )
+    return _combine_esmm_logp_with_cond(ord_logp + un_gate_logp, cond_unseen_logit)
+
+
+ESMM_UNSEEN_AFFINITY_INDICES: Tuple[int, ...] = (25, 30, 37, 41)
+ESMM_LOG_NORM_CAP: float = float(np.log(51.0))
+ESMM_SEEN_COUNT_LOG_CAP: float = float(np.log(101.0))
 
 
 class Wave2BE2ERanker(_Wave2BCandidateAttention):
@@ -432,14 +460,27 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             else None
         )
 
-        # Inference-kept ESMM order-gate head: predicts P(buy any item) for 1d + all future spans.
+        # Inference-kept Dual-Gate Per-Span ESMM head (zero memory vectors):
+        # Predicts (p_order_h, p_any_unseen_h | order) for every span h in {1d, 1_7d, 8_16d, 17_30d, 31_60d}
+        # from CUST_14 + industry_embedding + 5 on-the-fly profile/exploration stats + 4 raw max-unseen
+        # affinities + span h's 6 detached no-denom log(51)-normalized Main/Option A summaries + span one-hot.
+        self.num_esmm_spans: int = 1 + self.num_item_future_horizons
         self.esmm_order_head: Optional[nn.Sequential] = None
         if self.esmm_order_gate:
-            esmm_out_dim = 1 + self.num_item_future_horizons
-            esmm_final = nn.Linear(64, esmm_out_dim)
-            nn.init.zeros_(esmm_final.bias)
+            esmm_in_dim = (
+                self.num_customer_features
+                + self.attr_emb_dim
+                + 5  # seen_sku_count_norm, seq_len_norm, mean_hist_qty, hist_unique_ratio, recent_novelty_rate
+                + len(ESMM_UNSEEN_AFFINITY_INDICES)  # 4 raw max-unseen affinities
+                + 6  # per-span detached Main/Option A summaries (no-denom log(51)-normalized)
+                + self.num_esmm_spans  # span one-hot
+            )
+            esmm_final = nn.Linear(64, 2)
+            with torch.no_grad():
+                esmm_final.bias[0] = 0.0   # p_order ~ 0.50 at init (50/50 split)
+                esmm_final.bias[1] = -1.4  # p_any_unseen|order ~ 0.20 at init (empirical returning unseen rate)
             self.esmm_order_head = nn.Sequential(
-                nn.Linear(self.d_model + self.num_customer_features, 64),
+                nn.Linear(esmm_in_dim, 64),
                 nn.LayerNorm(64),
                 nn.GELU(),
                 nn.Dropout(0.1),
@@ -508,6 +549,167 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             prod_inputs["demand_features"],
             prod_inputs["attr_ids"],
         )
+
+    def _compute_esmm_gates(
+        self,
+        *,
+        customer_features: torch.Tensor,
+        industry_id: torch.Tensor,
+        sequence: torch.Tensor,
+        attention_mask: torch.Tensor,
+        seq_product_ids: torch.Tensor,
+        candidate_features: torch.Tensor,
+        candidate_mask: Optional[torch.Tensor],
+        cond_main_1d: Optional[torch.Tensor],
+        cond_main_h: Optional[torch.Tensor],
+        cond_unseen_1d: Optional[torch.Tensor],
+        cond_unseen_h: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute per-span `(esmm_order_logits, esmm_any_unseen_logits, has_seen)` with zero memory vectors."""
+        assert self.esmm_order_head is not None
+        b_size, c_slate, f_cand = candidate_features.shape
+        seq_len = attention_mask.size(1)
+        n_spans = self.num_esmm_spans
+        dev = candidate_features.device
+
+        elig = (
+            candidate_mask.bool()
+            if candidate_mask is not None
+            else torch.ones((b_size, c_slate), dtype=torch.bool, device=dev)
+        )
+        seen_flag = candidate_features[..., 0] > 0.5
+        seen_mask = seen_flag & elig
+        unseen_mask = (~seen_flag) & elig
+
+        seen_count = seen_mask.sum(dim=-1, keepdim=True).float()
+        has_seen = seen_mask.any(dim=-1)
+        seen_sku_count_norm = (torch.log1p(seen_count) / ESMM_SEEN_COUNT_LOG_CAP).clamp(0.0, 1.0)
+
+        valid_seq = attention_mask.bool()
+        n_valid = valid_seq.sum(dim=-1, keepdim=True).float()
+        seq_len_norm = (n_valid / float(max(self.max_seq_len, 1))).clamp(0.0, 1.0)
+        mean_hist_qty = torch.where(
+            n_valid > 0.0,
+            (sequence[..., 0].float() * valid_seq.float()).sum(dim=-1, keepdim=True) / n_valid.clamp_min(1.0),
+            torch.zeros_like(n_valid),
+        ).clamp(0.0, 1.0)
+
+        # Exact vectorized unique-SKU ratio over valid history events (zero Python loops, compile-safe)
+        pos_idx = torch.arange(seq_len, device=dev)
+        strictly_prior = pos_idx[None, :] < pos_idx[:, None]  # (L, L): col < row
+        same_pid = (
+            (seq_product_ids[:, :, None] == seq_product_ids[:, None, :])
+            & valid_seq[:, None, :]
+            & strictly_prior[None, :, :]
+        )
+        first_occ = valid_seq & (~same_pid.any(dim=-1))
+        hist_unique_ratio = torch.where(
+            n_valid > 0.0,
+            first_occ.sum(dim=-1, keepdim=True).float() / n_valid.clamp_min(1.0),
+            torch.zeros_like(n_valid),
+        ).clamp(0.0, 1.0)
+
+        # Recent novelty rate: fraction of last 8 valid events with is_repeat_purchase == 0
+        recent_mask = valid_seq & (pos_idx[None, :] >= (n_valid.long() - 8))
+        recent_cnt = recent_mask.sum(dim=-1, keepdim=True).float()
+        novelty = (1.0 - sequence[..., 7].float()).clamp(0.0, 1.0)
+        recent_novelty_rate = torch.where(
+            recent_cnt > 0.0,
+            (novelty * recent_mask.float()).sum(dim=-1, keepdim=True) / recent_cnt.clamp_min(1.0),
+            torch.zeros_like(recent_cnt),
+        ).clamp(0.0, 1.0)
+
+        profile_5 = torch.cat(
+            [seen_sku_count_norm, seq_len_norm, mean_hist_qty, hist_unique_ratio, recent_novelty_rate], dim=-1
+        )
+
+        # 4 raw normalized max-unseen affinity peaks over eligible unseen items
+        if f_cand > max(ESMM_UNSEEN_AFFINITY_INDICES):
+            aff_cols = candidate_features[..., list(ESMM_UNSEEN_AFFINITY_INDICES)].float()
+            aff_masked = torch.where(unseen_mask.unsqueeze(-1), aff_cols, torch.zeros_like(aff_cols))
+            raw_aff_4 = aff_masked.max(dim=1).values.clamp(0.0, 1.0)
+        else:
+            raw_aff_4 = torch.zeros((b_size, len(ESMM_UNSEEN_AFFINITY_INDICES)), dtype=torch.float32, device=dev)
+
+        # Stack all S spans of conditional Main and Option A logits -> (B, S, C)
+        if cond_main_1d is not None:
+            m_list = [cond_main_1d.detach().float().unsqueeze(1)]
+            if self.num_item_future_horizons > 0:
+                if cond_main_h is not None:
+                    m_list.append(cond_main_h.detach().float().permute(0, 2, 1))
+                else:
+                    m_list.append(
+                        torch.full((b_size, self.num_item_future_horizons, c_slate), -40.0, dtype=torch.float32, device=dev)
+                    )
+            main_all_s = torch.cat(m_list, dim=1)
+        else:
+            main_all_s = torch.full((b_size, n_spans, c_slate), -40.0, dtype=torch.float32, device=dev)
+
+        if cond_unseen_1d is not None:
+            u_list = [cond_unseen_1d.detach().float().unsqueeze(1)]
+            if self.num_item_future_horizons > 0:
+                if cond_unseen_h is not None:
+                    u_list.append(cond_unseen_h.detach().float().permute(0, 2, 1))
+                else:
+                    u_list.append(
+                        torch.full((b_size, self.num_item_future_horizons, c_slate), -40.0, dtype=torch.float32, device=dev)
+                    )
+            unseen_all_s = torch.cat(u_list, dim=1)
+        else:
+            unseen_all_s = torch.full((b_size, n_spans, c_slate), -40.0, dtype=torch.float32, device=dev)
+
+        p_m = torch.where(
+            seen_mask[:, None, :],
+            torch.sigmoid(main_all_s.clamp(-40.0, 40.0)),
+            torch.zeros_like(main_all_s),
+        )
+        p_u = torch.where(
+            unseen_mask[:, None, :],
+            torch.sigmoid(unseen_all_s.clamp(-40.0, 40.0)),
+            torch.zeros_like(unseen_all_s),
+        )
+
+        if f_cand >= 43:
+            item_peak = candidate_features[..., 42].float().clamp(0.0, 1.0)[:, None, :]
+            item_qty_z = candidate_features[..., 4].float().clamp(-1.0, 1.0)[:, None, :]
+        else:
+            item_peak = torch.zeros((b_size, 1, c_slate), dtype=torch.float32, device=dev)
+            item_qty_z = torch.zeros((b_size, 1, c_slate), dtype=torch.float32, device=dev)
+
+        weighted_due_count = (
+            torch.log1p((p_m * item_peak).sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP
+        ).clamp(0.0, 1.0)
+        qty_due_sum = (p_m * item_qty_z).sum(dim=-1)
+        weighted_qty_due = (
+            torch.sign(qty_due_sum) * torch.log1p(qty_due_sum.abs()) / ESMM_LOG_NORM_CAP
+        ).clamp(-1.0, 1.0)
+        seen_prob_sum = (torch.log1p(p_m.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
+        seen_prob_max = p_m.max(dim=-1).values.clamp(0.0, 1.0)
+        unseen_prob_sum = (torch.log1p(p_u.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
+        unseen_prob_max = p_u.max(dim=-1).values.clamp(0.0, 1.0)
+
+        span_summaries = torch.stack(
+            [
+                weighted_due_count,
+                weighted_qty_due,
+                seen_prob_sum,
+                seen_prob_max,
+                unseen_prob_sum,
+                unseen_prob_max,
+            ],
+            dim=-1,
+        )  # (B, S, 6)
+
+        ind_emb = self.industry_embedding(industry_id)
+        cust_base = torch.cat(
+            [customer_features.float(), ind_emb.float(), profile_5, raw_aff_4], dim=-1
+        )  # (B, F_cust + attr_emb + 9)
+        span_eye = torch.eye(n_spans, dtype=torch.float32, device=dev).unsqueeze(0).expand(b_size, -1, -1)
+        gate_in = torch.cat(
+            [cust_base.unsqueeze(1).expand(-1, n_spans, -1), span_summaries, span_eye], dim=-1
+        ).to(dtype=ind_emb.dtype)
+        gate_out = self.esmm_order_head(gate_in)  # (B, S, 2)
+        return gate_out[..., 0], gate_out[..., 1], has_seen
 
     def forward(
         self,
@@ -605,21 +807,9 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 .expand(-1, c_slate, -1)
             )
 
-        esmm_order_logits: Optional[torch.Tensor] = None
-        esmm_order_1d: Optional[torch.Tensor] = None
-        esmm_order_h: Optional[torch.Tensor] = None
-        if self.esmm_order_head is not None:
-            esmm_in = torch.cat([memory[:, 0, :], customer_features.to(dtype=memory.dtype)], dim=-1)
-            esmm_order_logits = self.esmm_order_head(esmm_in)
-            esmm_order_1d = esmm_order_logits[:, 0:1]
-            if self.num_item_future_horizons > 0:
-                esmm_order_h = esmm_order_logits[:, 1:].unsqueeze(1)
-
         hidden = None
-        out = None
+        logits = None
         item_horizon_logits = None
-        esmm_cond_main_logits = None
-        esmm_cond_item_horizon_logits = None
         if not skip_main_head:
             if cust_mlp is not None:
                 hidden = torch.cat([z_cand, h_att, z_cand * h_att, candidate_features, cust_mlp], dim=-1)
@@ -631,36 +821,12 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             logits = self.main_head(hidden).squeeze(-1)
             if candidate_mask is not None:
                 logits = logits.masked_fill(~candidate_mask, -torch.inf)
-            if esmm_order_1d is not None:
-                esmm_cond_main_logits = logits
-                logits = combine_esmm_logits(esmm_order_1d, logits)
-                if candidate_mask is not None:
-                    logits = logits.masked_fill(~candidate_mask, -torch.inf)
             if self.item_horizon_head is not None:
                 item_horizon_logits = self.item_horizon_head(hidden)
                 if candidate_mask is not None:
                     item_horizon_logits = item_horizon_logits.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
-                if esmm_order_h is not None:
-                    esmm_cond_item_horizon_logits = item_horizon_logits
-                    item_horizon_logits = combine_esmm_logits(esmm_order_h, item_horizon_logits)
-                    if candidate_mask is not None:
-                        item_horizon_logits = item_horizon_logits.masked_fill(
-                            ~candidate_mask.unsqueeze(-1), -torch.inf
-                        )
-
-            out = RankerOutput(
-                scores=logits,
-                raw_scores=logits,
-                attn_weights=attn_w if return_diagnostics else None,
-                h_attended=h_att,
-                z_candidate=z_cand,
-                token_0_weight=token_0_weight,
-                history_weights=history_weights,
-                memory=memory,
-            )
 
         unseen_logits = unseen_aux_60d_logits = unseen_item_horizon_logits = None
-        esmm_cond_unseen_logits = esmm_cond_unseen_item_horizon_logits = None
         if self.option_a_head is not None:
             unseen_logits, unseen_aux_60d_logits, unseen_item_horizon_logits = self._score_unseen(
                 v_exp,
@@ -681,18 +847,70 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                     unseen_item_horizon_logits = unseen_item_horizon_logits.masked_fill(
                         ~candidate_mask.unsqueeze(-1), -torch.inf
                     )
-            if esmm_order_1d is not None:
-                esmm_cond_unseen_logits = unseen_logits
-                unseen_logits = combine_esmm_logits(esmm_order_1d, unseen_logits)
+
+        esmm_order_logits: Optional[torch.Tensor] = None
+        esmm_any_unseen_logits: Optional[torch.Tensor] = None
+        esmm_cond_main_logits: Optional[torch.Tensor] = None
+        esmm_cond_item_horizon_logits: Optional[torch.Tensor] = None
+        esmm_cond_unseen_logits: Optional[torch.Tensor] = None
+        esmm_cond_unseen_item_horizon_logits: Optional[torch.Tensor] = None
+        if self.esmm_order_head is not None:
+            esmm_cond_main_logits = logits
+            esmm_cond_item_horizon_logits = item_horizon_logits
+            esmm_cond_unseen_logits = unseen_logits
+            esmm_cond_unseen_item_horizon_logits = unseen_item_horizon_logits
+
+            esmm_order_logits, esmm_any_unseen_logits, has_seen = self._compute_esmm_gates(
+                customer_features=customer_features,
+                industry_id=industry_id,
+                sequence=sequence,
+                attention_mask=attention_mask,
+                seq_product_ids=seq_product_ids,
+                candidate_features=candidate_features,
+                candidate_mask=candidate_mask,
+                cond_main_1d=logits,
+                cond_main_h=item_horizon_logits,
+                cond_unseen_1d=unseen_logits,
+                cond_unseen_h=unseen_item_horizon_logits,
+            )
+            ord_1d = esmm_order_logits[:, 0:1]
+            un_gate_1d = esmm_any_unseen_logits[:, 0:1]
+            ord_h = esmm_order_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
+            un_gate_h = esmm_any_unseen_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
+
+            if logits is not None:
+                logits = combine_esmm_logits(ord_1d, logits)
+                if candidate_mask is not None:
+                    logits = logits.masked_fill(~candidate_mask, -torch.inf)
+            if item_horizon_logits is not None and ord_h is not None:
+                item_horizon_logits = combine_esmm_logits(ord_h, item_horizon_logits)
+                if candidate_mask is not None:
+                    item_horizon_logits = item_horizon_logits.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+            if unseen_logits is not None:
+                unseen_logits = combine_esmm_unseen_logits(ord_1d, un_gate_1d, unseen_logits, has_seen[:, None])
                 if candidate_mask is not None:
                     unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
-                if unseen_item_horizon_logits is not None and esmm_order_h is not None:
-                    esmm_cond_unseen_item_horizon_logits = unseen_item_horizon_logits
-                    unseen_item_horizon_logits = combine_esmm_logits(esmm_order_h, unseen_item_horizon_logits)
-                    if candidate_mask is not None:
-                        unseen_item_horizon_logits = unseen_item_horizon_logits.masked_fill(
-                            ~candidate_mask.unsqueeze(-1), -torch.inf
-                        )
+            if unseen_item_horizon_logits is not None and ord_h is not None and un_gate_h is not None:
+                unseen_item_horizon_logits = combine_esmm_unseen_logits(
+                    ord_h, un_gate_h, unseen_item_horizon_logits, has_seen[:, None, None]
+                )
+                if candidate_mask is not None:
+                    unseen_item_horizon_logits = unseen_item_horizon_logits.masked_fill(
+                        ~candidate_mask.unsqueeze(-1), -torch.inf
+                    )
+
+        out = None
+        if not skip_main_head and logits is not None:
+            out = RankerOutput(
+                scores=logits,
+                raw_scores=logits,
+                attn_weights=attn_w if return_diagnostics else None,
+                h_attended=h_att,
+                z_candidate=z_cand,
+                token_0_weight=token_0_weight,
+                history_weights=history_weights,
+                memory=memory,
+            )
 
         aux_60d_logits = None
         unseen_attn_logits = None
@@ -719,6 +937,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             "unseen_item_horizon_logits": unseen_item_horizon_logits,
             "cust_cycle_logits": cust_cycle_logits,
             "esmm_order_logits": esmm_order_logits,
+            "esmm_any_unseen_logits": esmm_any_unseen_logits,
             "esmm_cond_main_logits": esmm_cond_main_logits if return_aux else None,
             "esmm_cond_unseen_logits": esmm_cond_unseen_logits if return_aux else None,
             "esmm_cond_item_horizon_logits": esmm_cond_item_horizon_logits if return_aux else None,

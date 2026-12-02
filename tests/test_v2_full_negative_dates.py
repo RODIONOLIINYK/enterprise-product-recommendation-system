@@ -3051,11 +3051,13 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
     from recommender.experiments.v2_full.run_v2_full_neg_dates import _infer_wave2_cfg_from_state
     from recommender.experiments.v2_full.wave2b_models import (
         combine_esmm_logits,
+        combine_esmm_unseen_logits,
         strip_wave2b_training_aux,
     )
 
-    # 1. combine_esmm_logits exactness, extreme stability, -inf preservation, and finite grads
+    # 1. combine_esmm_logits & combine_esmm_unseen_logits exactness, extreme stability, -inf preservation, finite grads
     o = torch.tensor([[0.0], [20.0], [-40.0]], requires_grad=True)
+    u_g = torch.tensor([[-1.0], [15.0], [-30.0]], requires_grad=True)
     c = torch.tensor([[0.0, -2.0, -float("inf")], [20.0, -5.0, -float("inf")], [-40.0, 5.0, -float("inf")]], requires_grad=True)
     j = combine_esmm_logits(o, c)
     assert torch.isneginf(j[:, 2]).all()
@@ -3065,8 +3067,21 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
     # Exact check at (0.0, -2.0)
     p_ref = float(torch.sigmoid(torch.tensor(0.0)) * torch.sigmoid(torch.tensor(-2.0)))
     assert abs(float(torch.sigmoid(j[0, 1]).item()) - p_ref) < 1e-5
-    j[:, :2].sum().backward()
+
+    # Exact 3-factor unseen composition: row 0 returning (has_seen=True), row 1 cold-start (has_seen=False -> p_any_unseen=1)
+    has_seen = torch.tensor([[True], [False], [True]])
+    ju = combine_esmm_unseen_logits(o, u_g, c, has_seen)
+    assert torch.isneginf(ju[:, 2]).all() and torch.isfinite(ju[:, :2]).all()
+    p_u_ret_ref = float(
+        torch.sigmoid(torch.tensor(0.0)) * torch.sigmoid(torch.tensor(-1.0)) * torch.sigmoid(torch.tensor(-2.0))
+    )
+    assert abs(float(torch.sigmoid(ju[0, 1]).item()) - p_u_ret_ref) < 1e-5
+    # Cold-start row 1 must match 2-factor p_order * p_unseen identically (p_any_unseen pinned to 1.0)
+    assert torch.allclose(ju[1, :2], j[1, :2], atol=1e-5)
+
+    (j[:, :2].sum() + ju[:, :2].sum()).backward()
     assert o.grad is not None and torch.isfinite(o.grad).all()
+    assert u_g.grad is not None and torch.isfinite(u_g.grad).all()
     assert c.grad is not None and torch.isfinite(c.grad[:, :2]).all()
 
     # 2. Synthetic E2E 1-epoch training for BOTH Muon+ESMM (M2a) AND Muon+Equal-5-Span (M2b)
@@ -3154,9 +3169,9 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         "aux_60d_enabled": False,
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
     }
-    # Run A: Muon + ESMM
+    # Run A: Muon + Dual-Gate Per-Span ESMM (with stage separation: cust_mlp_feature_indices=(0, 1, 2))
     esmm_dir = tmp_path / "muon_esmm"
-    esmm_cfg = {**base_tiny, "esmm_order_gate": True}
+    esmm_cfg = {**base_tiny, "esmm_order_gate": True, "cust_mlp_feature_indices": (0, 1, 2)}
     s_esmm = train_and_eval_negative_dates(
         run_name="smoke_muon_esmm",
         shared_meta=shared_meta,
@@ -3182,20 +3197,25 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
         lr=1e-3,
         weight_decay=1e-2,
         esmm_order_bce_weight=0.5,
+        esmm_unseen_gate_bce_weight=0.25,
         esmm_joint_bce_weight=0.35,
         esmm_horizon_order_bce_weight=0.15,
+        esmm_horizon_unseen_gate_bce_weight=0.075,
         esmm_horizon_joint_bce_weight=0.075,
         dev=torch.device("cpu"),
     )
     assert s_esmm["optimizer_config"]["optimizer"] == "muon"
     assert s_esmm["loss_config"]["esmm_order_gate"] is True
-    # Verify saved checkpoint preserves esmm_order_head.* and auto-infers esmm_order_gate=True
+    assert s_esmm["loss_config"]["esmm_unseen_gate_bce_weight"] == pytest.approx(0.25)
+    # Verify saved checkpoint preserves esmm_order_head.* and auto-infers esmm_order_gate=True + stage-separated (0,1,2)
     ckpt = torch.load(esmm_dir / "best_calibrated.pt", map_location="cpu", weights_only=False)
     st = ckpt["model_state_dict"]
     assert any(k.startswith("esmm_order_head.") for k in st)
+    assert st["esmm_order_head.4.weight"].shape == (2, 64)
     assert any(k.startswith("esmm_order_head.") for k in strip_wave2b_training_aux(st))
     inferred_esmm = _infer_wave2_cfg_from_state(st, base_tiny)
     assert inferred_esmm["esmm_order_gate"] is True
+    assert inferred_esmm["cust_mlp_feature_indices"] == (0, 1, 2)
 
     # Run B: Muon + Equal 5-Span Weighting (0.26 BCE / 0.32 RCR across all 5 spans)
     eq_dir = tmp_path / "muon_eq5span"

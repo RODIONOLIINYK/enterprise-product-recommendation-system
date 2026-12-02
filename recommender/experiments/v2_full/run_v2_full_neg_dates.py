@@ -1164,8 +1164,10 @@ def train_and_eval_negative_dates(
     cust_cycle_bce_weight: float = 0.0,
     cust_cycle_pair_weight: float = 0.0,
     esmm_order_bce_weight: float = 0.5,
+    esmm_unseen_gate_bce_weight: float = 0.25,
     esmm_joint_bce_weight: float = 0.35,
     esmm_horizon_order_bce_weight: float = 0.15,
+    esmm_horizon_unseen_gate_bce_weight: float = 0.075,
     esmm_horizon_joint_bce_weight: float = 0.075,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
@@ -1415,7 +1417,8 @@ def train_and_eval_negative_dates(
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"mh_bce={item_horizon_bce_weight}, mh_lw={item_horizon_listwise_weight}, esmm={use_esmm}"
         + (
-            f"(ord={esmm_order_bce_weight},jnt={esmm_joint_bce_weight},h_ord={esmm_horizon_order_bce_weight},h_jnt={esmm_horizon_joint_bce_weight})"
+            f"(ord={esmm_order_bce_weight},un_gate={esmm_unseen_gate_bce_weight},jnt={esmm_joint_bce_weight},"
+            f"h_ord={esmm_horizon_order_bce_weight},h_un={esmm_horizon_unseen_gate_bce_weight},h_jnt={esmm_horizon_joint_bce_weight})"
             if use_esmm
             else ""
         )
@@ -1537,7 +1540,8 @@ def train_and_eval_negative_dates(
                 if valid_batch_mask is not None:
                     ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
 
-                # 1. Pure conditional 1d ranking (0.7*BCE + 1.0*RCR) strictly on positive buy days
+                # 1. Pure conditional 1d ranking (0.7*BCE + 1.0*RCR):
+                #    Main on all returning buy days; Option A strictly on unseen-positive buy days (0% empty dilution)
                 loss_dict = compute_wave2_weighted_separated_losses(
                     main_logits=res["esmm_cond_main_logits"],
                     main_aux_60d_logits=(
@@ -1575,18 +1579,28 @@ def train_and_eval_negative_dates(
                     static_shapes=True,
                     valid_batch_mask=pos_valid_mask,
                     is_negative_date=None,
-                    include_all_negative_in_unseen=True,
-                    unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+                    include_all_negative_in_unseen=False,
+                    unseen_zero_target_bce_mask=False,
                 )
                 loss = loss_dict["loss"]
                 assert loss is not None
 
-                # 2. Exact scalar 1d order-gate BCE across ALL returning dates (pos + neg; excludes FO-only shortcut)
+                # 2. Exact discrete 1d gate BCE: p_order (all returning dates) + p_any_unseen (returning buy dates)
                 if float(esmm_order_bce_weight) > 0.0 and res.get("esmm_order_logits") is not None:
                     loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
                         res["esmm_order_logits"][:, 0].float(),
                         pos_mask_1d.float(),
                         ret_valid_mask,
+                        meta_b["sample_weight"],
+                    )
+                if float(esmm_unseen_gate_bce_weight) > 0.0 and res.get("esmm_any_unseen_logits") is not None:
+                    has_unseen_1d = (
+                        meta_b["target_bn"].bool() & meta_b["unseen_bn"].bool() & meta_b["allowed_bn"].bool()
+                    ).any(dim=-1)
+                    loss = loss + float(esmm_unseen_gate_bce_weight) * esmm_order_bce_loss(
+                        res["esmm_any_unseen_logits"][:, 0].float(),
+                        has_unseen_1d.float(),
+                        ret_valid_mask & pos_mask_1d,
                         meta_b["sample_weight"],
                     )
 
@@ -1682,12 +1696,20 @@ def train_and_eval_negative_dates(
                         if (use_esmm and res.get("esmm_order_logits") is not None)
                         else None
                     ),
+                    esmm_any_unseen_future_logits=(
+                        res["esmm_any_unseen_logits"][:, 1:]
+                        if (use_esmm and res.get("esmm_any_unseen_logits") is not None)
+                        else None
+                    ),
                     esmm_cond_main_horizon_logits=res.get("esmm_cond_item_horizon_logits") if use_esmm else None,
                     esmm_cond_unseen_horizon_logits=(
                         res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
                     ),
                     esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
                     esmm_horizon_order_bce_weight=float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
+                    esmm_horizon_unseen_gate_bce_weight=(
+                        float(esmm_horizon_unseen_gate_bce_weight) if use_esmm else 0.0
+                    ),
                 )
                 loss = loss + mh_item_loss
                 if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
@@ -2061,8 +2083,10 @@ def train_and_eval_negative_dates(
             "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
             "esmm_order_gate": bool(use_esmm),
             "esmm_order_bce_weight": float(esmm_order_bce_weight) if use_esmm else 0.0,
+            "esmm_unseen_gate_bce_weight": float(esmm_unseen_gate_bce_weight) if use_esmm else 0.0,
             "esmm_joint_bce_weight": float(esmm_joint_bce_weight) if use_esmm else 0.0,
             "esmm_horizon_order_bce_weight": float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
+            "esmm_horizon_unseen_gate_bce_weight": float(esmm_horizon_unseen_gate_bce_weight) if use_esmm else 0.0,
             "esmm_horizon_joint_bce_weight": float(esmm_horizon_joint_bce_weight) if use_esmm else 0.0,
             "cust_cycle_bce_weight": float(cust_cycle_bce_weight),
             "cust_cycle_pair_weight": float(cust_cycle_pair_weight),
@@ -2159,6 +2183,9 @@ def _infer_wave2_cfg_from_state(
                     eff_cfg["cust_mlp_feature_indices"] = CUST_14_REPLENISHMENT_MLP_INDICES
                 elif extra_mlp == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_11_TIMING_FEATURES:
                     eff_cfg["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
+                elif extra_mlp == 3 and int(eff_cfg.get("num_customer_features", 0)) in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES):
+                    # ESMM stage separation: only static/activity cols (customer_age, 30d/90d_activity) enter item MLPs
+                    eff_cfg["cust_mlp_feature_indices"] = (0, 1, 2)
                 else:
                     raise ValueError(
                         f"Cannot infer cust_mlp_feature_indices: mlp_in={mlp_in}, 3*d_model+n_cand={3 * d_m + n_c}, "
@@ -2448,8 +2475,10 @@ def main() -> None:
         ),
     )
     parser.add_argument("--esmm-order-bce-weight", type=float, default=0.5)
+    parser.add_argument("--esmm-unseen-gate-bce-weight", type=float, default=0.25)
     parser.add_argument("--esmm-joint-bce-weight", type=float, default=0.35)
     parser.add_argument("--esmm-horizon-order-bce-weight", type=float, default=0.15)
+    parser.add_argument("--esmm-horizon-unseen-gate-bce-weight", type=float, default=0.075)
     parser.add_argument("--esmm-horizon-joint-bce-weight", type=float, default=0.075)
     parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.0)
     parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.0)
@@ -2576,7 +2605,13 @@ def main() -> None:
             NUM_CAND_44_FEATURES if use_rr44 else (NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES)
         ),
         "cust_mlp_feature_indices": (
-            CUST_14_REPLENISHMENT_MLP_INDICES if use_rr44 else (CUST_11_REPLENISHMENT_MLP_INDICES if use_due else ())
+            (0, 1, 2)
+            if (bool(args.esmm_order_gate) and use_due)
+            else (
+                CUST_14_REPLENISHMENT_MLP_INDICES
+                if use_rr44
+                else (CUST_11_REPLENISHMENT_MLP_INDICES if use_due else ())
+            )
         ),
         "aux_60d_enabled": not use_mh,
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
@@ -2701,8 +2736,10 @@ def main() -> None:
         cust_cycle_bce_weight=args.cust_cycle_bce_weight,
         cust_cycle_pair_weight=args.cust_cycle_pair_weight,
         esmm_order_bce_weight=args.esmm_order_bce_weight,
+        esmm_unseen_gate_bce_weight=args.esmm_unseen_gate_bce_weight,
         esmm_joint_bce_weight=args.esmm_joint_bce_weight,
         esmm_horizon_order_bce_weight=args.esmm_horizon_order_bce_weight,
+        esmm_horizon_unseen_gate_bce_weight=args.esmm_horizon_unseen_gate_bce_weight,
         esmm_horizon_joint_bce_weight=args.esmm_horizon_joint_bce_weight,
         model_cfg=model_cfg,
         gap_priors=gap_priors,
