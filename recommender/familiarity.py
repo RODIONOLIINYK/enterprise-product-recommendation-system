@@ -37,6 +37,20 @@ class FamiliarityStore:
             col: events.groupby(["customer_id", col], observed=True)["purchase_date"].min().unstack()
             for col in columns
         }
+        # Pre-index candidate columns and customer rows once into dense datetime64[D] tables
+        # (with a trailing NaT sentinel row for unknown customers) so `batch_features` avoids
+        # repeated pandas DataFrame.reindex overhead while remaining bit-for-bit identical.
+        self._fast_tables: dict[str, tuple[dict[str, int], np.ndarray, int]] = {}
+        n_cands = len(self.candidate_attributes)
+        for col in columns:
+            fp_df = self.first_purchase[col]
+            col_mat = fp_df.reindex(columns=self.candidate_attributes[col]).to_numpy(dtype="datetime64[D]")
+            n_known = col_mat.shape[0]
+            table = np.full((n_known + 1, n_cands), np.datetime64("NaT", "D"), dtype="datetime64[D]")
+            if n_known > 0 and n_cands > 0:
+                table[:n_known] = col_mat
+            cust_map = {str(cid): idx for idx, cid in enumerate(fp_df.index)}
+            self._fast_tables[col] = (cust_map, table, n_known)
 
     def batch_features(self, customer_ids: Sequence[str], as_of_dates: Sequence[object]) -> torch.Tensor:
         if len(customer_ids) != len(as_of_dates):
@@ -45,10 +59,10 @@ class FamiliarityStore:
         if np.isnat(dates).any():
             raise ValueError("Familiarity requires valid scoring dates.")
         customers = [str(customer) for customer in customer_ids]
+        n_q = len(customers)
         columns = []
         for col in self.candidate_attributes:
-            first_dates = self.first_purchase[col].reindex(
-                index=customers, columns=self.candidate_attributes[col],
-            ).to_numpy(dtype="datetime64[D]")
-            columns.append(first_dates < dates[:, None])
+            cust_map, table, unk_idx = self._fast_tables[col]
+            row_idx = np.fromiter((cust_map.get(c, unk_idx) for c in customers), dtype=np.int64, count=n_q)
+            columns.append(table[row_idx] < dates[:, None])
         return torch.from_numpy(np.stack(columns, axis=-1))

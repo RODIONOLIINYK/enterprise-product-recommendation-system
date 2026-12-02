@@ -71,21 +71,36 @@ def zeropower_via_newtonschulz5(
     return x
 
 
+MUON_HEAD_PREFIXES: Tuple[str, ...] = (
+    "mlp_blocks.",
+    "option_a_head.",
+    "unseen_head.",
+    "main_head.",
+    "item_horizon_head.",
+    "aux_60d_head.",
+    "esmm_order_head.",
+    "customer_cycle_head.",
+)
+
+
 def partition_muon_parameters(
     model: nn.Module,
     *,
     min_readout_dim: int = 8,
+    exclude_prefixes: Iterable[str] = (),
 ) -> Tuple[List[nn.Parameter], List[nn.Parameter], List[nn.Parameter], Dict[str, Any]]:
     """Partition model parameters into `(muon_2d, muon_qkv_3x, adamw_other, summary)`.
 
     Rules:
       1. Any parameter belonging to `nn.Embedding` -> AdamW.
-      2. Any parameter with `ndim != 2` (1D biases/norms, 3D pos/stat tensors) -> AdamW.
-      3. Any 2D parameter with `min(shape) <= min_readout_dim` (final scalar/horizon readouts) -> AdamW.
-      4. Packed MultiheadAttention `in_proj_weight` with `rows == 3 * cols` -> `muon_qkv_3x`
+      2. Any parameter whose name starts with any prefix in `exclude_prefixes` -> AdamW.
+      3. Any parameter with `ndim != 2` (1D biases/norms, 3D pos/stat tensors) -> AdamW.
+      4. Any 2D parameter with `min(shape) <= min_readout_dim` (final scalar/horizon readouts) -> AdamW.
+      5. Packed MultiheadAttention `in_proj_weight` with `rows == 3 * cols` -> `muon_qkv_3x`
          (orthogonalized as 3 independent `(D, D)` blocks).
-      5. All other trainable 2D weight matrices -> `muon_2d`.
+      6. All other trainable 2D weight matrices -> `muon_2d`.
     """
+    excl_tuple = tuple(str(pref) for pref in exclude_prefixes if str(pref))
     embedding_param_ids = set()
     for mod in model.modules():
         if isinstance(mod, nn.Embedding):
@@ -109,10 +124,11 @@ def partition_muon_parameters(
         seen_ids.add(pid)
 
         is_emb = pid in embedding_param_ids
+        is_excluded = bool(excl_tuple) and name.startswith(excl_tuple)
         is_2d = p.ndim == 2
         is_readout = is_2d and (min(p.shape[0], p.shape[1]) <= int(min_readout_dim))
 
-        if is_2d and not is_emb and not is_readout:
+        if is_2d and not is_emb and not is_excluded and not is_readout:
             if name.endswith("in_proj_weight") and p.shape[0] == 3 * p.shape[1]:
                 muon_qkv.append(p)
                 muon_qkv_names.append(name)
@@ -134,6 +150,7 @@ def partition_muon_parameters(
         "adamw_params": int(adamw_numel),
         "total_params": int(total_numel),
         "muon_param_fraction": round(float(muon_numel) / max(1, total_numel), 4),
+        "exclude_prefixes": list(excl_tuple),
         "muon_names": muon_names,
         "muon_qkv_names": muon_qkv_names,
         "adamw_names": adamw_names,
@@ -162,6 +179,7 @@ class HybridMuonAdamW(Optimizer):
         adamw_eps: float = 1e-8,
         fused_adamw: bool = False,
         min_readout_dim: int = 8,
+        exclude_prefixes: Iterable[str] = (),
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -179,7 +197,9 @@ class HybridMuonAdamW(Optimizer):
         self.partition_summary: Dict[str, Any] = {}
         if isinstance(model_or_param_groups, nn.Module):
             muon_2d, muon_qkv, adamw_other, summary = partition_muon_parameters(
-                model_or_param_groups, min_readout_dim=min_readout_dim
+                model_or_param_groups,
+                min_readout_dim=min_readout_dim,
+                exclude_prefixes=exclude_prefixes,
             )
             self.partition_summary = summary
             param_groups: List[Dict[str, Any]] = []

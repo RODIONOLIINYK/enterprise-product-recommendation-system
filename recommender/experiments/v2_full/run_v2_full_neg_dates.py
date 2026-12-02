@@ -78,6 +78,7 @@ from .extra_features import (
     prune_cust_7,
 )
 from .multi_horizon import (
+    MultiHorizonItemAccumulator,
     NUM_CUST_CYCLE_HORIZONS,
     NUM_ITEM_FUTURE_HORIZONS,
     build_or_load_multi_horizon_cache,
@@ -89,7 +90,7 @@ from .multi_horizon import (
     materialize_mixed_multi_horizon_batch,
     move_multi_horizon_batch_to_device,
 )
-from .muon import HybridMuonAdamW
+from .muon import MUON_HEAD_PREFIXES, HybridMuonAdamW
 from .negative_dates import (
     NUM_CAND_43_FEATURES,
     NUM_CUST_8_FEATURES,
@@ -188,8 +189,10 @@ def build_optimizer(
     nesterov: bool = False,
     model: Optional[torch.nn.Module] = None,
     muon_lr: Optional[float] = None,
+    muon_weight_decay: Optional[float] = None,
     muon_momentum: float = 0.95,
     muon_ns_steps: int = 5,
+    muon_heads_adamw: bool = False,
 ) -> Tuple[torch.optim.Optimizer, Dict[str, Any]]:
     """Construct AdamW, SGDM, or Hybrid Muon+AdamW with clean per-optimizer defaults."""
     name = str(optimizer_name).strip().lower()
@@ -201,6 +204,8 @@ def build_optimizer(
         eff_lr = 1e-3 if lr is None else float(lr)
         eff_muon_lr = eff_lr if muon_lr is None else float(muon_lr)
         eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
+        eff_muon_wd = eff_wd if muon_weight_decay is None else float(muon_weight_decay)
+        excl_prefixes = MUON_HEAD_PREFIXES if bool(muon_heads_adamw) else ()
         param_list = [p for p in model.parameters() if p.requires_grad]
         all_cuda = bool(param_list) and all(
             isinstance(p, torch.Tensor) and p.device.type == "cuda" for p in param_list
@@ -210,11 +215,12 @@ def build_optimizer(
             lr=eff_lr,
             muon_lr=eff_muon_lr,
             weight_decay=eff_wd,
-            muon_weight_decay=eff_wd,
+            muon_weight_decay=eff_muon_wd,
             momentum=float(muon_momentum),
             nesterov=True,
             ns_steps=int(muon_ns_steps),
             fused_adamw=all_cuda,
+            exclude_prefixes=excl_prefixes,
         )
         ps = getattr(opt, "partition_summary", {})
         cfg = {
@@ -222,8 +228,10 @@ def build_optimizer(
             "lr": eff_lr,
             "muon_lr": eff_muon_lr,
             "weight_decay": eff_wd,
+            "muon_weight_decay": eff_muon_wd,
             "muon_momentum": float(muon_momentum),
             "muon_ns_steps": int(muon_ns_steps),
+            "muon_heads_adamw": bool(muon_heads_adamw),
             "fused_adamw": all_cuda,
             "muon_params": int(ps.get("muon_params", 0)),
             "adamw_params": int(ps.get("adamw_params", 0)),
@@ -525,6 +533,8 @@ def _score_split_with_due_delta(
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
     amp: bool = False,
+    split_mh: Optional[Mapping[str, Any]] = None,
+    mh_accumulator: Optional[MultiHorizonItemAccumulator] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
     """Score one split using `cand_44 + CUST_14`, `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or `cand_42 + CUST_7`."""
     model.eval()
@@ -657,6 +667,27 @@ def _score_split_with_due_delta(
             }
             with wave2_autocast_context(dev, use_bf16):
                 res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+            if mh_accumulator is not None and split_mh is not None and res.get("item_horizon_logits") is not None:
+                rows_real = rows[:real_b]
+                mh_b = materialize_mixed_multi_horizon_batch(
+                    global_indices=rows_real.numpy(),
+                    n_pos=n_rows,
+                    pos_mh=split_mh,
+                    neg_mh=split_mh,
+                    n_bn=n_bn,
+                    dev=dev,
+                    pin_memory=on_cuda,
+                )
+                mh_main_r = res["item_horizon_logits"][:real_b]
+                mh_uns_r = res["unseen_item_horizon_logits"][:real_b] if res.get("unseen_item_horizon_logits") is not None else None
+                mh_accumulator.update(
+                    mh_main=mh_main_r,
+                    mh_unseen=mh_uns_r,
+                    allowed_bn=inp["candidate_mask"][:real_b],
+                    unseen_bn=split_meta["unseen_bn"][rows_real].to(dev, non_blocking=nb),
+                    mh_item_targets=mh_b["mh_item_targets"],
+                    mh_item_valid=mh_b["mh_item_valid"],
+                )
             if on_tpu:
                 dev_main_buf.append((res["output"].logits, real_b))
                 if res["unseen_logits"] is not None:
@@ -708,6 +739,8 @@ def score_combined_pos_neg_validation(
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
     amp: bool = False,
+    va_pos_mh: Optional[Mapping[str, Any]] = None,
+    va_neg_mh: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
     use_rr44 = (
@@ -731,6 +764,11 @@ def score_combined_pos_neg_validation(
         if include_due_delta_features is None
         else bool(include_due_delta_features)
     )
+    mh_acc = (
+        MultiHorizonItemAccumulator()
+        if (va_pos_mh is not None and va_neg_mh is not None and getattr(model, "item_horizon_head", None) is not None)
+        else None
+    )
     pos_main, pos_unseen, v_bn, pos_item_dd = _score_split_with_due_delta(
         model,
         split_meta=va_pos_meta,
@@ -751,6 +789,8 @@ def score_combined_pos_neg_validation(
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
         amp=amp,
+        split_mh=va_pos_mh,
+        mh_accumulator=mh_acc,
     )
     neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
         model,
@@ -772,6 +812,8 @@ def score_combined_pos_neg_validation(
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
         amp=amp,
+        split_mh=va_neg_mh,
+        mh_accumulator=mh_acc,
     )
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
@@ -823,6 +865,7 @@ def score_combined_pos_neg_validation(
         "item_due_delta_norm": np.concatenate([pos_item_dd, neg_item_dd], axis=0),
         "is_negative_date": is_neg,
         "v_bn": v_bn,
+        "item_horizon_metrics": (mh_acc.finalize() if mh_acc is not None else None),
     }
 
 
@@ -832,6 +875,7 @@ def evaluate_pos_neg_scored(
     va_pos_meta: Mapping[str, Any],
     compute_item_auc: bool = True,
     save_prefix: Optional[Path] = None,
+    include_extra_variants: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate raw logits, OOF NLL-calibrated probability blend, and OOF ranking affine blend."""
     main_lg = scored["main_logits"]
@@ -865,35 +909,35 @@ def evaluate_pos_neg_scored(
         save_pos_ranking_npz=(save_prefix.with_name(save_prefix.name + "_raw_pos.npz") if save_prefix else None),
         prediction_days=pred_days,
     )
-    raw_main_only = evaluate_confident_predictions(
-        main_lg,
-        target_bn,
-        allowed_bn,
-        is_negative_date=is_neg,
-        cust_due_delta_norm=cust_dd,
-        item_due_delta_norm=item_dd,
-        thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
-        compute_item_auc=compute_item_auc,
-    )
 
     out: Dict[str, Any] = {
-        "positive_only_benchmark": evaluate_positive_only_benchmark(
+        "raw_combined": raw_eval,
+    }
+    if include_extra_variants:
+        raw_main_only = evaluate_confident_predictions(
+            main_lg,
+            target_bn,
+            allowed_bn,
+            is_negative_date=is_neg,
+            cust_due_delta_norm=cust_dd,
+            item_due_delta_norm=item_dd,
+            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+            compute_item_auc=compute_item_auc,
+        )
+        out["positive_only_benchmark"] = evaluate_positive_only_benchmark(
             scored["pos_main_logits"],
             scored["pos_unseen_logits"],
             va_pos_meta=va_pos_meta,
             compute_item_auc=compute_item_auc,
-        ),
-        "raw_combined": raw_eval,
-        "raw_main_confident_metrics": raw_main_only,
-    }
-
-    out["pure_unseen_positive_dates"] = evaluate_pure_unseen_predictions(
-        scored["pos_unseen_logits"] if scored["pos_unseen_logits"] is not None else scored["pos_main_logits"],
-        allowed_bn=va_pos_meta["allowed_bn"],
-        unseen_bn=va_pos_meta["unseen_bn"],
-        new_target_bn=va_pos_meta["new_target_bn"],
-        first_observed=va_pos_meta["first_observed"],
-    )
+        )
+        out["raw_main_confident_metrics"] = raw_main_only
+        out["pure_unseen_positive_dates"] = evaluate_pure_unseen_predictions(
+            scored["pos_unseen_logits"] if scored["pos_unseen_logits"] is not None else scored["pos_main_logits"],
+            allowed_bn=va_pos_meta["allowed_bn"],
+            unseen_bn=va_pos_meta["unseen_bn"],
+            new_target_bn=va_pos_meta["new_target_bn"],
+            first_observed=va_pos_meta["first_observed"],
+        )
 
     if unseen_lg is not None:
         cal_logits, cal_meta = fit_oof_probability_blend(
@@ -924,34 +968,35 @@ def evaluate_pos_neg_scored(
         cal_eval["platt_oof_calibration"] = cal_meta
         out["oof_prob_calibrated"] = cal_eval
 
-        pos_oof_meta = out["positive_only_benchmark"]["oof_ranking_affine"]["affine_oof_calibration"]
-        pos_ids = va_pos_meta["customer_ids"]
-        assignments = _customer_fold_assignment(pos_ids, n_folds=2)
-        customer_folds = dict(zip(pos_ids, assignments.tolist(), strict=True))
-        folds = pos_oof_meta["folds"]
-        # Customers without a positive validation basket were absent from both fits.
-        row_folds = [customer_folds.get(cid, 0) for cid in customer_ids]
-        slopes = torch.tensor([folds[f]["a"] for f in row_folds], dtype=torch.float64)[:, None]
-        offsets = torch.tensor([folds[f]["b"] for f in row_folds], dtype=torch.float64)[:, None]
-        aff_all = torch.where(unseen_bn, slopes * unseen_lg + offsets, main_lg).masked_fill(~allowed_bn, -torch.inf)
-        aff_eval = evaluate_combined_pos_neg_predictions(
-            aff_all,
-            target_bn=target_bn,
-            new_target_bn=new_target_bn,
-            allowed_bn=allowed_bn,
-            customer_ids=customer_ids,
-            is_negative_date=is_neg,
-            cust_due_delta_norm=cust_dd,
-            item_due_delta_norm=item_dd,
-            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
-            compute_item_auc=compute_item_auc,
-            save_pos_ranking_npz=(
-                save_prefix.with_name(save_prefix.name + "_ranking_oof_pos.npz") if save_prefix else None
-            ),
-            prediction_days=pred_days,
-        )
-        aff_eval["affine_oof_calibration"] = pos_oof_meta
-        out["oof_ranking_affine"] = aff_eval
+        if include_extra_variants:
+            pos_oof_meta = out["positive_only_benchmark"]["oof_ranking_affine"]["affine_oof_calibration"]
+            pos_ids = va_pos_meta["customer_ids"]
+            assignments = _customer_fold_assignment(pos_ids, n_folds=2)
+            customer_folds = dict(zip(pos_ids, assignments.tolist(), strict=True))
+            folds = pos_oof_meta["folds"]
+            # Customers without a positive validation basket were absent from both fits.
+            row_folds = [customer_folds.get(cid, 0) for cid in customer_ids]
+            slopes = torch.tensor([folds[f]["a"] for f in row_folds], dtype=torch.float64)[:, None]
+            offsets = torch.tensor([folds[f]["b"] for f in row_folds], dtype=torch.float64)[:, None]
+            aff_all = torch.where(unseen_bn, slopes * unseen_lg + offsets, main_lg).masked_fill(~allowed_bn, -torch.inf)
+            aff_eval = evaluate_combined_pos_neg_predictions(
+                aff_all,
+                target_bn=target_bn,
+                new_target_bn=new_target_bn,
+                allowed_bn=allowed_bn,
+                customer_ids=customer_ids,
+                is_negative_date=is_neg,
+                cust_due_delta_norm=cust_dd,
+                item_due_delta_norm=item_dd,
+                thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+                compute_item_auc=compute_item_auc,
+                save_pos_ranking_npz=(
+                    save_prefix.with_name(save_prefix.name + "_ranking_oof_pos.npz") if save_prefix else None
+                ),
+                prediction_days=pred_days,
+            )
+            aff_eval["affine_oof_calibration"] = pos_oof_meta
+            out["oof_ranking_affine"] = aff_eval
 
     return out
 
@@ -1044,7 +1089,12 @@ def evaluate_on_returning_calendar(
             [torch.zeros(n_pos_sub, dtype=torch.bool), torch.ones(n_neg_sub, dtype=torch.bool)], dim=0
         ),
     }
-    cal_ev = evaluate_pos_neg_scored(cal_scored, va_pos_meta=pos_sub_meta, compute_item_auc=True)
+    cal_ev = evaluate_pos_neg_scored(
+        cal_scored,
+        va_pos_meta=pos_sub_meta,
+        compute_item_auc=True,
+        include_extra_variants=False,
+    )
     val_stats = (cal_manifest.get("sampling_stats") or {}).get("val") or {}
     return {
         "calendar_cache_identity": cal_manifest.get("identity"),
@@ -1178,8 +1228,10 @@ def train_and_eval_negative_dates(
     optimizer_name: str = "adamw",
     lr: Optional[float] = None,
     muon_lr: Optional[float] = None,
+    muon_weight_decay: Optional[float] = None,
     muon_momentum: float = 0.95,
     muon_ns_steps: int = 5,
+    muon_heads_adamw: bool = False,
     momentum: float = 0.9,
     weight_decay: Optional[float] = None,
     nesterov: bool = False,
@@ -1270,8 +1322,10 @@ def train_and_eval_negative_dates(
         nesterov=nesterov,
         model=model,
         muon_lr=muon_lr,
+        muon_weight_decay=muon_weight_decay,
         muon_momentum=muon_momentum,
         muon_ns_steps=muon_ns_steps,
+        muon_heads_adamw=muon_heads_adamw,
     )
     use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
     train_model: Any = model
@@ -1956,9 +2010,11 @@ def train_and_eval_negative_dates(
                     shutil.copy2(src_npz, dst_npz)
             final_evals[sel_name] = json.loads(json.dumps(prev_ev))
             continue
+        t_sel = time.perf_counter()
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         eval_m = _make_wave2_model(shared_meta, model_cfg, training_aux=False, seed=seed, dev=dev)
         eval_m.load_state_dict(ck["model_state_dict"], strict=True)
+        want_mh_eval = multi_horizon_data is not None and getattr(eval_m, "item_horizon_head", None) is not None
         scored = score_combined_pos_neg_validation(
             eval_m,
             va_pos_meta=va_pos_meta,
@@ -1985,6 +2041,8 @@ def train_and_eval_negative_dates(
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
             amp=amp,
+            va_pos_mh=(multi_horizon_data["pos_val"] if want_mh_eval else None),
+            va_neg_mh=(multi_horizon_data["neg_val"] if want_mh_eval else None),
         )
         ev_full = evaluate_pos_neg_scored(
             scored,
@@ -2010,39 +2068,15 @@ def train_and_eval_negative_dates(
                 fallback_cust_std_gap_days=fallback_cust_std,
                 amp=amp,
             )
-        if multi_horizon_data is not None and getattr(eval_m, "item_horizon_head", None) is not None:
-            ev_full["item_horizon_metrics"] = evaluate_multi_horizon_item_validation(
-                eval_m,
-                va_pos_meta=va_pos_meta,
-                va_neg_meta=neg_va_meta,
-                va_pos_cand38_mm=va_pos_cand38_mm,
-                va_pos_extra5_mm=va_pos_extra5_mm,
-                va_neg_cand38_mm=neg_va_cand38_mm,
-                va_neg_extra5_mm=neg_va_extra5_mm,
-                va_pos_mh=multi_horizon_data["pos_val"],
-                va_neg_mh=multi_horizon_data["neg_val"],
-                prod_inputs_dev=prod_inputs_dev,
-                dev=dev,
-                batch_size=batch_size,
-                va_pos_item_timing2_mm=va_pos_item_timing2_mm,
-                va_neg_item_timing2_mm=neg_va_item_timing2_mm,
-                va_pos_cust_timing4=va_pos_cust_timing4,
-                va_pos_item_last10_mm=va_pos_item_last10_mm,
-                va_neg_item_last10_mm=neg_va_item_last10_mm,
-                va_pos_cust_extra3=va_pos_cust_extra3,
-                va_neg_cust_extra3=neg_va_cust_extra3,
-                include_due_delta_features=use_due,
-                use_replenishment_timing_43=use_t43,
-                use_repeat_rich_44=use_rr44,
-                product_prior_median_gap_days=prod_gap_prior,
-                product_prior_std_gap_days=prod_std_prior,
-                fallback_cust_median_gap_days=fallback_cust_gap,
-                fallback_cust_std_gap_days=fallback_cust_std,
-                amp=amp,
-            )
+        if want_mh_eval and scored.get("item_horizon_metrics") is not None:
+            ev_full["item_horizon_metrics"] = scored["item_horizon_metrics"]
         ev_full["epoch"] = int(ck["epoch"])
         final_evals[sel_name] = ev_full
         eval_by_ckpt_sha[ckpt_sha] = (sel_name, ev_full)
+        print(
+            f"[v2-neg:{run_name}] Final eval [{sel_name}] ep={ev_full['epoch']} done in {time.perf_counter() - t_sel:.1f}s",
+            flush=True,
+        )
 
     summary = {
         "run_name": run_name,
@@ -2218,6 +2252,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     neg_manifest: Optional[Mapping[str, Any]] = None,
     dev: torch.device,
     batch_size: int = 128,
+    amp: bool = False,
     out_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Evaluate any saved `Wave2BE2ERanker` checkpoint (42D/7D legacy, 43D/8D, or 43D/11D) on pos + neg dates."""
@@ -2253,6 +2288,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     model.load_state_dict(strip_wave2b_training_aux(state), strict=True)
     prod_inputs_dev = _to_dev_prod_inputs(shared_meta["prod_inputs"], dev)
 
+    want_mh_eval = multi_horizon_data is not None and getattr(model, "item_horizon_head", None) is not None
     scored = score_combined_pos_neg_validation(
         model,
         va_pos_meta=va_pos_meta,
@@ -2278,6 +2314,9 @@ def evaluate_existing_checkpoint_on_neg_dates(
         product_prior_std_gap_days=prod_std_prior,
         fallback_cust_median_gap_days=fallback_cust_gap,
         fallback_cust_std_gap_days=fallback_cust_std,
+        amp=amp,
+        va_pos_mh=(multi_horizon_data["pos_val"] if want_mh_eval else None),
+        va_neg_mh=(multi_horizon_data["neg_val"] if want_mh_eval else None),
     )
     ev = evaluate_pos_neg_scored(scored, va_pos_meta=va_pos_meta, compute_item_auc=True)
     if calendar_bundle is not None:
@@ -2296,36 +2335,10 @@ def evaluate_existing_checkpoint_on_neg_dates(
             product_prior_std_gap_days=prod_std_prior,
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
+            amp=amp,
         )
-    if multi_horizon_data is not None and getattr(model, "item_horizon_head", None) is not None:
-        ev["item_horizon_metrics"] = evaluate_multi_horizon_item_validation(
-            model,
-            va_pos_meta=va_pos_meta,
-            va_neg_meta=neg_va_meta,
-            va_pos_cand38_mm=va_pos_cand38_mm,
-            va_pos_extra5_mm=va_pos_extra5_mm,
-            va_neg_cand38_mm=neg_va_cand38_mm,
-            va_neg_extra5_mm=neg_va_extra5_mm,
-            va_pos_mh=multi_horizon_data["pos_val"],
-            va_neg_mh=multi_horizon_data["neg_val"],
-            prod_inputs_dev=prod_inputs_dev,
-            dev=dev,
-            batch_size=batch_size,
-            va_pos_item_timing2_mm=va_pos_item_timing2_mm,
-            va_neg_item_timing2_mm=neg_va_item_timing2_mm,
-            va_pos_cust_timing4=va_pos_cust_timing4,
-            va_pos_item_last10_mm=va_pos_item_last10_mm,
-            va_neg_item_last10_mm=neg_va_item_last10_mm,
-            va_pos_cust_extra3=va_pos_cust_extra3,
-            va_neg_cust_extra3=neg_va_cust_extra3,
-            include_due_delta_features=bool(eff_cfg.get("include_due_delta_features", True)),
-            use_replenishment_timing_43=bool(eff_cfg.get("use_replenishment_timing_43", False)),
-            use_repeat_rich_44=bool(eff_cfg.get("use_repeat_rich_44", False)),
-            product_prior_median_gap_days=prod_gap_prior,
-            product_prior_std_gap_days=prod_std_prior,
-            fallback_cust_median_gap_days=fallback_cust_gap,
-            fallback_cust_std_gap_days=fallback_cust_std,
-        )
+    if want_mh_eval and scored.get("item_horizon_metrics") is not None:
+        ev["item_horizon_metrics"] = scored["item_horizon_metrics"]
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(neg_va_meta["customer_ids"])
     val_stats = ((neg_manifest or {}).get("sampling_stats") or {}).get("val") or {}
@@ -2377,8 +2390,22 @@ def main() -> None:
         default=None,
         help="Optional Muon LR override for 2D hidden weight matrices (default: matches --lr via Moonlight RMS scaling).",
     )
+    parser.add_argument(
+        "--muon-weight-decay",
+        type=float,
+        default=None,
+        help="Optional decoupled weight decay override strictly for Muon 2D matrix groups (default: inherits --weight-decay).",
+    )
     parser.add_argument("--muon-momentum", type=float, default=0.95, help="Nesterov momentum beta for Muon groups.")
     parser.add_argument("--muon-ns-steps", type=int, default=5, help="Newton-Schulz orthogonalization steps for Muon.")
+    parser.add_argument(
+        "--muon-heads-adamw",
+        action="store_true",
+        help=(
+            "When --optimizer muon is active, route both seen (Main `mlp_blocks`) and unseen (`option_a_head`) "
+            "scoring MLP heads to AdamW instead of Muon (keeping towers, memory Transformer, and cross-attention in Muon)."
+        ),
+    )
     parser.add_argument("--momentum", type=float, default=0.9, help="Momentum for SGDM.")
     parser.add_argument("--weight-decay", type=float, default=None, help="Weight decay (default: 1e-2 adamw, 1e-4 sgdm).")
     parser.add_argument("--nesterov", action="store_true", help="Enable Nesterov momentum for SGDM.")
@@ -2520,7 +2547,16 @@ def main() -> None:
     prepare_v2_full_dataset(force_features=False)
     tr_e5_p, va_e5_p, _ = build_or_load_extra_cand_5()
     pos_timing_dir, _ = build_or_load_positive_timing_cache()
+    from .config import RAW_CUSTOMERS_PATH, load_v2_development_purchases
+    from recommender.company import load_enriched_companies
+
+    shared_dev_purchases = load_v2_development_purchases()
+    shared_companies = load_enriched_companies(
+        RAW_CUSTOMERS_PATH, purchases=shared_dev_purchases, minimum_purchases=0
+    )
     neg_cache_dir, neg_manifest = build_or_load_negative_date_cache(
+        dev_purchases=shared_dev_purchases,
+        companies=shared_companies,
         neg_order_share=args.neg_share,
         neg_to_pos_ratio=args.neg_to_pos_ratio,
         pre_due_negative_fraction=args.pre_due_negative_fraction,
@@ -2535,9 +2571,12 @@ def main() -> None:
     cal_manifest: Optional[Dict[str, Any]] = None
     if int(args.calendar_sample_size) > 0:
         cal_cache_dir, cal_manifest = build_or_load_negative_date_cache(
+            dev_purchases=shared_dev_purchases,
+            companies=shared_companies,
             calendar_sample_size=int(args.calendar_sample_size),
             seed=args.seed,
         )
+    del shared_dev_purchases, shared_companies
     if args.prepare_only:
         print(
             f"[v2-neg] Preparation complete. Timing cache: {pos_timing_dir} | "
@@ -2692,6 +2731,7 @@ def main() -> None:
             neg_manifest=neg_manifest,
             dev=dev,
             batch_size=args.batch_size,
+            amp=args.amp,
             out_path=out_p,
         )
         sync_outputs_to_dir(args.sync_dir, (out_p,))
@@ -2750,8 +2790,10 @@ def main() -> None:
         optimizer_name=args.optimizer,
         lr=args.lr,
         muon_lr=args.muon_lr,
+        muon_weight_decay=args.muon_weight_decay,
         muon_momentum=args.muon_momentum,
         muon_ns_steps=args.muon_ns_steps,
+        muon_heads_adamw=args.muon_heads_adamw,
         momentum=args.momentum,
         weight_decay=args.weight_decay,
         nesterov=args.nesterov,

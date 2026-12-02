@@ -78,13 +78,94 @@ def _stable_bce_from_logits(z: np.ndarray, y: np.ndarray) -> np.ndarray:
     return np.maximum(z64, 0.0) - z64 * y64 + np.log1p(np.exp(-np.abs(z64)))
 
 
+def _exact_roc_pr_auc_single_sort(
+    y_true: np.ndarray,
+    y_score: np.ndarray,
+) -> Tuple[float, float]:
+    """Exact tie-aware (ROC-AUC, PR-AUC) matching sklearn in a single descending sort (GPU-accelerated if CUDA is active)."""
+    y_u8 = np.asarray(y_true, dtype=np.uint8)
+    s64 = np.asarray(y_score, dtype=np.float64)
+    n = int(len(y_u8))
+    n_pos = int(y_u8.sum())
+    n_neg = n - n_pos
+
+    if n >= 200_000 and torch.cuda.is_available():
+        try:
+            with torch.no_grad():
+                s_dev = torch.from_numpy(np.ascontiguousarray(s64)).to(device="cuda", dtype=torch.float64)
+                if not bool(torch.isfinite(s_dev).all().item()):
+                    raise ValueError("Non-finite scores in _exact_roc_pr_auc_single_sort.")
+                order = torch.argsort(s_dev, descending=True)
+                s_sorted = s_dev.index_select(0, order)
+                del s_dev
+                y_dev = torch.from_numpy(np.ascontiguousarray(y_u8)).to(device="cuda", dtype=torch.uint8)
+                y_sorted = y_dev.index_select(0, order)
+                del y_dev, order
+
+                tps_all = torch.cumsum(y_sorted.to(torch.int64), dim=0)
+                del y_sorted
+                diff_mask = s_sorted[:-1] != s_sorted[1:]
+                del s_sorted
+                distinct_idx = torch.nonzero(diff_mask, as_tuple=False).squeeze(-1)
+                del diff_mask
+                last_idx = torch.tensor([n - 1], device="cuda", dtype=torch.int64)
+                end_idx = torch.cat([distinct_idx, last_idx], dim=0) if distinct_idx.numel() > 0 else last_idx
+                del distinct_idx
+
+                tps = tps_all.index_select(0, end_idx).to(torch.float64)
+                del tps_all
+                totals = (end_idx + 1).to(torch.float64)
+                del end_idx
+                fps = totals - tps
+
+                zero = torch.zeros(1, device="cuda", dtype=torch.float64)
+                prev_tps = torch.cat([zero, tps[:-1]], dim=0)
+                prev_fps = torch.cat([zero, fps[:-1]], dim=0)
+
+                roc_num = ((fps - prev_fps) * (tps + prev_tps)).sum()
+                roc_auc = float((roc_num / (2.0 * float(n_pos) * float(n_neg))).item())
+
+                ap_num = ((tps - prev_tps) * (tps / totals)).sum()
+                pr_auc = float((ap_num / float(n_pos)).item())
+                return roc_auc, pr_auc
+        except RuntimeError:
+            pass
+
+    if not bool(np.isfinite(s64).all()):
+        return float(roc_auc_score(y_u8, s64)), float(average_precision_score(y_u8, s64))
+
+    order = np.argsort(-s64, kind="quicksort")
+    s_sorted = s64[order]
+    y_sorted = y_u8[order]
+    tps_all = np.cumsum(y_sorted, dtype=np.int64)
+    distinct_idx = np.flatnonzero(s_sorted[:-1] != s_sorted[1:])
+    end_idx = np.append(distinct_idx, n - 1)
+
+    tps = tps_all[end_idx].astype(np.float64)
+    totals = (end_idx + 1).astype(np.float64)
+    fps = totals - tps
+
+    prev_tps = np.empty_like(tps)
+    prev_tps[0] = 0.0
+    prev_tps[1:] = tps[:-1]
+    prev_fps = np.empty_like(fps)
+    prev_fps[0] = 0.0
+    prev_fps[1:] = fps[:-1]
+
+    roc_auc = float(np.sum((fps - prev_fps) * (tps + prev_tps)) / (2.0 * float(n_pos) * float(n_neg)))
+    pr_auc = float(np.sum((tps - prev_tps) * (tps / totals)) / float(n_pos))
+    return roc_auc, pr_auc
+
+
 def _safe_auc(y_true: np.ndarray, y_score: np.ndarray) -> Tuple[Optional[float], Optional[float]]:
-    """Compute (roc_auc, pr_auc), returning (None, None) when only one class is present."""
+    """Compute exact (roc_auc, pr_auc), returning (None, None) when only one class is present."""
     if len(y_true) == 0:
         return None, None
     n_pos = int(np.sum(y_true))
     if n_pos == 0 or n_pos == len(y_true):
         return None, None
+    if len(y_true) >= 100_000:
+        return _exact_roc_pr_auc_single_sort(y_true, y_score)
     return float(roc_auc_score(y_true, y_score)), float(average_precision_score(y_true, y_score))
 
 
@@ -578,27 +659,93 @@ def _fit_platt_2param_chunked(
     a = 1.0
     b = math.log(base_p / (1.0 - base_p))
 
-    def _loss_grad_hess(a_v: float, b_v: float) -> Tuple[float, np.ndarray, np.ndarray]:
-        loss_sum = 0.0
-        g_a = g_b = 0.0
-        h_aa = h_ab = h_bb = 0.0
+    z_dev: Optional[torch.Tensor] = None
+    y_dev: Optional[torch.Tensor] = None
+    flat_z_cpu: Optional[np.ndarray] = None
+    flat_y_cpu: Optional[np.ndarray] = None
+    use_cuda_platt = False
+    if n_total >= 500_000 and torch.cuda.is_available():
+        try:
+            with torch.no_grad():
+                z_chunks = []
+                y_chunks = []
+                for s0 in range(0, n_rows, int(chunk_size)):
+                    s1 = min(n_rows, s0 + int(chunk_size))
+                    m_c = mask[s0:s1]
+                    if bool(m_c.any()):
+                        z_chunks.append(logits[s0:s1][m_c].astype(np.float64, copy=False))
+                        y_chunks.append(targets[s0:s1][m_c].astype(np.uint8, copy=False))
+                z_dev = torch.from_numpy(np.concatenate(z_chunks)).to(device="cuda", dtype=torch.float64)
+                y_dev = torch.from_numpy(np.concatenate(y_chunks)).to(device="cuda", dtype=torch.float64)
+                del z_chunks, y_chunks
+                use_cuda_platt = True
+        except RuntimeError:
+            z_dev = None
+            y_dev = None
+            use_cuda_platt = False
+    elif n_total <= 4_000_000:
+        z_chunks = []
+        y_chunks = []
         for s0 in range(0, n_rows, int(chunk_size)):
             s1 = min(n_rows, s0 + int(chunk_size))
             m_c = mask[s0:s1]
-            if not bool(m_c.any()):
-                continue
-            z = logits[s0:s1][m_c].astype(np.float64, copy=False)
-            y = targets[s0:s1][m_c].astype(np.float64, copy=False)
-            zc = a_v * z + b_v
+            if bool(m_c.any()):
+                z_chunks.append(logits[s0:s1][m_c].astype(np.float64, copy=False))
+                y_chunks.append(targets[s0:s1][m_c].astype(np.float64, copy=False))
+        flat_z_cpu = np.concatenate(z_chunks)
+        flat_y_cpu = np.concatenate(y_chunks)
+
+    def _loss_grad_hess(a_v: float, b_v: float) -> Tuple[float, np.ndarray, np.ndarray]:
+        if use_cuda_platt and z_dev is not None and y_dev is not None:
+            with torch.no_grad():
+                zc = a_v * z_dev + b_v
+                p = torch.sigmoid(zc)
+                bce_sum = torch.nn.functional.binary_cross_entropy_with_logits(zc, y_dev, reduction="sum")
+                diff = p - y_dev
+                w = p * (1.0 - p)
+                stats = torch.stack(
+                    [
+                        bce_sum,
+                        torch.dot(diff, z_dev),
+                        diff.sum(),
+                        torch.dot(w, z_dev * z_dev),
+                        torch.dot(w, z_dev),
+                        w.sum(),
+                    ]
+                ).cpu().numpy()
+                loss_sum, g_a, g_b, h_aa, h_ab, h_bb = (float(x) for x in stats)
+        elif flat_z_cpu is not None and flat_y_cpu is not None:
+            zc = a_v * flat_z_cpu + b_v
             p = _stable_sigmoid(zc)
-            loss_sum += float(_stable_bce_from_logits(zc, y).sum())
-            diff = p - y
+            loss_sum = float(_stable_bce_from_logits(zc, flat_y_cpu).sum())
+            diff = p - flat_y_cpu
             w = p * (1.0 - p)
-            g_a += float(np.dot(diff, z))
-            g_b += float(diff.sum())
-            h_aa += float(np.dot(w, z * z))
-            h_ab += float(np.dot(w, z))
-            h_bb += float(w.sum())
+            g_a = float(np.dot(diff, flat_z_cpu))
+            g_b = float(diff.sum())
+            h_aa = float(np.dot(w, flat_z_cpu * flat_z_cpu))
+            h_ab = float(np.dot(w, flat_z_cpu))
+            h_bb = float(w.sum())
+        else:
+            loss_sum = 0.0
+            g_a = g_b = 0.0
+            h_aa = h_ab = h_bb = 0.0
+            for s0 in range(0, n_rows, int(chunk_size)):
+                s1 = min(n_rows, s0 + int(chunk_size))
+                m_c = mask[s0:s1]
+                if not bool(m_c.any()):
+                    continue
+                z = logits[s0:s1][m_c].astype(np.float64, copy=False)
+                y = targets[s0:s1][m_c].astype(np.float64, copy=False)
+                zc = a_v * z + b_v
+                p = _stable_sigmoid(zc)
+                loss_sum += float(_stable_bce_from_logits(zc, y).sum())
+                diff = p - y
+                w = p * (1.0 - p)
+                g_a += float(np.dot(diff, z))
+                g_b += float(diff.sum())
+                h_aa += float(np.dot(w, z * z))
+                h_ab += float(np.dot(w, z))
+                h_bb += float(w.sum())
         inv_n = 1.0 / float(n_total)
         loss = loss_sum * inv_n + 0.5 * l2_reg * ((a_v - 1.0) ** 2 + b_v**2)
         grad = np.array([g_a * inv_n + l2_reg * (a_v - 1.0), g_b * inv_n + l2_reg * b_v], dtype=np.float64)

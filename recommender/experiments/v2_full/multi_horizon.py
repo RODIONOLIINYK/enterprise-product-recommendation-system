@@ -800,6 +800,212 @@ def compute_multi_horizon_item_losses(
     return total
 
 
+class MultiHorizonItemAccumulator:
+    """Streaming, low-memory, vectorized accumulator for the 4 disjoint future item horizons (`1_7d..31_60d`).
+
+    Can be fed directly from a single-pass validation loop (avoiding a duplicate 33k-row GPU forward pass)
+    or standalone from `evaluate_multi_horizon_item_validation`. Produces exact identical metrics.
+    """
+
+    def __init__(self) -> None:
+        n_h = NUM_ITEM_FUTURE_HORIZONS
+        self.n_h = n_h
+        self.bce_sum = np.zeros(n_h, dtype=np.float64)
+        self.brier_sum = np.zeros(n_h, dtype=np.float64)
+        self.n_items = np.zeros(n_h, dtype=np.int64)
+        self.pos_prob_sum = np.zeros(n_h, dtype=np.float64)
+        self.pos_cnt = np.zeros(n_h, dtype=np.int64)
+        self.neg_prob_sum = np.zeros(n_h, dtype=np.float64)
+        self.neg_bce_sum = np.zeros(n_h, dtype=np.float64)
+        self.neg_cnt = np.zeros(n_h, dtype=np.int64)
+        self.neg_cfp50 = np.zeros(n_h, dtype=np.int64)
+        self.neg_cfp80 = np.zeros(n_h, dtype=np.int64)
+        self.rec10_sum = np.zeros(n_h, dtype=np.float64)
+        self.ndcg10_sum = np.zeros(n_h, dtype=np.float64)
+        self.rank_cnt = np.zeros(n_h, dtype=np.int64)
+        self._dcg_disc = 1.0 / np.log2(np.arange(2, 12, dtype=np.float64))
+        self._idcg_lut = np.concatenate([[0.0], np.cumsum(self._dcg_disc)])
+        self._date_y_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self._date_s_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self._date_maxp_pos_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self._date_maxp_neg_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self._unbought_maxp_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self._pos_win_unbought_maxp_chunks: List[List[np.ndarray]] = [[] for _ in range(n_h)]
+        self.has_logits = False
+
+    @torch.no_grad()
+    def update(
+        self,
+        *,
+        mh_main: Optional[torch.Tensor],
+        mh_unseen: Optional[torch.Tensor],
+        allowed_bn: torch.Tensor,
+        unseen_bn: torch.Tensor,
+        mh_item_targets: torch.Tensor,
+        mh_item_valid: torch.Tensor,
+    ) -> None:
+        if mh_main is None:
+            return
+        self.has_logits = True
+        unseen_m = unseen_bn.bool().unsqueeze(-1)
+        routed = torch.where(unseen_m, mh_unseen, mh_main) if mh_unseen is not None else mh_main
+        allowed = allowed_bn.bool()
+        valid_any = mh_item_valid.bool().any(dim=0).cpu().tolist()
+
+        for h_i in range(self.n_h):
+            if not valid_any[h_i]:
+                continue
+            hv = mh_item_valid[:, h_i].bool()
+            lg_h = routed[hv, :, h_i].float()
+            alw_h = allowed[hv]
+            tgt_h = mh_item_targets[hv, h_i, :].bool() & alw_h
+
+            safe_lg = torch.where(alw_h, lg_h, torch.zeros_like(lg_h))
+            probs = torch.sigmoid(safe_lg)
+            tgt_f = tgt_h.float()
+            bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_f, reduction="none")
+            brier = (probs - tgt_f).pow(2)
+
+            alw_f = alw_h.to(torch.float64)
+            pos_f = (tgt_h & alw_h).to(torch.float64)
+            neg_m = (~tgt_h) & alw_h
+            neg_f = neg_m.to(torch.float64)
+            probs64 = probs.to(torch.float64)
+            bce64 = bce.to(torch.float64)
+
+            # Single device->host scalar vector transfer instead of 10+ `.item()` syncs per horizon
+            scalars = torch.stack(
+                [
+                    (bce64 * alw_f).sum(),
+                    (brier.to(torch.float64) * alw_f).sum(),
+                    alw_f.sum(),
+                    (probs64 * pos_f).sum(),
+                    pos_f.sum(),
+                    (probs64 * neg_f).sum(),
+                    (bce64 * neg_f).sum(),
+                    neg_f.sum(),
+                    ((probs >= 0.5) & neg_m).sum().to(torch.float64),
+                    ((probs >= 0.8) & neg_m).sum().to(torch.float64),
+                ]
+            ).cpu().numpy()
+            self.bce_sum[h_i] += float(scalars[0])
+            self.brier_sum[h_i] += float(scalars[1])
+            self.n_items[h_i] += int(round(scalars[2]))
+            self.pos_prob_sum[h_i] += float(scalars[3])
+            self.pos_cnt[h_i] += int(round(scalars[4]))
+            self.neg_prob_sum[h_i] += float(scalars[5])
+            self.neg_bce_sum[h_i] += float(scalars[6])
+            self.neg_cnt[h_i] += int(round(scalars[7]))
+            self.neg_cfp50[h_i] += int(round(scalars[8]))
+            self.neg_cfp80[h_i] += int(round(scalars[9]))
+
+            has_elig_row = alw_h.any(dim=-1)
+            has_any = tgt_h.any(dim=-1) & has_elig_row
+            has_unb = neg_m.any(dim=-1) & has_elig_row
+            unb_mp = torch.where(neg_m, probs, torch.full_like(probs, -1.0)).max(dim=-1).values
+            s_vec = torch.where(alw_h, F.softplus(safe_lg), torch.zeros_like(safe_lg)).sum(dim=-1)
+            max_p = torch.where(alw_h, probs, torch.zeros_like(probs)).max(dim=-1).values
+
+            # Move compact 1D per-row summaries to CPU in one batch
+            has_elig_np = has_elig_row.cpu().numpy()
+            has_any_np = has_any.cpu().numpy()
+            has_unb_np = has_unb.cpu().numpy()
+            unb_mp_np = unb_mp.cpu().numpy().astype(np.float64, copy=False)
+            s_vec_np = s_vec.cpu().numpy().astype(np.float64, copy=False)
+            max_p_np = max_p.cpu().numpy().astype(np.float64, copy=False)
+
+            if bool(has_unb_np.any()):
+                self._unbought_maxp_chunks[h_i].append(unb_mp_np[has_unb_np])
+            pos_has_unb_np = has_unb_np & has_any_np
+            if bool(pos_has_unb_np.any()):
+                self._pos_win_unbought_maxp_chunks[h_i].append(unb_mp_np[pos_has_unb_np])
+
+            if bool(has_any_np.any()):
+                k_eff = min(10, lg_h.size(1))
+                ranked_lg = torch.where(alw_h[has_any], lg_h[has_any], torch.full_like(lg_h[has_any], -torch.inf))
+                top_idx = torch.topk(ranked_lg, k=k_eff, dim=-1).indices
+                tgt_pos_rows = tgt_h[has_any]
+                hits_top = tgt_pos_rows.gather(1, top_idx).cpu().numpy().astype(np.float64)
+                n_rel = tgt_pos_rows.sum(dim=-1).cpu().numpy().astype(np.int64)
+                self.rec10_sum[h_i] += float((hits_top.sum(axis=1) / np.maximum(n_rel, 1)).sum())
+                dcg = (hits_top * self._dcg_disc[:k_eff][None, :]).sum(axis=1)
+                idcg = self._idcg_lut[np.minimum(n_rel, k_eff)]
+                self.ndcg10_sum[h_i] += float((dcg / np.maximum(idcg, 1e-12)).sum())
+                self.rank_cnt[h_i] += int(len(n_rel))
+
+            if bool(has_elig_np.any()):
+                y_elig = has_any_np[has_elig_np]
+                self._date_y_chunks[h_i].append(y_elig.astype(np.int32))
+                self._date_s_chunks[h_i].append(s_vec_np[has_elig_np])
+                mp_elig = max_p_np[has_elig_np]
+                if bool(y_elig.any()):
+                    self._date_maxp_pos_chunks[h_i].append(mp_elig[y_elig])
+                if bool((~y_elig).any()):
+                    self._date_maxp_neg_chunks[h_i].append(mp_elig[~y_elig])
+
+    def finalize(self) -> Dict[str, Any]:
+        from .confident_metrics import _safe_auc
+
+        if not self.has_logits:
+            return {}
+        out: Dict[str, Any] = {}
+        for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
+            lo, hi = ITEM_FUTURE_HORIZON_BOUNDS[h_i]
+            ys = np.concatenate(self._date_y_chunks[h_i]) if self._date_y_chunks[h_i] else np.empty(0, dtype=np.int32)
+            ss = np.concatenate(self._date_s_chunks[h_i]) if self._date_s_chunks[h_i] else np.empty(0, dtype=np.float64)
+            unb_arr = (
+                np.concatenate(self._unbought_maxp_chunks[h_i])
+                if self._unbought_maxp_chunks[h_i]
+                else np.empty(0, dtype=np.float64)
+            )
+            pos_unb_arr = (
+                np.concatenate(self._pos_win_unbought_maxp_chunks[h_i])
+                if self._pos_win_unbought_maxp_chunks[h_i]
+                else np.empty(0, dtype=np.float64)
+            )
+            mp_pos_arr = (
+                np.concatenate(self._date_maxp_pos_chunks[h_i])
+                if self._date_maxp_pos_chunks[h_i]
+                else np.empty(0, dtype=np.float64)
+            )
+            mp_neg_arr = (
+                np.concatenate(self._date_maxp_neg_chunks[h_i])
+                if self._date_maxp_neg_chunks[h_i]
+                else np.empty(0, dtype=np.float64)
+            )
+            out[h_name] = {
+                "window_days": [lo, hi],
+                "eligible_target_denominator": "query_day_eligible_items_only",
+                "valid_dates": int(len(ys)),
+                "window_buy_queries": int(self.rank_cnt[h_i]),
+                "date_any_buy_rate": float(ys.mean()) if len(ys) > 0 else None,
+                "window_recall@10": float(self.rec10_sum[h_i] / self.rank_cnt[h_i]) if self.rank_cnt[h_i] > 0 else None,
+                "window_ndcg@10": float(self.ndcg10_sum[h_i] / self.rank_cnt[h_i]) if self.rank_cnt[h_i] > 0 else None,
+                "bce_all": float(self.bce_sum[h_i] / max(self.n_items[h_i], 1)) if self.n_items[h_i] > 0 else None,
+                "brier_all": float(self.brier_sum[h_i] / max(self.n_items[h_i], 1)) if self.n_items[h_i] > 0 else None,
+                "mean_prob_bought_item": float(self.pos_prob_sum[h_i] / self.pos_cnt[h_i]) if self.pos_cnt[h_i] > 0 else None,
+                "mean_prob_unbought_item": float(self.neg_prob_sum[h_i] / self.neg_cnt[h_i]) if self.neg_cnt[h_i] > 0 else None,
+                "unbought_bce_mean": float(self.neg_bce_sum[h_i] / self.neg_cnt[h_i]) if self.neg_cnt[h_i] > 0 else None,
+                "unbought_valid_dates": int(len(unb_arr)),
+                "unbought_max_prob_mean": float(unb_arr.mean()) if len(unb_arr) > 0 else None,
+                "unbought_max_prob_p95": float(np.percentile(unb_arr, 95)) if len(unb_arr) > 0 else None,
+                "unbought_max_prob_max": float(unb_arr.max()) if len(unb_arr) > 0 else None,
+                "pos_window_unbought_valid_dates": int(len(pos_unb_arr)),
+                "pos_window_unbought_max_prob_mean": float(pos_unb_arr.mean()) if len(pos_unb_arr) > 0 else None,
+                "pos_window_unbought_max_prob_p95": float(np.percentile(pos_unb_arr, 95)) if len(pos_unb_arr) > 0 else None,
+                "pos_window_unbought_max_prob_max": float(pos_unb_arr.max()) if len(pos_unb_arr) > 0 else None,
+                "unbought_fp_rate@0.5": float((unb_arr >= 0.5).mean()) if len(unb_arr) > 0 else None,
+                "unbought_fp_rate@0.8": float((unb_arr >= 0.8).mean()) if len(unb_arr) > 0 else None,
+                "unbought_cfp_count@0.5": int(self.neg_cfp50[h_i]),
+                "unbought_cfp_count@0.8": int(self.neg_cfp80[h_i]),
+                "bought_item_count": int(self.pos_cnt[h_i]),
+                "mean_max_prob_buy_window": float(mp_pos_arr.mean()) if len(mp_pos_arr) > 0 else None,
+                "mean_max_prob_empty_window": float(mp_neg_arr.mean()) if len(mp_neg_arr) > 0 else None,
+                "window_any_buy_roc_auc": _safe_auc(ys, ss)[0] if len(ys) > 0 else None,
+            }
+        return out
+
+
 @torch.no_grad()
 def evaluate_multi_horizon_item_validation(
     model: Any,
@@ -832,7 +1038,6 @@ def evaluate_multi_horizon_item_validation(
     amp: bool = False,
 ) -> Dict[str, Any]:
     """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
-    from .confident_metrics import _safe_auc
     from .negative_dates import build_mixed_wave2_batch
     from .wave2_utils import supports_native_bf16, wave2_autocast_context
 
@@ -849,29 +1054,8 @@ def evaluate_multi_horizon_item_validation(
     n_neg = len(va_neg_meta["customer_ids"])
     n_tot = n_pos + n_neg
     n_bn = int(va_pos_meta["allowed_bn"].shape[1])
-    n_h = NUM_ITEM_FUTURE_HORIZONS
 
-    bce_sum = np.zeros(n_h, dtype=np.float64)
-    brier_sum = np.zeros(n_h, dtype=np.float64)
-    n_items = np.zeros(n_h, dtype=np.int64)
-    pos_prob_sum = np.zeros(n_h, dtype=np.float64)
-    pos_cnt = np.zeros(n_h, dtype=np.int64)
-    neg_prob_sum = np.zeros(n_h, dtype=np.float64)
-    neg_bce_sum = np.zeros(n_h, dtype=np.float64)
-    neg_cnt = np.zeros(n_h, dtype=np.int64)
-    neg_cfp50 = np.zeros(n_h, dtype=np.int64)
-    neg_cfp80 = np.zeros(n_h, dtype=np.int64)
-    rec10_sum = np.zeros(n_h, dtype=np.float64)
-    ndcg10_sum = np.zeros(n_h, dtype=np.float64)
-    rank_cnt = np.zeros(n_h, dtype=np.int64)
-    dcg_disc = 1.0 / np.log2(np.arange(2, 12, dtype=np.float64))
-    date_y_list: List[List[int]] = [[] for _ in range(n_h)]
-    date_s_list: List[List[float]] = [[] for _ in range(n_h)]
-    date_maxp_pos: List[List[float]] = [[] for _ in range(n_h)]
-    date_maxp_neg: List[List[float]] = [[] for _ in range(n_h)]
-    unbought_maxp: List[List[float]] = [[] for _ in range(n_h)]
-    pos_win_unbought_maxp: List[List[float]] = [[] for _ in range(n_h)]
-
+    acc = MultiHorizonItemAccumulator()
     all_idx = np.arange(n_tot, dtype=np.int64)
     for start in range(0, n_tot, eval_bs):
         idx = all_idx[start : start + eval_bs]
@@ -912,121 +1096,14 @@ def evaluate_multi_horizon_item_validation(
         )
         with wave2_autocast_context(dev, use_bf16):
             res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
-        mh_main = res["item_horizon_logits"]
-        mh_unseen = res["unseen_item_horizon_logits"]
-        if mh_main is None:
+        if res["item_horizon_logits"] is None:
             return {}
-        unseen_m = meta_b["unseen_bn"].bool().unsqueeze(-1)
-        routed = torch.where(unseen_m, mh_unseen, mh_main) if mh_unseen is not None else mh_main
-        allowed = meta_b["allowed_bn"].bool()
-
-        for h_i in range(n_h):
-            hv = mh_b["mh_item_valid"][:, h_i].bool()
-            if not bool(hv.any()):
-                continue
-            lg_h = routed[hv, :, h_i].float()
-            alw_h = allowed[hv]
-            tgt_h = mh_b["mh_item_targets"][hv, h_i, :].bool() & alw_h
-
-            safe_lg = torch.where(alw_h, lg_h, torch.zeros_like(lg_h))
-            probs = torch.sigmoid(safe_lg)
-            bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_h.float(), reduction="none")
-            brier = (probs - tgt_h.float()).pow(2)
-
-            bce_sum[h_i] += float(bce[alw_h].sum().item())
-            brier_sum[h_i] += float(brier[alw_h].sum().item())
-            n_items[h_i] += int(alw_h.sum().item())
-
-            pos_m = tgt_h & alw_h
-            neg_m = (~tgt_h) & alw_h
-            if bool(pos_m.any()):
-                pos_prob_sum[h_i] += float(probs[pos_m].sum().item())
-                pos_cnt[h_i] += int(pos_m.sum().item())
-            if bool(neg_m.any()):
-                neg_probs = probs[neg_m]
-                neg_prob_sum[h_i] += float(neg_probs.sum().item())
-                neg_bce_sum[h_i] += float(bce[neg_m].sum().item())
-                neg_cnt[h_i] += int(neg_m.sum().item())
-                neg_cfp50[h_i] += int((neg_probs >= 0.5).sum().item())
-                neg_cfp80[h_i] += int((neg_probs >= 0.8).sum().item())
-
-            # Per-query worst wrong confidence on NOT-bought products inside this window
-            has_elig_row = alw_h.any(dim=-1)
-            has_any = tgt_h.any(dim=-1) & has_elig_row
-            has_unb = neg_m.any(dim=-1) & has_elig_row
-            unb_mp = torch.where(neg_m, probs, torch.full_like(probs, -1.0)).max(dim=-1).values
-            if bool(has_unb.any()):
-                unbought_maxp[h_i].extend(float(x) for x in unb_mp[has_unb].cpu().tolist())
-            pos_has_unb = has_unb & has_any
-            if bool(pos_has_unb.any()):
-                pos_win_unbought_maxp[h_i].extend(float(x) for x in unb_mp[pos_has_unb].cpu().tolist())
-
-            # Per-window Recall@10 & NDCG@10 over uncensored queries that have >= 1 eligible bought item in [lo, hi]
-            if bool(has_any.any()):
-                k_eff = min(10, lg_h.size(1))
-                ranked_lg = torch.where(alw_h[has_any], lg_h[has_any], torch.full_like(lg_h[has_any], -torch.inf))
-                top_idx = torch.topk(ranked_lg, k=k_eff, dim=-1).indices
-                tgt_pos_rows = tgt_h[has_any]
-                hits_top = tgt_pos_rows.gather(1, top_idx).cpu().numpy().astype(np.float64)
-                n_rel = tgt_pos_rows.sum(dim=-1).cpu().numpy().astype(np.float64)
-                rec10_sum[h_i] += float((hits_top.sum(axis=1) / np.maximum(n_rel, 1.0)).sum())
-                dcg = (hits_top * dcg_disc[:k_eff][None, :]).sum(axis=1)
-                idcg = np.array([dcg_disc[: min(int(r), k_eff)].sum() for r in n_rel], dtype=np.float64)
-                ndcg10_sum[h_i] += float((dcg / np.maximum(idcg, 1e-12)).sum())
-                rank_cnt[h_i] += int(has_any.sum().item())
-
-            # Date-level any-buy inside window [lo, hi] via Noisy-OR S_h = sum softplus(z); exclude fully masked rows
-            if bool(has_elig_row.any()):
-                s_vec = torch.where(alw_h[has_elig_row], F.softplus(safe_lg[has_elig_row]), torch.zeros_like(safe_lg[has_elig_row])).sum(dim=-1)
-                max_p = torch.where(alw_h[has_elig_row], probs[has_elig_row], torch.zeros_like(probs[has_elig_row])).max(dim=-1).values
-                for y_v, s_v, mp_v in zip(
-                    has_any[has_elig_row].cpu().tolist(),
-                    s_vec.cpu().tolist(),
-                    max_p.cpu().tolist(),
-                    strict=True,
-                ):
-                    date_y_list[h_i].append(1 if y_v else 0)
-                    date_s_list[h_i].append(float(s_v))
-                    if y_v:
-                        date_maxp_pos[h_i].append(float(mp_v))
-                    else:
-                        date_maxp_neg[h_i].append(float(mp_v))
-
-    out: Dict[str, Any] = {}
-    for h_i, h_name in enumerate(ITEM_FUTURE_HORIZON_NAMES):
-        lo, hi = ITEM_FUTURE_HORIZON_BOUNDS[h_i]
-        ys = np.asarray(date_y_list[h_i], dtype=np.int32)
-        ss = np.asarray(date_s_list[h_i], dtype=np.float64)
-        unb_arr = np.asarray(unbought_maxp[h_i], dtype=np.float64)
-        pos_unb_arr = np.asarray(pos_win_unbought_maxp[h_i], dtype=np.float64)
-        out[h_name] = {
-            "window_days": [lo, hi],
-            "eligible_target_denominator": "query_day_eligible_items_only",
-            "valid_dates": int(len(ys)),
-            "window_buy_queries": int(rank_cnt[h_i]),
-            "date_any_buy_rate": float(ys.mean()) if len(ys) > 0 else None,
-            "window_recall@10": float(rec10_sum[h_i] / rank_cnt[h_i]) if rank_cnt[h_i] > 0 else None,
-            "window_ndcg@10": float(ndcg10_sum[h_i] / rank_cnt[h_i]) if rank_cnt[h_i] > 0 else None,
-            "bce_all": float(bce_sum[h_i] / max(n_items[h_i], 1)) if n_items[h_i] > 0 else None,
-            "brier_all": float(brier_sum[h_i] / max(n_items[h_i], 1)) if n_items[h_i] > 0 else None,
-            "mean_prob_bought_item": float(pos_prob_sum[h_i] / pos_cnt[h_i]) if pos_cnt[h_i] > 0 else None,
-            "mean_prob_unbought_item": float(neg_prob_sum[h_i] / neg_cnt[h_i]) if neg_cnt[h_i] > 0 else None,
-            "unbought_bce_mean": float(neg_bce_sum[h_i] / neg_cnt[h_i]) if neg_cnt[h_i] > 0 else None,
-            "unbought_valid_dates": int(len(unb_arr)),
-            "unbought_max_prob_mean": float(unb_arr.mean()) if len(unb_arr) > 0 else None,
-            "unbought_max_prob_p95": float(np.percentile(unb_arr, 95)) if len(unb_arr) > 0 else None,
-            "unbought_max_prob_max": float(unb_arr.max()) if len(unb_arr) > 0 else None,
-            "pos_window_unbought_valid_dates": int(len(pos_unb_arr)),
-            "pos_window_unbought_max_prob_mean": float(pos_unb_arr.mean()) if len(pos_unb_arr) > 0 else None,
-            "pos_window_unbought_max_prob_p95": float(np.percentile(pos_unb_arr, 95)) if len(pos_unb_arr) > 0 else None,
-            "pos_window_unbought_max_prob_max": float(pos_unb_arr.max()) if len(pos_unb_arr) > 0 else None,
-            "unbought_fp_rate@0.5": float((unb_arr >= 0.5).mean()) if len(unb_arr) > 0 else None,
-            "unbought_fp_rate@0.8": float((unb_arr >= 0.8).mean()) if len(unb_arr) > 0 else None,
-            "unbought_cfp_count@0.5": int(neg_cfp50[h_i]),
-            "unbought_cfp_count@0.8": int(neg_cfp80[h_i]),
-            "bought_item_count": int(pos_cnt[h_i]),
-            "mean_max_prob_buy_window": float(np.mean(date_maxp_pos[h_i])) if date_maxp_pos[h_i] else None,
-            "mean_max_prob_empty_window": float(np.mean(date_maxp_neg[h_i])) if date_maxp_neg[h_i] else None,
-            "window_any_buy_roc_auc": _safe_auc(ys, ss)[0] if len(ys) > 0 else None,
-        }
-    return out
+        acc.update(
+            mh_main=res["item_horizon_logits"],
+            mh_unseen=res["unseen_item_horizon_logits"],
+            allowed_bn=meta_b["allowed_bn"],
+            unseen_bn=meta_b["unseen_bn"],
+            mh_item_targets=mh_b["mh_item_targets"],
+            mh_item_valid=mh_b["mh_item_valid"],
+        )
+    return acc.finalize()

@@ -3251,3 +3251,206 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
     )
     assert s_eq["optimizer_config"]["optimizer"] == "muon"
     assert abs(s_eq["loss_config"]["item_horizon_bce_weight"] - 0.26) < 1e-6
+
+
+def test_exact_single_sort_roc_pr_auc_matches_sklearn_including_ties():
+    """Verify `_exact_roc_pr_auc_single_sort` matches sklearn to < 1e-12 across normal, tied, and all-equal arrays."""
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from recommender.experiments.v2_full.confident_metrics import _exact_roc_pr_auc_single_sort
+
+    rng = np.random.default_rng(123)
+    # 1. Continuous scores
+    y1 = (rng.random(5000) < 0.08).astype(np.uint8)
+    s1 = rng.standard_normal(5000) + 1.5 * y1
+    r_fast, p_fast = _exact_roc_pr_auc_single_sort(y1, s1)
+    assert abs(r_fast - roc_auc_score(y1, s1)) < 1e-12
+    assert abs(p_fast - average_precision_score(y1, s1)) < 1e-12
+
+    # 2. Heavy ties (quantized scores)
+    s2 = np.round(s1, 1)
+    r_fast2, p_fast2 = _exact_roc_pr_auc_single_sort(y1, s2)
+    assert abs(r_fast2 - roc_auc_score(y1, s2)) < 1e-12
+    assert abs(p_fast2 - average_precision_score(y1, s2)) < 1e-12
+
+    # 3. All identical scores (single tie group)
+    s3 = np.full(1000, -2.5, dtype=np.float64)
+    y3 = np.zeros(1000, dtype=np.uint8)
+    y3[:37] = 1
+    r_fast3, p_fast3 = _exact_roc_pr_auc_single_sort(y3, s3)
+    assert abs(r_fast3 - roc_auc_score(y3, s3)) < 1e-12
+    assert abs(p_fast3 - average_precision_score(y3, s3)) < 1e-12
+
+
+def test_muon_weight_decay_override_and_heads_adamw_partitioning():
+    """Verify `--muon-weight-decay` and `--muon-heads-adamw` route seen+unseen scoring MLPs to AdamW cleanly."""
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import build_optimizer
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes={"category": 5, "subcategory": 8, "business_line": 4, "tier": 3, "unit": 4, "country": 4},
+        num_cities=10,
+        num_regions=5,
+        num_industries=5,
+        memory_layers=2,
+        num_candidate_features=43,
+        num_customer_features=11,
+        cust_mlp_feature_indices=(0, 1, 2, 7, 8, 9, 10),
+        pure_v_query=True,
+        num_pairwise_bias_features=42,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        unseen_attn_aux_enabled=False,
+        num_item_future_horizons=4,
+        aux_60d_enabled=False,
+        d_model=32,
+        num_heads=4,
+        memory_ffn_dim=64,
+        mlp_widths=(64, 32),
+    )
+
+    opt_all, cfg_all = build_optimizer(
+        model.parameters(),
+        optimizer_name="muon",
+        model=model,
+        lr=1e-3,
+        muon_lr=4e-4,
+        weight_decay=0.01,
+        muon_weight_decay=0.1,
+        muon_heads_adamw=False,
+    )
+    opt_heads_adamw, cfg_heads_adamw = build_optimizer(
+        model.parameters(),
+        optimizer_name="muon",
+        model=model,
+        lr=1e-3,
+        muon_lr=4e-4,
+        weight_decay=0.01,
+        muon_weight_decay=0.1,
+        muon_heads_adamw=True,
+    )
+
+    assert cfg_all["muon_lr"] == pytest.approx(4e-4)
+    assert cfg_all["muon_weight_decay"] == pytest.approx(0.1)
+    assert cfg_all["weight_decay"] == pytest.approx(0.01)
+    assert cfg_all["muon_heads_adamw"] is False
+    assert cfg_heads_adamw["muon_heads_adamw"] is True
+    assert cfg_heads_adamw["muon_params"] < cfg_all["muon_params"]
+    assert cfg_heads_adamw["adamw_params"] > cfg_all["adamw_params"]
+
+    ps = opt_heads_adamw.partition_summary
+    # Seen (`mlp_blocks.*`) and unseen (`option_a_head.*`) scoring MLPs must be in AdamW, not Muon
+    assert not any(n.startswith(("mlp_blocks.", "option_a_head.")) for n in ps["muon_names"])
+    assert any(n.startswith("mlp_blocks.") for n in ps["adamw_names"])
+    assert any(n.startswith("option_a_head.mlp_blocks.") for n in ps["adamw_names"])
+    # Backbone (towers, memory Transformer, cross-attention) stays in Muon
+    assert any(n.startswith("memory_encoder.") for n in ps["muon_names"])
+    assert any(n.startswith("product_tower.") for n in ps["muon_names"])
+
+    # Verify per-group LR and weight_decay assignments
+    for g in opt_heads_adamw.param_groups:
+        if g["use_muon"]:
+            assert g["lr"] == pytest.approx(4e-4)
+            assert g["weight_decay"] == pytest.approx(0.1)
+        else:
+            assert g["lr"] == pytest.approx(1e-3)
+            assert g["weight_decay"] == pytest.approx(0.01)
+
+
+def test_single_pass_multi_horizon_eval_matches_standalone_exactly():
+    """Verify single-pass `score_combined_pos_neg_validation(..., va_pos_mh, va_neg_mh)` matches standalone MH eval."""
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_ITEM_FUTURE_HORIZONS,
+        evaluate_multi_horizon_item_validation,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        DEFAULT_NEG_DATES_MODEL_CFG,
+        _make_wave2_model,
+        score_combined_pos_neg_validation,
+    )
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    n_bn, n_tr_bn, seq_len = 8, 6, 6
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=False, seed=71)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=10, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_len, base_day=va_base, is_neg=True, seed=72)
+    for m in (va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    sh = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn, 1024), "demand_features": torch.rand(n_bn, 12), "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs}},
+    }
+    cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_layers": 1,
+        "memory_ffn_dim": 64,
+        "mlp_widths": (64, 32),
+        "seq_len": seq_len,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+        "num_cust_cycle_horizons": 0,
+    }
+    dev = torch.device("cpu")
+    mdl = _make_wave2_model(sh, cfg, training_aux=False, seed=42, dev=dev)
+
+    def _dummy_mh(n_r: int, offset: int):
+        indptr = torch.zeros((4, n_r + 1), dtype=torch.long)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n_r):
+                if (r + h + offset) % 2 == 0:
+                    lst.append((r + h) % n_tr_bn)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_r, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_r, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_r, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    va_pos_mh = _dummy_mh(10, 0)
+    va_neg_mh = _dummy_mh(10, 1)
+
+    scored = score_combined_pos_neg_validation(
+        mdl,
+        va_pos_meta=va_p,
+        va_neg_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        va_neg_cand38_mm=va_n_c38,
+        va_neg_extra5_mm=va_n_e5,
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=dev,
+        batch_size=4,
+        va_pos_mh=va_pos_mh,
+        va_neg_mh=va_neg_mh,
+    )
+    standalone = evaluate_multi_horizon_item_validation(
+        mdl,
+        va_pos_meta=va_p,
+        va_neg_meta=va_n,
+        va_pos_cand38_mm=va_p_c38,
+        va_pos_extra5_mm=va_p_e5,
+        va_neg_cand38_mm=va_n_c38,
+        va_neg_extra5_mm=va_n_e5,
+        va_pos_mh=va_pos_mh,
+        va_neg_mh=va_neg_mh,
+        prod_inputs_dev=sh["prod_inputs"],
+        dev=dev,
+        batch_size=4,
+    )
+    single_pass = scored["item_horizon_metrics"]
+    assert single_pass is not None
+    assert set(single_pass.keys()) == set(standalone.keys())
+    for h_name in standalone:
+        for k, v in standalone[h_name].items():
+            if isinstance(v, float):
+                assert single_pass[h_name][k] == pytest.approx(v, abs=1e-6)
+            else:
+                assert single_pass[h_name][k] == v
