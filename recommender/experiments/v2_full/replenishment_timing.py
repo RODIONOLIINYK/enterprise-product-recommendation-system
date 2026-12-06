@@ -55,8 +55,10 @@ from recommender.shared_data import atomic_torch_save
 from .config import (
     PREPARED_ROOT,
     RAW_ITEMS_PATH,
+    SEQ_QTY_CAP_CANONICAL,
     TEST_START_V2,
     TRAIN_CUTOFF_V2,
+    VOLUME_UNITS_VERSION,
     load_v2_development_purchases,
 )
 from .extra_features import (
@@ -472,17 +474,61 @@ def compute_train_only_replenishment_priors(
     }
 
 
-VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v1"
+_ERP_ALREADY_LITERS_KG_UNITS = frozenset({"Л", "КГ"})
+_ERP_TON_UNITS = frozenset({"Т"})
+_ERP_MILLI_UNITS = frozenset({"МЛ", "Г"})
+_ERP_LIQUID_MASS_UNITS = _ERP_ALREADY_LITERS_KG_UNITS | _ERP_TON_UNITS | _ERP_MILLI_UNITS
+_ERP_PIECE_PACK_UNITS = frozenset({"ШТ", "ТУБА", "БУТ", "УПАК", "ПАЧКА", "ПАК", "МЕШОК"})
 
 
 def _build_catalogue_pack_vol_map(catalogue: pd.DataFrame) -> Dict[str, float]:
-    """Map every `product_id` in `catalogue` to canonical pack size in liters/kg (fallback `1.0` if unitless)."""
+    """Map every `product_id` in `catalogue` to its ERP quantity → canonical liters/kg multiplier.
+
+    ERP unit-aware rules (verified on real `cleaned_development.csv` / `items.csv`):
+      - `unit` in `{'Л', 'КГ'}` (99.1% of orders): raw ERP `quantity` is ALREADY in liters/kg → multiplier `1.0`
+        (never square `209L * 209L = 43,681`!).
+      - `unit == 'Т'` (metric tons): multiplier `1000.0` (tons → kg).
+      - `unit` in `{'МЛ', 'Г'}`: multiplier `0.001` (mL/g → L/kg).
+      - Piece units (`'ШТ'`, `'ТУБА'`, `'БУТ'`, `'УПАК'`, `'ПАЧКА'`, `'ПАК'`, `'МЕШОК'`): multiply by
+        `parse_pack_size_liters_kg(product_name)` ONLY when the SKU shares a `base_name` with liquid/mass
+        SKUs (e.g. a 4L promo bundle or 0.75L can billed in `ШТ`); pure piece items (filters, pumps,
+        cutting inserts) keep multiplier `1.0` so part numbers like `GF25L-2` never corrupt counts.
+      - Synthetic unitless DataFrames without a `unit` column fall back to `parse_pack_size_liters_kg`.
+    """
     pid_vol: Dict[str, float] = {}
-    if "product_id" in catalogue.columns and "product_name" in catalogue.columns:
+    if "product_id" not in catalogue.columns or "product_name" not in catalogue.columns:
+        return pid_vol
+
+    has_unit = "unit" in catalogue.columns
+    if not has_unit:
         for pid, pname in zip(catalogue["product_id"], catalogue["product_name"], strict=True):
             p_str = str(pid).strip()
             vol = None if pd.isna(pname) else parse_pack_size_liters_kg(str(pname))
             pid_vol[p_str] = float(vol) if (vol is not None and math.isfinite(vol) and vol > 0.0) else 1.0
+        return pid_vol
+
+    u_series = catalogue["unit"].fillna("").astype(str).str.strip().str.upper()
+    has_bn = "base_name" in catalogue.columns
+    bn_series = catalogue["base_name"].fillna("").astype(str).str.strip() if has_bn else pd.Series("", index=catalogue.index)
+    liquid_mass_bns = (
+        {b for b in bn_series.loc[u_series.isin(_ERP_LIQUID_MASS_UNITS)] if b}
+        if has_bn
+        else set()
+    )
+    for pid, pname, u, bn in zip(catalogue["product_id"], catalogue["product_name"], u_series, bn_series, strict=True):
+        p_str = str(pid).strip()
+        if u in _ERP_ALREADY_LITERS_KG_UNITS:
+            mult = 1.0
+        elif u in _ERP_TON_UNITS:
+            mult = 1000.0
+        elif u in _ERP_MILLI_UNITS:
+            mult = 0.001
+        elif u in _ERP_PIECE_PACK_UNITS and (not has_bn or (bn and bn in liquid_mass_bns)):
+            vol = None if pd.isna(pname) else parse_pack_size_liters_kg(str(pname))
+            mult = float(vol) if (vol is not None and math.isfinite(vol) and vol > 0.0) else 1.0
+        else:
+            mult = 1.0
+        pid_vol[p_str] = mult
     return pid_vol
 
 
@@ -778,6 +824,7 @@ def build_or_load_positive_timing_cache(
     identity = json_digest(
         {
             "version": REPLENISHMENT_TIMING_CACHE_VERSION,
+            "volume_units": VOLUME_UNITS_VERSION,
             "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
             "test_start": str(pd.Timestamp(test_start).normalize()),
             "num_base_names": int(shared_meta["universe"]["num_base_names"]),
@@ -1537,6 +1584,7 @@ def build_or_load_repeat_rich_cache(
     identity = json_digest(
         {
             "version": REPEAT_RICH_CACHE_VERSION,
+            "volume_units": VOLUME_UNITS_VERSION,
             "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
             "test_start": str(pd.Timestamp(test_start).normalize()),
             "num_base_names": int(shared_meta["universe"]["num_base_names"]),

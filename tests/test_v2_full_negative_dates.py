@@ -5194,12 +5194,42 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
         assert opt_arm in tier1_block
     assert tier2_block.count("*TIER2_ESMM_BASE_ARGS") + tier2_block.count("*TIER2_ESMM_STD_ARGS") >= 3
 
-    # 8. Canonical liters/kg volume normalization: 1x208L barrel (208.0) vs 10x1L bottle (10.0), non-mutating
+    # 8. ERP unit-aware canonical liters/kg volume normalization + aligned log1p(2000) sequence cap
+    from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_sequences
     from recommender.experiments.v2_full.replenishment_timing import (
+        SEQ_QTY_CAP_CANONICAL,
         VOLUME_UNITS_VERSION,
         convert_purchases_to_canonical_volume,
     )
 
+    assert VOLUME_UNITS_VERSION == "canonical_liters_kg_v2"
+    assert SEQ_QTY_CAP_CANONICAL == pytest.approx(2000.0)
+
+    # 8a. Real ERP catalogue with explicit `unit` column: NEVER square Л/КГ, convert Т->kg, protect ШТ filters,
+    #     convert ШТ promo bundle sharing a liquid base_name
+    cat_erp = pd.DataFrame(
+        [
+            {"product_id": "p_drum_l", "product_name": "Oil 15W-40, 209л", "unit": "Л", "base_name": "Oil 15W-40"},
+            {"product_id": "p_promo_sht", "product_name": "Промонабор Oil 15W-40, 4л + Фильтр", "unit": "ШТ", "base_name": "Oil 15W-40"},
+            {"product_id": "p_grease_kg", "product_name": "Grease S3, 180кг", "unit": "КГ", "base_name": "Grease S3"},
+            {"product_id": "p_ton", "product_name": "Reagent BC-464", "unit": "Т", "base_name": "Reagent BC-464"},
+            {"product_id": "p_filter_sht", "product_name": "Фильтроэлемент VF 095.043.400GF25L-2", "unit": "ШТ", "base_name": "Filter VF"},
+        ]
+    )
+    raw_erp = pd.DataFrame(
+        [
+            {"customer_id": "C1", "product_id": "p_drum_l", "quantity": 209.0},
+            {"customer_id": "C1", "product_id": "p_promo_sht", "quantity": 2.0},
+            {"customer_id": "C1", "product_id": "p_grease_kg", "quantity": 360.0},
+            {"customer_id": "C1", "product_id": "p_ton", "quantity": 0.054},
+            {"customer_id": "C1", "product_id": "p_filter_sht", "quantity": 22.0},
+        ]
+    )
+    canon_erp = convert_purchases_to_canonical_volume(raw_erp, cat_erp, {})
+    assert list(canon_erp["quantity"]) == pytest.approx([209.0, 8.0, 360.0, 54.0, 22.0])
+    assert list(raw_erp["quantity"]) == pytest.approx([209.0, 2.0, 360.0, 0.054, 22.0])
+
+    # 8b. Unitless synthetic catalogue fallback still parses pack size cleanly
     cat_vol = pd.DataFrame(
         [
             {"product_id": "p_drum", "product_name": "Oil 5W-30 208L"},
@@ -5217,10 +5247,35 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
         ]
     )
     canon_df = convert_purchases_to_canonical_volume(raw_df, cat_vol, uni_vol)
-    assert VOLUME_UNITS_VERSION == "canonical_liters_kg_v1"
     assert list(canon_df["quantity"]) == pytest.approx([208.0, 10.0])
     # Raw input DataFrame must remain untouched
     assert list(raw_df["quantity"]) == pytest.approx([1.0, 10.0])
+
+    # 8c. Sequence quantity encoding with SEQ_QTY_CAP_CANONICAL=2000 separates 60L, 209L, and 1000L cleanly
+    seq_df = pd.DataFrame(
+        [
+            {"customer_id": "C1", "purchase_date": pd.Timestamp("2025-01-02"), "product_id": "p_drum", "quantity": 60.0},
+            {"customer_id": "C1", "purchase_date": pd.Timestamp("2025-01-05"), "product_id": "p_drum", "quantity": 209.0},
+            {"customer_id": "C1", "purchase_date": pd.Timestamp("2025-01-10"), "product_id": "p_drum", "quantity": 1000.0},
+        ]
+    )
+    rep_df = pd.DataFrame(
+        [{"product_id": "p_drum", "base_name": "oil", "product_category": "C", "product_subcategory": "S", "business_line": "L"}]
+    )
+    seq_out = build_base_name_sequences(
+        seq_df,
+        ["C1"],
+        [20],
+        uni_vol,
+        rep_df,
+        {"C": 1},
+        {"S": 1},
+        {"L": 1},
+        seq_len=4,
+        quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
+    )["sequence"][0, :3, 0].numpy()
+    assert seq_out[0] < seq_out[1] < seq_out[2] < 1.0
+    assert float(seq_out[1]) == pytest.approx(math.log1p(209.0) / math.log1p(2000.0), abs=1e-5)
 
 
 def test_neon_audit_regression_guards() -> None:

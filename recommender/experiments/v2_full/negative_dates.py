@@ -106,6 +106,7 @@ from .replenishment_timing import (
     compute_train_only_replenishment_priors,
     validate_development_events,
     REPLENISHMENT_TIMING_CACHE_VERSION,
+    SEQ_QTY_CAP_CANONICAL,
     VOLUME_UNITS_VERSION,
     convert_purchases_to_canonical_volume,
     fallback_cust_extra_3_from_inputs,
@@ -1508,6 +1509,7 @@ def build_or_load_negative_date_cache(
             vocabs["category_vocab"],
             vocabs["subcategory_vocab"],
             vocabs["business_line_vocab"],
+            quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
             frozen_v5_replay=False,
             test_start=test_start,
         )

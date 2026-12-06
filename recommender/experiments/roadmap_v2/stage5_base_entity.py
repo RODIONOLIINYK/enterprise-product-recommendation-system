@@ -316,6 +316,7 @@ def build_base_name_sequences(
     seq_len: int = 32,
     *,
     quantity_reference_length: Optional[int] = None,
+    quantity_log_cap: float = 60.0,
     allow_heldout_test: bool = False,
     frozen_v5_replay: bool = False,
     test_start: pd.Timestamp = TEST_START,
@@ -381,7 +382,7 @@ def build_base_name_sequences(
     seq_line_ids = np.zeros((n_rows, seq_len), dtype=np.int64)
     seq_dates = np.zeros((n_rows, seq_len), dtype=np.float32)
 
-    log60 = math.log1p(60.0)
+    log_qty_cap = math.log1p(max(1.0, float(quantity_log_cap)))
     log50 = math.log1p(50.0)
     for row, (cid_raw, pred_day) in enumerate(zip(customer_ids, prediction_days)):
         cid = str(cid_raw).strip()
@@ -441,7 +442,7 @@ def build_base_name_sequences(
 
                 age_rel_last = max(0, last_day - d_i)
                 angle = 2.0 * math.pi * (m_i - 1) / 12.0
-                sequence[row, slot, 0] = min(1.0, math.log1p(q_v) / log60)
+                sequence[row, slot, 0] = min(1.0, math.log1p(max(0.0, q_v)) / log_qty_cap)
                 sequence[row, slot, 1] = float(age_rel_last) / (float(age_rel_last) + 90.0)
                 sequence[row, slot, 2] = min(1.0, float(gap_days) / 365.0)
                 sequence[row, slot, 3] = math.sin(angle)

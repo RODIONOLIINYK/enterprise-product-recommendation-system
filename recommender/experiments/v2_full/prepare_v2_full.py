@@ -82,11 +82,13 @@ from .config import (
     RAW_ITEMS_PATH,
     RAW_ROOT,
     RAW_WORKBOOK_PATH,
+    SEQ_QTY_CAP_CANONICAL,
     TEST_START_V2,
     TRAIN_CUTOFF_V2,
+    VOLUME_UNITS_VERSION,
 )
 
-VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v1"
+# VOLUME_UNITS_VERSION & SEQ_QTY_CAP_CANONICAL imported from .config (single source of truth)
 
 
 PRODUCT_ATTR_FIELDS: Tuple[str, ...] = (
@@ -511,6 +513,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
                 vocabs["category_vocab"],
                 vocabs["subcategory_vocab"],
                 vocabs["business_line_vocab"],
+                quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
                 frozen_v5_replay=False,
                 test_start=TEST_START_V2,
             )

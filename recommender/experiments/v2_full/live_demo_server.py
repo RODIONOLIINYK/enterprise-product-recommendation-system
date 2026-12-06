@@ -1423,7 +1423,7 @@ class LiveTestInferenceEngine:
             stop = int(h_days.searchsorted(query_day, side="left"))
             if stop > 0:
                 start_keep = max(0, stop - seq_len)
-                log60 = math.log1p(60.0)
+                log_qty_cap = math.log1p(2000.0 if self.meta.get("volume_units") == "canonical_liters_kg_v2" else 60.0)
                 log50 = math.log1p(50.0)
                 bn_cnt: Dict[int, int] = {}
                 bn_vol: Dict[int, float] = {}
@@ -1446,7 +1446,7 @@ class LiveTestInferenceEngine:
                         seq_bn_ids[0, slot] = (b_i + 1) if 0 <= b_i < self.n_bn else 0
                         seq_dates[0, slot] = float(d_i) / DAYS_PER_YEAR
                         age_rel = max(0, last_day - d_i)
-                        sequence[0, slot, 0] = min(1.0, math.log1p(q_v) / log60)
+                        sequence[0, slot, 0] = min(1.0, math.log1p(q_v) / log_qty_cap)
                         sequence[0, slot, 1] = float(age_rel) / (float(age_rel) + 90.0)
                         sequence[0, slot, 2] = min(1.0, float(gap) / 365.0)
                         sequence[0, slot, 5] = min(1.0, math.log1p(prev_c) / log50)

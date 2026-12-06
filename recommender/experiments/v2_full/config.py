@@ -49,6 +49,10 @@ STAGE2_WEIGHT_DECAY = 1e-2
 STAGE2_ETA_MIN = 1e-5
 STAGE2_GRAD_CLIP_NORM = 1.0
 
+# Canonical ERP liters/kg unit-aware volume conversion + aligned sequence quantity log1p cap (p99.5=1,884 L/kg on train)
+VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v2"
+SEQ_QTY_CAP_CANONICAL: float = 2000.0
+
 
 def load_v2_development_purchases(*, before=TEST_START_V2):
     # Existing local datasets and Colab bundles use the original CSV filename.

@@ -72,6 +72,7 @@ from .provenance import input_digest
 from .replenishment_timing import (
     MAX_ROBUST_GAP_STD_DAYS,
     MIN_ROBUST_GAP_STD_DAYS,
+    VOLUME_UNITS_VERSION,
     _ExpandingPriors,
     _build_pid_to_bn_and_pack_vol,
     _category_by_bn,
@@ -924,6 +925,7 @@ def build_or_load_span_replenishment_cache(
     identity = json_digest(
         {
             "version": SPAN_REPLENISHMENT_CACHE_VERSION,
+            "volume_units": VOLUME_UNITS_VERSION,
             "formula": "ewma_fw_lognormal_loglapse_v5",
             "ewma_gap_gamma": EWMA_GAP_GAMMA,
             "ewma_vol_gamma": EWMA_VOL_GAMMA,
@@ -992,6 +994,7 @@ def build_or_load_span_replenishment_cache(
 
     manifest = {
         "version": SPAN_REPLENISHMENT_CACHE_VERSION,
+        "volume_units": VOLUME_UNITS_VERSION,
         "formula": "ewma_fw_lognormal_loglapse_v5",
         "identity": identity,
         "split_names": split_names,

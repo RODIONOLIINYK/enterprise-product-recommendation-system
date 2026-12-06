@@ -85,7 +85,7 @@ from .extra_features import (
     _build_customer_region_industry_maps,
     _split_identity_digest,
 )
-from .prepare_v2_full import VOLUME_UNITS_VERSION, load_prepared_metadata
+from .prepare_v2_full import SEQ_QTY_CAP_CANONICAL, VOLUME_UNITS_VERSION, load_prepared_metadata
 from .provenance import input_digest
 
 SYNTHETIC_UNSEEN_VERSION: int = 3
@@ -533,7 +533,7 @@ def _rebuild_sequence_from_events(
     if stop == 0:
         return sequence, attn_mask, seq_bn_ids, seq_dates
 
-    log60 = math.log1p(60.0)
+    log_qty_cap = math.log1p(SEQ_QTY_CAP_CANONICAL)
     log50 = math.log1p(50.0)
     origin = PURCHASE_DATE_ORIGIN
     start_keep = max(0, stop - seq_len)
@@ -560,7 +560,7 @@ def _rebuild_sequence_from_events(
             seq_bn_ids[slot] = b_id
             seq_dates[slot] = float(d_i) / 365.25
             age_rel_last = max(0, last_day - d_i)
-            sequence[slot, 0] = min(1.0, math.log1p(q_v) / log60)
+            sequence[slot, 0] = min(1.0, math.log1p(max(0.0, q_v)) / log_qty_cap)
             sequence[slot, 1] = float(age_rel_last) / (float(age_rel_last) + 90.0)
             sequence[slot, 2] = min(1.0, float(gap_days) / 365.0)
             # cols 3:5 (month_sin/cos) stay 0.0 matching prepare_v2_full.py

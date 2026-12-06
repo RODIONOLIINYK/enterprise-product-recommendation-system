@@ -61,6 +61,7 @@ from .replenishment_timing import (
     NUM_CAND_44_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
     NUM_CUST_14_TIMING_FEATURES,
+    SEQ_QTY_CAP_CANONICAL,
     _build_pid_to_bn_and_pack_vol,
     _customer_timing,
     _item_timing,
@@ -800,7 +801,7 @@ class V2FullLiveDemoEngine:
             if stop > 0:
                 prior = evs[:stop]
                 start_keep = max(0, stop - seq_len)
-                log60 = math.log1p(60.0)
+                log_qty_cap = math.log1p(SEQ_QTY_CAP_CANONICAL)
                 log50 = math.log1p(50.0)
                 bn_cnt: Dict[int, int] = {}
                 bn_vol: Dict[int, float] = {}
@@ -820,7 +821,7 @@ class V2FullLiveDemoEngine:
                         seq_bn_ids[0, slot] = b_i + 1
                         seq_dates[0, slot] = float(d_i) / 365.25
                         age_rel = max(0, last_day - d_i)
-                        sequence[0, slot, 0] = min(1.0, math.log1p(q_v) / log60)
+                        sequence[0, slot, 0] = min(1.0, math.log1p(max(0.0, q_v)) / log_qty_cap)
                         sequence[0, slot, 1] = float(age_rel) / (float(age_rel) + 90.0)
                         sequence[0, slot, 2] = min(1.0, float(gap) / 365.0)
                         sequence[0, slot, 5] = min(1.0, math.log1p(prev_c) / log50)

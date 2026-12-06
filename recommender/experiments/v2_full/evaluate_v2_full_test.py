@@ -1003,7 +1003,7 @@ def run_v2_full_heldout_test(*, allow_heldout_test: bool = False) -> Dict[str, A
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     print(f"[v2-test] Building strictly causal (< query_day) sequences for {n_test:,} Test baskets...", flush=True)
-    from .replenishment_timing import convert_purchases_to_canonical_volume
+    from .replenishment_timing import SEQ_QTY_CAP_CANONICAL, convert_purchases_to_canonical_volume
 
     canon_all_purchases = convert_purchases_to_canonical_volume(all_purchases, catalogue, universe)
     sequences = build_base_name_sequences(
@@ -1015,6 +1015,7 @@ def run_v2_full_heldout_test(*, allow_heldout_test: bool = False) -> Dict[str, A
         vocabs["category_vocab"],
         vocabs["subcategory_vocab"],
         vocabs["business_line_vocab"],
+        quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
         allow_heldout_test=True,
         frozen_v5_replay=False,
         test_start=TEST_START_V2,

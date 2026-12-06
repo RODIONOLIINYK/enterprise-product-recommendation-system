@@ -559,10 +559,16 @@ def ensure_v2_sequences_for_length(
         hashes = pd.util.hash_pandas_object(frame, index=False).to_numpy()
         return hashlib.sha256(hashes.tobytes()).hexdigest()
 
-    from .replenishment_timing import convert_purchases_to_canonical_volume
+    from .replenishment_timing import (
+        SEQ_QTY_CAP_CANONICAL,
+        VOLUME_UNITS_VERSION,
+        convert_purchases_to_canonical_volume,
+    )
 
     canon_dev_purchases = convert_purchases_to_canonical_volume(dev_purchases, catalogue, universe)
     expected_ident.update(
+        volume_units=VOLUME_UNITS_VERSION,
+        quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
         purchases=frame_digest(canon_dev_purchases[["customer_id", "product_id", "purchase_date", "quantity"]]),
         representatives=frame_digest(representatives[
             ["product_id", "base_name", "product_category", "product_subcategory", "business_line"]
@@ -602,6 +608,7 @@ def ensure_v2_sequences_for_length(
             vocabs["business_line_vocab"],
             seq_len=seq_len,
             quantity_reference_length=32,
+            quantity_log_cap=SEQ_QTY_CAP_CANONICAL,
             frozen_v5_replay=False,
             test_start=test_start,
         )
