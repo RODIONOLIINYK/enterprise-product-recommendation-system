@@ -117,6 +117,13 @@ class PerSpanFiLM(nn.Module):
         self.beta = nn.Parameter(torch.zeros((self.num_spans, self.dim), dtype=torch.float32))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Restore active AMP dtype (e.g. bf16) after LayerNorm's FP32 promotion so 5-span FiLM/GELU/readout
+        # stay in bf16 (~2x less activation VRAM/HBM on L4 & TPU without losing LayerNorm stability).
+        dev_type = x.device.type
+        if dev_type in ("cuda", "xla") and torch.is_autocast_enabled(dev_type):
+            ac_dtype = torch.get_autocast_dtype(dev_type)
+            if x.dtype != ac_dtype:
+                x = x.to(dtype=ac_dtype)
         if x.ndim == 3:
             g = self.gamma.to(dtype=x.dtype).unsqueeze(0)
             b = self.beta.to(dtype=x.dtype).unsqueeze(0)
@@ -238,9 +245,19 @@ def _run_span_mlp(
 
 
 def _autocast_disabled_ctx(device: torch.device):
-    """Return a context manager disabling AMP autocast safely across CUDA, CPU, MPS, and XLA."""
-    if device.type in ("cuda", "cpu", "xla"):
+    """Return a context manager disabling AMP autocast safely across CUDA, CPU, MPS, XLA, and TPU."""
+    if device.type in ("cuda", "cpu"):
         return torch.amp.autocast(device_type=device.type, enabled=False)
+    if device.type in ("xla", "tpu"):
+        try:
+            return torch.amp.autocast(device_type="xla", enabled=False)
+        except Exception:
+            try:
+                import torch_xla.amp as xla_amp  # type: ignore
+
+                return xla_amp.autocast(device, enabled=False)
+            except Exception:
+                return torch.amp.autocast(device_type="cpu", enabled=False)
     return torch.amp.autocast(device_type="cpu", enabled=False)
 
 
@@ -404,22 +421,24 @@ class OptionAUnseenHead(nn.Module):
         static_rel_feats=None,
         return_hidden: bool = False,
     ):
-        parts = [v_exp, h_att, v_exp * h_att, unseen_tab]
+        target_dtype = h_att.dtype
+        v_in = v_exp.to(dtype=target_dtype)
+        parts = [v_in, h_att, v_in * h_att, unseen_tab.to(dtype=target_dtype)]
         if self.num_cust_mlp_features > 0:
             if cust_mlp_feats is None:
                 raise ValueError("cust_mlp_feats is required when num_cust_mlp_features > 0.")
-            parts.append(cust_mlp_feats)
+            parts.append(cust_mlp_feats.to(dtype=target_dtype))
         if self.static_extra_features > 0:
             if static_rel_feats is None:
                 parts.append(
                     torch.zeros(
                         (v_exp.size(0), v_exp.size(1), self.static_extra_features),
-                        dtype=v_exp.dtype,
+                        dtype=target_dtype,
                         device=v_exp.device,
                     )
                 )
             else:
-                parts.append(static_rel_feats.to(dtype=v_exp.dtype))
+                parts.append(static_rel_feats.to(dtype=target_dtype))
         static_in = torch.cat(parts, dim=-1)
 
         if self.span_one_hot_enabled:
@@ -429,7 +448,7 @@ class OptionAUnseenHead(nn.Module):
                 # then fans out via PerSpanFiLM(5) before GELU in Block 0 AND parallel Blocks 1..N!
                 b0 = self.mlp_blocks[0]
                 h0 = b0[1](b0[0](static_in))  # (B, C, w0)
-                h = self.span_films[0](h0.unsqueeze(2).expand(-1, -1, self.num_spans, -1))  # (B, C, 5, w0)
+                h = self.span_films[0](h0.unsqueeze(2))  # (B, C, 5, w0) via clean broadcasting
                 for sub in list(b0)[2:]:
                     h = sub(h)
                 for blk_i, block in enumerate(list(self.mlp_blocks)[1:], start=1):
@@ -864,6 +883,7 @@ class TopKCloneCopurchaseReranker(nn.Module):
         partner_ctx: Optional[Dict[str, torch.Tensor]] = None,
         return_anchor_ctx: bool = False,
         anchor_k: int = TOP32_PRM_PARTNER_K,
+        v_shared: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
         b_size, c_slate, n_spans = z0.shape
         k_eff = min(self.k_top, c_slate)
@@ -881,13 +901,18 @@ class TopKCloneCopurchaseReranker(nn.Module):
         top_valid = torch.gather(p_mask_bsc.reshape(bs, c_slate), 1, idx_bsk)  # (BS, K) bool
         top_z0 = torch.where(top_valid, top_z0, torch.zeros_like(top_z0))
 
-        v_bscd = v_exp.unsqueeze(1).expand(-1, n_spans, -1, -1).reshape(bs, c_slate, self.d_model)
-        top_v = torch.gather(v_bscd, 1, idx_bsk.unsqueeze(-1).expand(-1, -1, self.d_model))  # (BS, K, d_model)
-        h_bsch = hidden_s.permute(0, 2, 1, 3).reshape(bs, c_slate, self.d_hidden)
-        top_h = torch.gather(h_bsch, 1, idx_bsk.unsqueeze(-1).expand(-1, -1, self.d_hidden))  # (BS, K, d_hidden)
+        # Zero-copy gathers directly from shared `v_bn` (C, D) and `hidden_s` (B, C, S, H) — avoids
+        # materializing multi-GB contiguous (B*S, C, D/H) copies on L4/TPU!
+        if v_shared is not None:
+            top_v = F.embedding(idx_bsk, v_shared)  # (BS, K, d_model)
+        else:
+            v_g_idx = top_idx_bsk.reshape(b_size, n_spans * k_eff, 1).expand(-1, -1, self.d_model)
+            top_v = torch.gather(v_exp, 1, v_g_idx).reshape(bs, k_eff, self.d_model)
+        h_g_idx = top_idx_bsk.transpose(1, 2).unsqueeze(-1).expand(-1, -1, -1, self.d_hidden)  # (B, K, S, H)
+        top_h = torch.gather(hidden_s, 1, h_g_idx).transpose(1, 2).reshape(bs, k_eff, self.d_hidden)  # (BS, K, H)
 
         x = self.in_proj(
-            torch.cat([top_v, top_h, top_z0.unsqueeze(-1).to(dtype=top_v.dtype)], dim=-1)
+            torch.cat([top_v, top_h.to(dtype=top_v.dtype), top_z0.unsqueeze(-1).to(dtype=top_v.dtype)], dim=-1)
         )  # (BS, K, d_prm)
         v_unit = F.normalize(top_v.float(), p=2, dim=-1)
         cos_mat = torch.bmm(v_unit, v_unit.transpose(1, 2))  # (BS, K, K) float32
@@ -901,10 +926,13 @@ class TopKCloneCopurchaseReranker(nn.Module):
         k_cl = self.clone_k(top_v).view(bs, k_eff, self.num_heads, self.head_dim).transpose(1, 2)
         v_cl = self.clone_v(x).view(bs, k_eff, self.num_heads, self.head_dim).transpose(1, 2)
 
+        # Bound partner priority via sigmoid(top_z0) in [0, 1] (matching Step 2) so Option A's -6.0 bias init
+        # does not starve Step 1 clone attention and high-logit Main items cannot overpower cosine similarity.
+        top_p0 = torch.sigmoid(top_z0)
         logits_cl = (
             torch.matmul(q_cl, k_cl.transpose(-1, -2)).float() * inv_sqrt_dh
             + self.clone_beta_cos.float().view(1, self.num_heads, 1, 1) * cos_mat.unsqueeze(1)
-            + self.clone_gamma_z.float().view(1, self.num_heads, 1, 1) * top_z0[:, None, None, :]
+            + self.clone_gamma_z.float().view(1, self.num_heads, 1, 1) * top_p0[:, None, None, :]
         )
         invalid_cl = (~top_valid[:, None, None, :]) | eye_k
         logits_cl = logits_cl.masked_fill(invalid_cl, neg_inf)
@@ -1837,12 +1865,14 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         item_horizon_logits = None
         seen_partner_ctx: Optional[Dict[str, torch.Tensor]] = None
         if not skip_main_head:
-            main_parts = [z_cand, h_att, z_cand * h_att, candidate_features]
+            m_dtype = h_att.dtype
+            z_cand_in = z_cand.to(dtype=m_dtype)
+            main_parts = [z_cand_in, h_att, z_cand_in * h_att, candidate_features.to(dtype=m_dtype)]
             if cust_mlp is not None:
-                main_parts.append(cust_mlp)
+                main_parts.append(cust_mlp.to(dtype=m_dtype))
             if self.span_replenishment_enabled and self.main_static_rel_dim > 0:
                 s_main = (z_cand.float() * h_att.float()).sum(dim=-1) / math.sqrt(float(self.d_model))
-                main_neural_2 = _compute_pool_z_and_gap_max(s_main, seen_active).to(dtype=z_cand.dtype)
+                main_neural_2 = _compute_pool_z_and_gap_max(s_main, seen_active).to(dtype=m_dtype)
                 if candidate_features.size(-1) >= 44:
                     l10 = torch.where(
                         seen_active,
@@ -1861,9 +1891,9 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                         (l10 / l10_sum.clamp_min(1e-6)).clamp(0.0, 1.0),
                         torch.zeros_like(l10),
                     )
-                    main_l10_2 = torch.stack([l10_vs_max, l10_share], dim=-1).to(dtype=z_cand.dtype)
+                    main_l10_2 = torch.stack([l10_vs_max, l10_share], dim=-1).to(dtype=m_dtype)
                 else:
-                    main_l10_2 = torch.zeros((b_size, c_slate, 2), dtype=z_cand.dtype, device=z_cand.device)
+                    main_l10_2 = torch.zeros((b_size, c_slate, 2), dtype=m_dtype, device=z_cand.device)
                 main_parts.append(main_neural_2)
                 main_parts.append(main_l10_2)
             static_main = torch.cat(main_parts, dim=-1)
@@ -1924,6 +1954,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                     z0=all_main_s,
                     pool_mask=seen_active,
                     return_anchor_ctx=(self.unseen_prm_reranker is not None),
+                    v_shared=v_bn,
                 )
 
             logits = all_main_s[..., 0]
@@ -1974,6 +2005,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                     z0=all_unseen_s,
                     pool_mask=unseen_active,
                     partner_ctx=eff_partner_ctx,
+                    v_shared=v_bn,
                 )
                 unseen_logits = all_unseen_s[..., 0]
                 unseen_item_horizon_logits = all_unseen_s[..., 1:] if all_unseen_s.size(-1) > 1 else None
@@ -2024,7 +2056,12 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             # (from L_gate and L_joint) flow ONLY into `esmm_order_head` and NEVER distort Main,
             # Option A, or the shared backbone!
             if logits is not None:
-                logits = combine_esmm_logits(ord_1d, logits.detach())
+                main_joint_1d = combine_esmm_logits(ord_1d, logits.detach())
+                logits = (
+                    torch.where(has_seen[:, None], main_joint_1d, logits.detach().float())
+                    if self.option_a_head is None
+                    else main_joint_1d
+                )
                 if candidate_mask is not None:
                     logits = logits.masked_fill(~candidate_mask, -torch.inf)
             if item_horizon_logits is not None and ord_h is not None:

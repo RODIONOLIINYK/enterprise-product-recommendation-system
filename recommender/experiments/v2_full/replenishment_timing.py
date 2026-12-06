@@ -475,22 +475,26 @@ def compute_train_only_replenishment_priors(
 VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v1"
 
 
-def _build_pid_to_bn_and_pack_vol(
-    catalogue: pd.DataFrame,
-    universe: Mapping[str, Any],
-) -> Dict[str, Tuple[int, float]]:
-    """Map every `product_id` to `(bn_idx, canonical_pack_volume_liters_kg)` (fallback `1.0` if unitless)."""
-    by_bn = universe["bn_to_idx"]
-    all_pid_to_bn = universe["all_pid_to_bn"]
-    pid_to_bn_idx = {str(p).strip(): int(by_bn[b]) for p, b in all_pid_to_bn.items() if b in by_bn}
-
+def _build_catalogue_pack_vol_map(catalogue: pd.DataFrame) -> Dict[str, float]:
+    """Map every `product_id` in `catalogue` to canonical pack size in liters/kg (fallback `1.0` if unitless)."""
     pid_vol: Dict[str, float] = {}
     if "product_id" in catalogue.columns and "product_name" in catalogue.columns:
         for pid, pname in zip(catalogue["product_id"], catalogue["product_name"], strict=True):
             p_str = str(pid).strip()
             vol = None if pd.isna(pname) else parse_pack_size_liters_kg(str(pname))
             pid_vol[p_str] = float(vol) if (vol is not None and math.isfinite(vol) and vol > 0.0) else 1.0
+    return pid_vol
 
+
+def _build_pid_to_bn_and_pack_vol(
+    catalogue: pd.DataFrame,
+    universe: Mapping[str, Any],
+) -> Dict[str, Tuple[int, float]]:
+    """Map every modeled `product_id` to `(bn_idx, canonical_pack_volume_liters_kg)` (fallback `1.0` if unitless)."""
+    by_bn = universe["bn_to_idx"]
+    all_pid_to_bn = universe["all_pid_to_bn"]
+    pid_to_bn_idx = {str(p).strip(): int(by_bn[b]) for p, b in all_pid_to_bn.items() if b in by_bn}
+    pid_vol = _build_catalogue_pack_vol_map(catalogue)
     return {pid: (bn_i, pid_vol.get(pid, 1.0)) for pid, bn_i in pid_to_bn_idx.items()}
 
 
@@ -501,13 +505,14 @@ def convert_purchases_to_canonical_volume(
 ) -> pd.DataFrame:
     """Return a copy of `purchases` with `quantity` normalized to canonical liters/kg (`qty * pack_vol`).
 
-    Uses the exact same `_build_pid_to_bn_and_pack_vol` pack-size parser as `replenishment_timing.py`
-    and `span_replenishment.py`. Never mutates `purchases` in place so raw piece counts on disk stay intact.
+    Uses the full `catalogue` pack-size parser (covering both modeled and post-cutoff SKUs) consistent with
+    `replenishment_timing.py` and `span_replenishment.py`. Never mutates `purchases` in place.
     """
-    pid_map = _build_pid_to_bn_and_pack_vol(catalogue, universe)
+    del universe  # full catalogue covers all modeled + post-cutoff SKUs cleanly
+    pid_vol = _build_catalogue_pack_vol_map(catalogue)
     out = purchases.copy()
     pids = out["product_id"].astype(str).str.strip()
-    pack_vol = pids.map(lambda p: pid_map[p][1] if p in pid_map else 1.0).to_numpy(dtype=np.float64)
+    pack_vol = pids.map(lambda p: pid_vol.get(p, 1.0)).to_numpy(dtype=np.float64)
     qty = pd.to_numeric(out["quantity"], errors="coerce").fillna(1.0).clip(lower=0.0).to_numpy(dtype=np.float64)
     out["quantity"] = qty * pack_vol
     return out
@@ -559,7 +564,7 @@ def compute_replenishment_timing_arrays(
     df["customer_id"] = df["customer_id"].astype(str).str.strip()
     df["product_id"] = df["product_id"].astype(str).str.strip()
     df["day"] = (df["purchase_date"] - PURCHASE_DATE_ORIGIN).dt.days.astype(np.int64)
-    df["qty"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0.0).clip(lower=0.0)
+    df["qty"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(1.0).clip(lower=0.0)
 
     # Collapse customer-level order days (all paid merchandise lines) and (customer, day, bn_idx) canonical volumes
     mapped_bn = df["product_id"].map(lambda p: pid_map[p][0] if p in pid_map else -1)
@@ -1429,6 +1434,7 @@ def compute_repeat_rich_arrays(
         and total_queries >= 4000
         and len(active_cids) >= 8
         and not (torch.cuda.is_available() and torch.cuda.is_initialized())
+        and ("torch_xla" not in sys.modules)
     )
     n_workers = 1
     if can_fork:

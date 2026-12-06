@@ -571,6 +571,10 @@ def _score_split_with_due_delta(
         eval_bs = max(int(batch_size), 512)
     else:
         eval_bs = max(1, int(batch_size))
+    # 5-span parallel PerSpanFiLM expands MLP activations 5x over 1-span models; cap eval_bs <= 128
+    # to prevent L4 24GB / TPU v5e-1 16GB HBM OOM during eager validation.
+    if getattr(model, "span_replenishment_enabled", False):
+        eval_bs = min(eval_bs, 128)
     with wave2_autocast_context(dev, use_bf16):
         v_bn = model.precompute_product_vectors(prod_inputs_dev)
     if on_tpu:
@@ -1598,6 +1602,13 @@ def train_and_eval_negative_dates(
         muon_heads_adamw=muon_heads_adamw,
         muon_towers_adamw=muon_towers_adamw,
     )
+    use_esmm = bool(getattr(model, "esmm_order_gate", False))
+    use_span_repl = bool(getattr(model, "span_replenishment_enabled", False))
+    if use_span_repl:
+        # Pre-warm cached device constants before torch.compile traces Step 1 (prevents Step-2 full recompile).
+        from .span_replenishment import _get_span_device_consts
+
+        _get_span_device_consts(dev)
     use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
     train_model: Any = model
     compiled_active = False
@@ -1610,9 +1621,6 @@ def train_and_eval_negative_dates(
             train_model = model
     eff_eta_min = min(float(STAGE2_ETA_MIN), float(optimizer_cfg["lr"]) * 0.01)
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
-
-    use_esmm = bool(getattr(model, "esmm_order_gate", False))
-    use_span_repl = bool(getattr(model, "span_replenishment_enabled", False))
     main_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
@@ -1990,20 +1998,21 @@ def train_and_eval_negative_dates(
                 loss = loss_dict["loss"]
                 assert loss is not None
 
-                # 2. Exact discrete 1d gate BCE (updates ONLY esmm_order_head):
-                #    p_order on all returning dates + p_any_unseen on returning real purchase dates
+                # 2. Exact discrete 1d gate BCE (updates ONLY esmm_order_gate_head / esmm_unseen_gate_head):
+                #    p_order on returning dates with >= 1 eligible seen item (matches `has_seen` inference/eval bypass)
+                #    + p_any_unseen on returning real purchase dates with seen items
+                has_seen_1d = ((~meta_b["unseen_bn"].bool()) & meta_b["allowed_bn"].bool()).any(dim=-1)
                 if float(esmm_order_bce_weight) > 0.0 and res.get("esmm_order_logits") is not None:
                     loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
                         res["esmm_order_logits"][:, 0].float(),
                         pos_mask_1d.float(),
-                        ret_valid_mask,
+                        ret_valid_mask & has_seen_1d,
                         meta_b["sample_weight"],
                     )
                 if float(esmm_unseen_gate_bce_weight) > 0.0 and res.get("esmm_any_unseen_logits") is not None:
                     has_unseen_1d = (
                         meta_b["target_bn"].bool() & meta_b["unseen_bn"].bool() & meta_b["allowed_bn"].bool()
                     ).any(dim=-1)
-                    has_seen_1d = ((~meta_b["unseen_bn"].bool()) & meta_b["allowed_bn"].bool()).any(dim=-1)
                     loss = loss + float(esmm_unseen_gate_bce_weight) * esmm_order_bce_loss(
                         res["esmm_any_unseen_logits"][:, 0].float(),
                         has_unseen_1d.float(),
@@ -2099,9 +2108,11 @@ def train_and_eval_negative_dates(
                         else torch.ones((meta_b["allowed_bn"].size(0),), dtype=torch.float32, device=dev)
                     )
                     # Exact bounded Horvitz-Thompson IPW for h=1..4 future-span gates under 1d case-control sampling:
-                    # downweights Y_0=1 rows by q_- so P_real(Y_h=1 | x) is estimated unbiasedly with weight in [q_-, 1.0].
+                    # downweights ONLY returning Y_0=1 rows by q_- (`first_observed` has zero negative-date counterparts
+                    # so it is NOT case-control oversampled and keeps weight 1.0).
+                    is_ret_pos_1d = (~meta_b["is_negative_date"].bool()) & (~meta_b["first_observed"].bool())
                     esmm_h_gate_sw = w_base_mh * torch.where(
-                        ~meta_b["is_negative_date"].bool(),
+                        is_ret_pos_1d,
                         eff_train_neg_keep_rate,
                         1.0,
                     )
@@ -2236,7 +2247,10 @@ def train_and_eval_negative_dates(
                 tpu_mark_step(dev)
             elif dev_nonfinite is not None and bool(dev_nonfinite.item()):
                 raise FloatingPointError(f"Non-finite loss or grad_norm detected at epoch {ep}.")
-            losses = [float(dev_loss_sum.cpu().item()) / dev_steps]
+            mean_ep_loss = float(dev_loss_sum.cpu().item()) / dev_steps
+            if not math.isfinite(mean_ep_loss):
+                raise FloatingPointError(f"Non-finite epoch loss detected at epoch {ep}: {mean_ep_loss}")
+            losses = [mean_ep_loss]
             if dev_main_steps > 0:
                 assert dev_main_loss_sum is not None
                 main_losses = [float(dev_main_loss_sum.cpu().item()) / dev_main_steps]
@@ -2290,19 +2304,23 @@ def train_and_eval_negative_dates(
         sel_rank = pos_rank_block["bn_metrics"]
 
         inf_state = {k: v.detach().cpu() for k, v in strip_wave2b_training_aux(model.state_dict()).items()}
+        gap_priors_payload: Optional[Dict[str, Any]] = None
+        if prod_gap_prior is not None:
+            gap_priors_payload = {
+                "global_cust_median_gap_days": fallback_cust_gap,
+                "global_cust_std_gap_days": fallback_cust_std,
+                "product_median_gap_days": prod_gap_prior,
+                "product_std_gap_days": prod_std_prior,
+            }
+            if gap_priors is not None:
+                if "cust_log_std_prior" in gap_priors:
+                    gap_priors_payload["cust_log_std_prior"] = float(gap_priors["cust_log_std_prior"])
+                if "item_log_std_prior" in gap_priors:
+                    gap_priors_payload["item_log_std_prior"] = float(gap_priors["item_log_std_prior"])
         ckpt_payload = {
             "epoch": ep,
             "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
-            "gap_priors": (
-                {
-                    "global_cust_median_gap_days": fallback_cust_gap,
-                    "global_cust_std_gap_days": fallback_cust_std,
-                    "product_median_gap_days": prod_gap_prior,
-                    "product_std_gap_days": prod_std_prior,
-                }
-                if prod_gap_prior is not None
-                else None
-            ),
+            "gap_priors": gap_priors_payload,
             "train_neg_keep_rate": eff_train_neg_keep_rate,
             "bayes_logit_shift_1d": bayes_logit_shift_1d,
             "metrics": ev,
@@ -2604,10 +2622,18 @@ def _infer_wave2_cfg_from_state(
 ) -> Dict[str, Any]:
     """Auto-detect legacy 42D/7D, 43D/8D, or 43D/11D feature dims, heads, memory depth, seq_len, & unseen head."""
     eff_cfg = dict(base_cfg)
-    eff_cfg["esmm_order_gate"] = any(
-        k.startswith("esmm_order_gate_head.") or k.startswith("esmm_order_head.") for k in state
-    )
-    eff_cfg["span_replenishment_enabled"] = ("main_span_out.weight" in state) or ("_span_one_hot_5d" in state)
+    if any(k.startswith("esmm_order_head.") for k in state) and not any(k.startswith("esmm_order_gate_head.") for k in state):
+        raise ValueError(
+            "Legacy pre-split `esmm_order_head.*` checkpoint is incompatible with split-gate "
+            "`Wave2BE2ERanker` (`esmm_order_gate_head` + `esmm_unseen_gate_head`)."
+        )
+    if ("_span_one_hot_5d" in state) and ("main_span_out.weight" not in state):
+        raise ValueError(
+            "Legacy 5D-one-hot span checkpoint (without `main_span_out.weight`) is incompatible with "
+            "pure `PerSpanFiLM` + `PerSpanLinearOut` `Wave2BE2ERanker`."
+        )
+    eff_cfg["esmm_order_gate"] = any(k.startswith("esmm_order_gate_head.") for k in state)
+    eff_cfg["span_replenishment_enabled"] = "main_span_out.weight" in state
     eff_cfg["top32_prm_reranker"] = any(
         k.startswith("main_prm_reranker.") or k.startswith("unseen_prm_reranker.") for k in state
     )
@@ -2659,7 +2685,7 @@ def _infer_wave2_cfg_from_state(
     if "item_horizon_head.weight" in state:
         eff_cfg["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
     elif eff_cfg["span_replenishment_enabled"]:
-        eff_cfg["num_item_future_horizons"] = int(state["_span_one_hot_5d"].numel()) - 1
+        eff_cfg["num_item_future_horizons"] = int(state["main_span_out.weight"].shape[0]) - 1
     else:
         eff_cfg["num_item_future_horizons"] = 0
     eff_cfg["num_cust_cycle_horizons"] = 0
@@ -2811,11 +2837,9 @@ def evaluate_existing_checkpoint_on_neg_dates(
             else None
         ),
     )
+    # Only apply Bayes shift stored explicitly in the checkpoint (never infer a uniform-calendar shift
+    # for a stratified checkpoint just because `--eval-checkpoint` was invoked with `--uniform-calendar-neg`).
     ck_bayes_shift = ck.get("bayes_logit_shift_1d") if isinstance(ck, Mapping) else None
-    if ck_bayes_shift is None and neg_manifest is not None:
-        tr_stats = (neg_manifest.get("sampling_stats") or {}).get("train") or {}
-        if tr_stats.get("sampling_mode") == "uniform_calendar":
-            ck_bayes_shift = tr_stats.get("bayes_logit_shift_1d")
     ev = evaluate_pos_neg_scored(scored, va_pos_meta=va_pos_meta, compute_item_auc=True)
     if calendar_bundle is not None:
         ev["returning_calendar_eval"] = evaluate_on_returning_calendar(
@@ -3262,11 +3286,11 @@ def main() -> None:
         _ck_peek = torch.load(args.eval_checkpoint, map_location="cpu", weights_only=False)
         _st_peek = _ck_peek["model_state_dict"] if isinstance(_ck_peek, Mapping) and "model_state_dict" in _ck_peek else _ck_peek
         if isinstance(_st_peek, Mapping):
-            if "item_horizon_head.weight" in _st_peek or "_span_one_hot_5d" in _st_peek:
+            if "item_horizon_head.weight" in _st_peek or "main_span_out.weight" in _st_peek or "_span_one_hot_5d" in _st_peek:
                 need_mh_cache = True
             if "statistics_attention_weights" in _st_peek and int(_st_peek["statistics_attention_weights"].shape[1]) - 1 == NUM_CAND_44_FEATURES:
                 need_rr44_cache = True
-            if "_span_one_hot_5d" in _st_peek:
+            if "main_span_out.weight" in _st_peek or "_span_one_hot_5d" in _st_peek:
                 need_span_cache = True
     if need_mh_cache:
         mh_dir, mh_manifest = build_or_load_multi_horizon_cache(
@@ -3320,6 +3344,11 @@ def main() -> None:
             priors=gap_priors,
             splits=span_splits,
         )
+        # Forward dynamic train-cutoff EB log-std priors into `gap_priors` so saved checkpoints seal them!
+        if "cust_log_std_prior" in span_manifest:
+            gap_priors["cust_log_std_prior"] = float(span_manifest["cust_log_std_prior"])
+        if "item_log_std_prior" in span_manifest:
+            gap_priors["item_log_std_prior"] = float(span_manifest["item_log_std_prior"])
         span_loaded = load_span_replenishment_cache(span_dir, list(span_splits.keys()))
         span_data = {k: span_loaded[k] for k in ("pos_train", "pos_val", "neg_train", "neg_val")}
         if calendar_bundle is not None:

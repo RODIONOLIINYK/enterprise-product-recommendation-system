@@ -30,6 +30,18 @@ _NS_B = -4.7750
 _NS_C = 2.0315
 
 
+_CUDA_BF16_SUPPORTED_CACHE: Optional[bool] = None
+
+
+def _cuda_bf16_supported() -> bool:
+    global _CUDA_BF16_SUPPORTED_CACHE
+    if _CUDA_BF16_SUPPORTED_CACHE is None:
+        _CUDA_BF16_SUPPORTED_CACHE = bool(
+            torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False)
+        )
+    return _CUDA_BF16_SUPPORTED_CACHE
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
@@ -50,7 +62,7 @@ def zeropower_via_newtonschulz5(
     dev_type = grad.device.type
     use_bf16 = use_bf16_on_cuda and (
         dev_type in ("xla", "tpu")
-        or (dev_type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False))
+        or (dev_type == "cuda" and _cuda_bf16_supported())
     )
     work_dtype = torch.bfloat16 if use_bf16 else torch.float32
     x = grad.to(dtype=work_dtype)
@@ -81,6 +93,7 @@ MUON_HEAD_PREFIXES: Tuple[str, ...] = (
     "main_span_out.",
     "option_a_head.",
     "unseen_head.",
+    "unseen_attn_head.",
     "main_head.",
     "item_horizon_head.",
     "aux_60d_head.",
@@ -121,11 +134,17 @@ def partition_muon_parameters(
       6. All other trainable 2D weight matrices -> `muon_2d`.
     """
     excl_tuple = tuple(str(pref) for pref in exclude_prefixes if str(pref))
-    embedding_param_ids = set()
+    adamw_only_param_ids = set()
     for mod in model.modules():
-        if isinstance(mod, nn.Embedding):
+        cls_name = type(mod).__name__
+        if isinstance(mod, nn.Embedding) or cls_name in (
+            "PerSpanFiLM",
+            "PerSpanLinearOut",
+            "_StandalonePerSpanFiLM",
+            "_StandalonePerSpanLinearOut",
+        ):
             for p in mod.parameters(recurse=False):
-                embedding_param_ids.add(id(p))
+                adamw_only_param_ids.add(id(p))
 
     muon_2d: List[nn.Parameter] = []
     muon_qkv: List[nn.Parameter] = []
@@ -143,7 +162,7 @@ def partition_muon_parameters(
             continue
         seen_ids.add(pid)
 
-        is_emb = pid in embedding_param_ids
+        is_emb = pid in adamw_only_param_ids
         is_excluded = bool(excl_tuple) and name.startswith(excl_tuple)
         is_2d = p.ndim == 2
         is_readout = is_2d and (min(p.shape[0], p.shape[1]) <= int(min_readout_dim))
@@ -270,6 +289,21 @@ class HybridMuonAdamW(Optimizer):
             "qkv_chunks": 1,
         }
         super().__init__(param_groups, defaults)
+        # Keep TPU device-resident 0D scalar buffers outside `param_groups` so `state_dict()` stays portable
+        self._tpu_lr_bufs: Dict[int, Tuple[torch.Tensor, float]] = {}
+
+    def _get_tpu_lr_tensor(self, group_idx: int, lr: float, dev: torch.device) -> torch.Tensor:
+        cached = self._tpu_lr_bufs.get(group_idx)
+        if cached is None or cached[0].device != dev:
+            lr_t = torch.tensor(lr, dtype=torch.float32, device=dev)
+            self._tpu_lr_bufs[group_idx] = (lr_t, lr)
+            return lr_t
+        lr_t, prev_lr = cached
+        if prev_lr != lr:
+            # Host-to-device copy avoids baking Python float literals into HLO graphs across epochs
+            lr_t.copy_(torch.tensor(lr, dtype=torch.float32), non_blocking=False)
+            self._tpu_lr_bufs[group_idx] = (lr_t, lr)
+        return lr_t
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], Any]] = None) -> Any:
@@ -278,7 +312,7 @@ class HybridMuonAdamW(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        for group in self.param_groups:
+        for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
             if group.get("use_muon", False):
@@ -368,13 +402,7 @@ class HybridMuonAdamW(Optimizer):
 
                 if is_tpu:
                     # Keep lr as a 0D device tensor on TPU so epoch LR changes cause ZERO XLA recompiles
-                    lr_t = group.get("_lr_t")
-                    if lr_t is None or lr_t.device != dev0:
-                        lr_t = torch.tensor(lr, dtype=torch.float32, device=dev0)
-                        group["_lr_t"] = lr_t
-                    elif group.get("_lr_val") != lr:
-                        lr_t.fill_(lr)
-                    group["_lr_val"] = lr
+                    lr_t = self._get_tpu_lr_tensor(g_idx, lr, dev0)
                     decay_t = (1.0 - lr_t * wd) if wd != 0.0 else None
                     for p, upd, sc in zip(muon_params, updates, scales):
                         assert upd is not None
@@ -384,8 +412,9 @@ class HybridMuonAdamW(Optimizer):
                 elif is_cuda and len(muon_params) > 1:
                     if wd != 0.0:
                         torch._foreach_mul_(muon_params, 1.0 - lr * wd)
-                    scaled_upds = [u for u in updates if u is not None]
-                    torch._foreach_add_(muon_params, scaled_upds, scalars=[-lr * sc for sc in scales])
+                    valid_upds = [u for u in updates if u is not None]
+                    scaled_upds = torch._foreach_mul(valid_upds, [-lr * sc for sc in scales])
+                    torch._foreach_add_(muon_params, scaled_upds)
                 else:
                     for p, upd, sc in zip(muon_params, updates, scales):
                         assert upd is not None
@@ -425,25 +454,15 @@ class HybridMuonAdamW(Optimizer):
 
                 dev0 = params_with_grad[0].device
                 if dev0.type in ("xla", "tpu"):
-                    # Device-resident step/lr AdamW on TPU: computes bias corrections ONCE per group,
-                    # zero CPU scalar syncs and zero epoch-boundary XLA recompilations!
-                    step_t = group.get("_step_t")
-                    if step_t is None or step_t.device != dev0:
-                        step_t = torch.zeros((), dtype=torch.float32, device=dev0)
-                        group["_step_t"] = step_t
-                    step_t.add_(1.0)
-                    lr_t = group.get("_lr_t")
-                    if lr_t is None or lr_t.device != dev0:
-                        lr_t = torch.tensor(lr, dtype=torch.float32, device=dev0)
-                        group["_lr_t"] = lr_t
-                    elif group.get("_lr_val") != lr:
-                        lr_t.fill_(lr)
-                    group["_lr_val"] = lr
-                    bc1 = 1.0 - (beta1 ** step_t)
-                    bc2_sqrt = torch.sqrt(1.0 - (beta2 ** step_t))
-                    step_size = lr_t / bc1
+                    # Device-resident per-param step + 0D lr AdamW on TPU: accurate even when params have
+                    # intermittent `grad is None`, portable `state_dict()`, and zero CPU syncs.
+                    lr_t = self._get_tpu_lr_tensor(g_idx, lr, dev0)
                     decay_t = (1.0 - lr_t * wd) if wd != 0.0 else None
-                    for p, g, m, v in zip(params_with_grad, grads, exp_avgs, exp_avg_sqs):
+                    for p, g, m, v, st_t in zip(params_with_grad, grads, exp_avgs, exp_avg_sqs, state_steps):
+                        st_t.add_(1.0)
+                        bc1 = 1.0 - (beta1 ** st_t)
+                        bc2_sqrt = torch.sqrt(1.0 - (beta2 ** st_t))
+                        step_size = lr_t / bc1
                         if decay_t is not None:
                             p.mul_(decay_t.to(dtype=p.dtype))
                         m.lerp_(g, 1.0 - beta1)

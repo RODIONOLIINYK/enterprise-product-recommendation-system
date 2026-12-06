@@ -85,10 +85,10 @@ from .extra_features import (
     _build_customer_region_industry_maps,
     _split_identity_digest,
 )
-from .prepare_v2_full import load_prepared_metadata
+from .prepare_v2_full import VOLUME_UNITS_VERSION, load_prepared_metadata
 from .provenance import input_digest
 
-SYNTHETIC_UNSEEN_VERSION: int = 2
+SYNTHETIC_UNSEEN_VERSION: int = 3
 SYNTHETIC_RETURNING_FRACTION: float = 0.70
 
 # Exact 10 cand_42 columns that vary even for a zero-history First-Occurrence customer
@@ -1210,6 +1210,7 @@ def _synthetic_unseen_identity(
     return json_digest(
         {
             "version": SYNTHETIC_UNSEEN_VERSION,
+            "volume_units": VOLUME_UNITS_VERSION,
             "returning_fraction": float(returning_fraction),
             "seed": int(seed),
             "seq_len": int(seq_len),

@@ -1154,3 +1154,16 @@ def test_standalone_live_demo_esmm_strict_load_and_parity(tmp_path: Path):
         assert mh_m is not None and mh_u is not None
         assert np.allclose(mh_m[valid], ref["item_horizon_logits"][0].numpy()[valid], atol=1e-5)
         assert np.allclose(mh_u[valid], ref["unseen_item_horizon_logits"][0].numpy()[valid], atol=1e-5)
+
+    # Verify bayes_logit_shift_1d shifts 1d order gate & joint logits consistently
+    s_m0, _s_u0, _mh_m0, _mh_u0, ord0 = eng.model.score_single(
+        **kw, v_bn=eng.v_bn, bayes_logit_shift_1d=0.0, return_esmm_order_logits=True
+    )
+    s_ms, _s_us, _mh_ms, _mh_us, ords = eng.model.score_single(
+        **kw, v_bn=eng.v_bn, bayes_logit_shift_1d=-2.5, return_esmm_order_logits=True
+    )
+    assert ord0 is not None and ords is not None
+    assert float(ords[0]) == pytest.approx(float(ord0[0]) - 2.5, abs=1e-5)
+    assert np.allclose(ords[1:], ord0[1:], atol=1e-6)
+    assert float(np.nanmean(s_ms[valid])) < float(np.nanmean(s_m0[valid]))
+

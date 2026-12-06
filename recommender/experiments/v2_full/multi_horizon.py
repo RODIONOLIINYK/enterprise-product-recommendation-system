@@ -794,11 +794,11 @@ def compute_multi_horizon_item_losses(
                         active_jm = h_valid & returning
                         mask_jm = allowed & (~unseen) & active_jm[:, None]
                         y_jm = (tgt_h & (~unseen)).float() * mask_jm.float()
-                        w_jm = torch.where(active_jm, w_base, zeros_w)
+                        w_jm = torch.where(active_jm, w_gate_h, zeros_w)
                     else:
                         mask_jm = allowed & h_valid[:, None]
                         y_jm = tgt_h.float() * mask_jm.float()
-                        w_jm = torch.where(h_valid, w_base, zeros_w)
+                        w_jm = torch.where(h_valid, w_gate_h, zeros_w)
                     lg_jm = main_horizon_logits[:, :, h_i].float()
                     total = total + h_joint_fn(
                         lg_jm, y_jm, candidate_mask=mask_jm, sample_weight=w_jm
@@ -807,7 +807,7 @@ def compute_multi_horizon_item_losses(
                     unseen_m = unseen & allowed
                     y_ju = (tgt_h & unseen_m).float()
                     mask_ju = unseen_m & h_valid[:, None]
-                    w_ju = torch.where(h_valid, w_base, zeros_w)
+                    w_ju = torch.where(h_valid, w_gate_h, zeros_w)
                     lg_ju = unseen_horizon_logits[:, :, h_i].float()
                     total = total + float(unseen_head_weight) * h_joint_fn(
                         lg_ju, y_ju * mask_ju.float(), candidate_mask=mask_ju, sample_weight=w_ju
@@ -1086,10 +1086,13 @@ def evaluate_multi_horizon_item_validation(
     fallback_cust_std_gap_days: float = 15.0,
     amp: bool = False,
     eval_batch_size: Optional[int] = None,
+    va_pos_span: Optional[Mapping[str, Any]] = None,
+    va_neg_span: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
     from .config import STAGE2_BATCH_SIZE
     from .negative_dates import build_mixed_wave2_batch
+    from .span_replenishment import materialize_mixed_span_batch
     from .wave2_utils import is_tpu_device, supports_native_bf16, tpu_mark_step, wave2_autocast_context
 
     if int(getattr(model, "num_item_future_horizons", 0)) <= 0 and getattr(model, "item_horizon_head", None) is None:
@@ -1103,12 +1106,15 @@ def evaluate_multi_horizon_item_validation(
         v_bn = model.precompute_product_vectors(prod_inputs_dev)
     if on_tpu:
         tpu_mark_step(dev)
+    use_span_repl = bool(getattr(model, "span_replenishment_enabled", False))
     if eval_batch_size is not None:
         eval_bs = max(1, int(eval_batch_size))
     elif (on_cuda or on_tpu) and int(batch_size) >= STAGE2_BATCH_SIZE:
         eval_bs = max(int(batch_size), 512)
     else:
         eval_bs = max(1, int(batch_size))
+    if use_span_repl:
+        eval_bs = min(eval_bs, 128)
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
     n_tot = n_pos + n_neg
@@ -1154,6 +1160,18 @@ def evaluate_multi_horizon_item_validation(
             dev=cpu_dev,
             pin_memory=False,
         )
+        if use_span_repl and va_pos_span is not None and va_neg_span is not None:
+            span_b = materialize_mixed_span_batch(
+                global_indices=idx,
+                n_pos=n_pos,
+                pos_span=va_pos_span,
+                neg_span=va_neg_span,
+                n_bn=n_bn,
+                dev=dev,
+                pin_memory=on_cuda,
+            )
+            inp["cust_span_feats"] = span_b["cust_span_feats"]
+            inp["item_repl_params"] = span_b["item_repl_params"]
         with wave2_autocast_context(dev, use_bf16):
             res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
         if on_tpu:

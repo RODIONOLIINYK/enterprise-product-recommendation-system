@@ -109,9 +109,17 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
     eff["num_item_future_horizons"] = (
         int(state["item_horizon_head.weight"].shape[0]) if "item_horizon_head.weight" in state else 0
     )
-    eff["esmm_order_gate"] = any(
-        k.startswith("esmm_order_gate_head.") or k.startswith("esmm_order_head.") for k in state
-    )
+    if any(k.startswith("esmm_order_head.") for k in state):
+        raise ValueError(
+            "Incompatible legacy single-head ESMM checkpoint (`esmm_order_head.*`): "
+            "live_demo_server requires the 5-span dual-gate ESMM (`esmm_order_gate_head.*`)."
+        )
+    if any(k.startswith("main_span_out.") or k.startswith("main_prm_reranker.") for k in state):
+        raise NotImplementedError(
+            "Standalone live_demo_server does not yet mirror 5-span FiLM/PRM checkpoints "
+            "(`main_span_out.*` / `main_prm_reranker.*`)."
+        )
+    eff["esmm_order_gate"] = any(k.startswith("esmm_order_gate_head.") for k in state)
     if "mlp_blocks.0.0.weight" in state:
         mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
         extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
@@ -157,16 +165,16 @@ def _standalone_cust_timing(
         std = float(fallback_std)
         trend = 0.0
     else:
-        gaps = np.clip(np.diff(np.asarray(prior_order_days, dtype=np.float64)), 1.0, 365.0)
-        med = float(np.clip(np.median(gaps), 1.0, 365.0))
+        gaps = np.diff(np.asarray(prior_order_days, dtype=np.float64))
+        med = max(1.0, float(np.median(gaps)))
         std = _robust_gap_std(gaps, fallback_std=fallback_std)
         trend = math.tanh((float(gaps[-1]) - med) / max(med, 7.0))
-    z = float(np.clip((age - med) / max(std, 3.0), -6.0, 6.0))
+    z = (age - med) / max(std, 3.0)
     return (
         np.asarray(
             [
                 math.tanh(z / 2.0),
-                math.exp(-0.5 * z * z),
+                math.exp(-0.5 * min(z * z, 60.0)),
                 trend,
                 min(1.0, math.log1p(float(n_gaps)) / _LOG1P_20),
             ],
@@ -187,16 +195,16 @@ def _standalone_item_timing(
         std = float(prior_std)
         eff_cycle = med
     else:
-        gaps = np.clip(np.diff(np.asarray(prior_days, dtype=np.float64)), 1.0, 365.0)
-        med = float(np.clip(np.median(gaps), 1.0, 365.0))
+        gaps = np.diff(np.asarray(prior_days, dtype=np.float64))
+        med = max(1.0, float(np.median(gaps)))
         std = _robust_gap_std(gaps, fallback_std=prior_std)
         last_q = float(prior_qtys[-1])
-        avg_prev = max(1e-6, float(prior_qtys[:-1].mean()))
-        vol_ratio = float(np.clip(last_q / avg_prev, 0.25, 4.0))
-        eff_cycle = float(np.clip(med * vol_ratio, 1.0, 365.0))
-    z_qty = float(np.clip((age - eff_cycle) / max(std, 3.0), -6.0, 6.0))
-    z_time = float(np.clip((age - med) / max(std, 3.0), -6.0, 6.0))
-    return math.tanh(z_qty / 2.0), math.exp(-0.5 * z_time * z_time), eff_cycle
+        avg_prev = float(prior_qtys[:-1].mean())
+        vol_ratio = float(np.clip(last_q / avg_prev, 0.25, 4.0)) if (avg_prev > 1e-6 and last_q > 1e-6) else 1.0
+        eff_cycle = max(1.0, med * vol_ratio)
+    z_qty = (age - eff_cycle) / max(std, 3.0)
+    z_time = (age - med) / max(std, 3.0)
+    return math.tanh(z_qty / 2.0), math.exp(-0.5 * min(z_time * z_time, 60.0)), eff_cycle
 
 
 def _wait_indicator_uk(
@@ -812,7 +820,9 @@ class StandaloneWave2BE2ERanker(nn.Module):
         candidate_features: torch.Tensor,
         candidate_mask: torch.Tensor,
         v_bn: torch.Tensor,
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        bayes_logit_shift_1d: float = 0.0,
+        return_esmm_order_logits: bool = False,
+    ) -> Tuple[Any, ...]:
         b_size = company_text_embedding.size(0)
         seq_len = attention_mask.size(1)
         c_slate = candidate_features.size(1)
@@ -896,6 +906,7 @@ class StandaloneWave2BE2ERanker(nn.Module):
         if unseen_mh_t is not None:
             unseen_mh_t = unseen_mh_t.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
 
+        esmm_ord_eff_np: Optional[np.ndarray] = None
         if self.esmm_order_gate_head is not None:
             esmm_order_logits, esmm_any_unseen_logits, has_seen = self._compute_esmm_gates(
                 customer_features=customer_features,
@@ -910,10 +921,14 @@ class StandaloneWave2BE2ERanker(nn.Module):
                 cond_unseen_1d=unseen_logits,
                 cond_unseen_h=unseen_mh_t,
             )
-            ord_1d = esmm_order_logits[:, 0:1]
+            shift_1d = float(bayes_logit_shift_1d)
+            ord_1d = esmm_order_logits[:, 0:1] + shift_1d
             un_gate_1d = esmm_any_unseen_logits[:, 0:1]
             ord_h = esmm_order_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
             un_gate_h = esmm_any_unseen_logits[:, 1:].unsqueeze(1) if self.num_item_future_horizons > 0 else None
+            ord_eff = esmm_order_logits.clone()
+            ord_eff[:, 0:1] = ord_1d
+            esmm_ord_eff_np = ord_eff.squeeze(0).cpu().numpy()
 
             main_logits = combine_esmm_logits(ord_1d, main_logits).masked_fill(~candidate_mask, -torch.inf)
             if main_mh_t is not None and ord_h is not None:
@@ -931,12 +946,15 @@ class StandaloneWave2BE2ERanker(nn.Module):
 
         main_mh = main_mh_t.squeeze(0).cpu().numpy() if main_mh_t is not None else None
         unseen_mh = unseen_mh_t.squeeze(0).cpu().numpy() if unseen_mh_t is not None else None
-        return (
+        out = (
             main_logits.squeeze(0).cpu().numpy(),
             unseen_logits.squeeze(0).cpu().numpy(),
             main_mh,
             unseen_mh,
         )
+        if return_esmm_order_logits:
+            return (*out, esmm_ord_eff_np)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1039,6 +1057,9 @@ class LiveTestInferenceEngine:
         self.use_timing_43 = self.num_candidate_features in (43, 44) and self.num_customer_features in (11, 14)
         self.has_multi_horizon = self.model.num_item_future_horizons >= len(ITEM_FUTURE_HORIZON_NAMES)
         self.esmm_order_gate = bool(self.model.esmm_order_gate)
+        self.bayes_logit_shift_1d = (
+            float(ck.get("bayes_logit_shift_1d") or 0.0) if isinstance(ck, Mapping) else 0.0
+        )
         self.num_cust_mlp_features = int(self.model.num_cust_mlp_features)
 
         # Precompute product vectors via live ProductTower once at startup
@@ -1671,7 +1692,7 @@ class LiveTestInferenceEngine:
             feat_ms = 1000.0 * (time.perf_counter() - t_f0)
 
             t_m0 = time.perf_counter()
-            s_main, s_unseen, mh_main, mh_unseen = self.model.score_single(
+            s_main, s_unseen, mh_main, mh_unseen, esmm_ord_logits = self.model.score_single(
                 company_text_embedding=text_emb,
                 city_id=city_id,
                 region_id=region_id,
@@ -1685,6 +1706,8 @@ class LiveTestInferenceEngine:
                 candidate_features=torch.from_numpy(cand_in).unsqueeze(0),
                 candidate_mask=torch.from_numpy(allowed).unsqueeze(0),
                 v_bn=self.v_bn,
+                bayes_logit_shift_1d=self.bayes_logit_shift_1d,
+                return_esmm_order_logits=True,
             )
             model_ms = 1000.0 * (time.perf_counter() - t_m0)
 
@@ -1741,10 +1764,20 @@ class LiveTestInferenceEngine:
             resolved_skus = self._resolve_skus_causal(top_bns, cid, query_day, sku_allowed)
             sku_ms = 1000.0 * (time.perf_counter() - t_s0)
 
-            readiness_disjoint: Dict[str, Optional[float]] = {
-                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
-                for h in HORIZON_KEYS
-            }
+            if self.esmm_order_gate and esmm_ord_logits is not None:
+                readiness_disjoint = {
+                    h: (
+                        round(float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(esmm_ord_logits[h_i])))))), 4)
+                        if h_i < int(esmm_ord_logits.shape[0])
+                        else None
+                    )
+                    for h_i, h in enumerate(HORIZON_KEYS)
+                }
+            else:
+                readiness_disjoint = {
+                    h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
             readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
 
             bn_meta = p["bn_meta"]
@@ -1892,7 +1925,7 @@ class LiveTestInferenceEngine:
 
             # 2. LIVE PyTorch forward pass over ALL products
             t_m0 = time.perf_counter()
-            s_main, s_unseen, mh_main, mh_unseen = self.model.score_single(
+            s_main, s_unseen, mh_main, mh_unseen, esmm_ord_logits = self.model.score_single(
                 company_text_embedding=text_emb,
                 city_id=city_id,
                 region_id=region_id,
@@ -1906,6 +1939,8 @@ class LiveTestInferenceEngine:
                 candidate_features=cand_t,
                 candidate_mask=allowed_t,
                 v_bn=self.v_bn,
+                bayes_logit_shift_1d=self.bayes_logit_shift_1d,
+                return_esmm_order_logits=True,
             )
             model_ms = 1000.0 * (time.perf_counter() - t_m0)
 
@@ -1958,10 +1993,20 @@ class LiveTestInferenceEngine:
             resolved_skus = self._resolve_skus_causal(top10, cid, q_day, sku_allowed)
             sku_ms = 1000.0 * (time.perf_counter() - t_s0)
 
-            readiness_disjoint: Dict[str, Optional[float]] = {
-                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
-                for h in HORIZON_KEYS
-            }
+            if self.esmm_order_gate and esmm_ord_logits is not None:
+                readiness_disjoint = {
+                    h: (
+                        round(float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(esmm_ord_logits[h_i])))))), 4)
+                        if h_i < int(esmm_ord_logits.shape[0])
+                        else None
+                    )
+                    for h_i, h in enumerate(HORIZON_KEYS)
+                }
+            else:
+                readiness_disjoint = {
+                    h: (round(_noisy_or_any_buy(probs_by_h[h], allowed), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
             readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
 
             # 4. Assemble Top-10 predictions, ground truth, profile & strictly-prior history

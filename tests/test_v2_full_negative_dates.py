@@ -3428,22 +3428,22 @@ def test_span_replenishment_math_parity_and_sigma_sensitivity(tmp_path: Path):
         materialize_mixed_span_batch,
     )
 
-    # 1. Exact scalar vs PyTorch parity across diverse regimes (weekly, steady, erratic, slow, ultra-fast, qty-adjusted)
+    # 1. Exact scalar vs PyTorch parity across diverse regimes (d, mu, sigma_log, ratio)
     cases = [
-        (3.0, 7.0, 3.0, 1.0),     # active weekly buyer
-        (40.0, 20.0, 3.0, 1.0),   # steady 20d buyer silent 40d -> lapsed
-        (40.0, 20.0, 20.0, 1.0),  # erratic 20d buyer silent 40d -> still moderate
-        (15.0, 60.0, 12.0, 1.0),  # 60d buyer due in 45d -> peaks in 31-60d
-        (2.0, 2.0, 3.0, 1.0),     # ultra-fast buyer exercising steady-state tail
-        (10.0, 14.0, 4.0, 2.0),   # bought 2x normal volume -> shifted first cycle
+        (3.0, 7.0, 0.45, 1.0),    # active weekly buyer
+        (40.0, 20.0, 0.25, 1.0),  # steady 20d buyer silent 40d -> lapsed
+        (40.0, 20.0, 1.20, 1.0),  # erratic 20d buyer silent 40d -> still moderate
+        (15.0, 60.0, 0.25, 1.0),  # 60d buyer due in 45d -> peaks in 31-60d
+        (2.0, 2.0, 0.60, 1.0),    # ultra-fast buyer exercising steady-state tail
+        (10.0, 14.0, 0.35, 2.0),  # bought 2x normal volume -> shifted first cycle
     ]
     params_t = torch.tensor([cases + [(0.0, 0.0, 0.0, 0.0)]], dtype=torch.float32)  # (1, 7, 4)
     out_t = compute_item_span_feats_from_params_torch(params_t)
     assert out_t.shape == (1, 7, NUM_SPANS_5, NUM_ITEM_SPAN_FEATURES)
     # Inactive item (mu=0) must be strictly zero
     assert float(out_t[0, 6].abs().max()) == pytest.approx(0.0)
-    for idx, (d, mu, sig, ratio) in enumerate(cases):
-        e_norm, due_z, _, lapse_s = compute_span_raw_expected_and_due_z_scalar(d, mu, sig, ratio=ratio)
+    for idx, (d, mu, s_log, ratio) in enumerate(cases):
+        e_norm, due_z, _, lapse_s = compute_span_raw_expected_and_due_z_scalar(d, mu, s_log, ratio=ratio)
         np.testing.assert_allclose(out_t[0, idx, :, 0].numpy(), e_norm, atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(out_t[0, idx, :, 1].numpy(), due_z, atol=1e-5, rtol=1e-5)
         np.testing.assert_allclose(out_t[0, idx, :, 2].numpy(), np.full(5, lapse_s), atol=1e-5, rtol=1e-5)
@@ -3456,12 +3456,59 @@ def test_span_replenishment_math_parity_and_sigma_sensitivity(tmp_path: Path):
     # 60d buyer due in 45d (idx 3): 31-60d >> 1-7d
     slow_exp = out_t[0, 3, :, 0].numpy()
     assert slow_exp[4] > 5.0 * slow_exp[1]
-    # Gap-std sensitivity: at d=40, mu=20, steady (sigma=3) drops sharply while erratic (sigma=20) stays high
-    s_steady = compute_lapse_survival_scalar(40.0, 20.0, 3.0)
-    s_erratic = compute_lapse_survival_scalar(40.0, 20.0, 20.0)
-    assert s_steady < 0.06
-    assert s_erratic > 0.65
-    assert compute_lapse_survival_scalar(10.0, 5.0, 3.0) < 0.50
+    # Log-space sigma sensitivity: at d=40, mu=20, tight (s_log=0.25) drops sharply while erratic (s_log=1.20) stays high
+    s_steady = compute_lapse_survival_scalar(40.0, 20.0, 0.25)
+    s_erratic = compute_lapse_survival_scalar(40.0, 20.0, 1.20)
+    assert s_steady < 0.25
+    assert s_erratic > 0.80
+    assert compute_lapse_survival_scalar(10.0, 5.0, 0.35) < 0.40
+
+    # 2b. Per-order EWMA adaptation: 50 old 7d gaps -> 10 new 14d gaps shifts mu > 10.5d (unlike frozen median=7d)
+    #     and permanent 2x volume growth adapts prior_avg_vol so i_ratio relaxes near 1.0!
+    days_shift = [0]
+    for _ in range(50):
+        days_shift.append(days_shift[-1] + 7)
+    for _ in range(10):
+        days_shift.append(days_shift[-1] + 14)
+    vols_shift = [10.0] * 46 + [20.0] * 15
+    _, i_shift = compute_live_span_replenishment_from_history(
+        query_day=days_shift[-1] + 14,
+        cust_order_days=days_shift,
+        item_history={0: (days_shift, vols_shift)},
+        n_bn=2,
+    )
+    assert float(i_shift[0, 0, 1]) > 10.0  # EWMA median adapted well past 7.0d (exact ~10.39d)
+    assert float(i_shift[0, 0, 1]) < 14.0
+    assert 1.0 <= float(i_shift[0, 0, 3]) < 1.20  # EWMA vol ratio relaxed near 1.0 (not stuck at ~1.6)
+
+    # 2c. Exact offline O(n) prefix vs live parity check
+    from recommender.experiments.v2_full.span_replenishment import _compute_span_replenishment_for_customers
+    off_res = _compute_span_replenishment_for_customers(
+        ["C1"],
+        queries_by_cid={"C1": [("val", 0, days_shift[-1] + 14)]},
+        cust_days_by_cid={"C1": days_shift},
+        item_state_by_cid={"C1": {0: (days_shift, vols_shift)}},
+        cutoff_day=days_shift[-1] + 1,
+        day_cust_prior={},
+        day_item_prior={},
+        day_cust_lstd_prior={},
+        day_item_lstd_prior={},
+        fb_cust_med=30.0,
+        fb_cust_lstd=0.96,
+        prod_med_prior=np.array([30.0, 30.0], dtype=np.float64),
+        fb_item_lstd=0.85,
+        allowed_mats={"val": None},
+    )
+    c_live_s, i_live_s = compute_live_span_replenishment_from_history(
+        query_day=days_shift[-1] + 14,
+        cust_order_days=days_shift,
+        item_history={0: (days_shift, vols_shift)},
+        n_bn=2,
+        cust_log_std_prior=0.96,
+        item_log_std_prior=0.85,
+    )
+    np.testing.assert_allclose(off_res[0][2], c_live_s[0].numpy(), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(off_res[0][4][0].astype(np.float32), i_live_s[0, 0].numpy(), atol=1e-2, rtol=1e-3)
 
     # 3. Live history helper + CSR batch scatter roundtrip
     c_live, i_live = compute_live_span_replenishment_from_history(
@@ -4616,9 +4663,9 @@ def test_audit_wave2_fixes_and_optimization_exact_parity():
     torch.manual_seed(123)
     # 1. 6-edge erfc span expansion exact parity vs scalar reference
     params = torch.zeros((2, 4, 4), dtype=torch.float32)
-    params[0, 0] = torch.tensor([12.0, 20.0, 6.0, 1.3])
-    params[0, 1] = torch.tensor([0.0, 5.0, 2.0, 0.8])
-    params[1, 2] = torch.tensor([45.0, 14.0, 4.0, 2.1])
+    params[0, 0] = torch.tensor([12.0, 20.0, 0.55, 1.3])
+    params[0, 1] = torch.tensor([0.0, 5.0, 0.85, 0.8])
+    params[1, 2] = torch.tensor([45.0, 14.0, 0.40, 2.1])
     active = torch.tensor([[True, True, False, False], [False, False, True, False]])
     feats_t, raw_e_t = compute_item_span_feats_from_params_torch(params, active_mask=active, return_raw_expected=True)
     for b in range(2):
@@ -5129,12 +5176,23 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
     assert torch.allclose(bs_lg[1:2, :3], exp_seen_r1, atol=1e-6)
     assert torch.allclose(bs_lg[0], cu_lg[0], atol=1e-6)
 
-    # 7. Notebook guard: all 3 ESMM arms pass --uniform-calendar-neg while Tier 1 keeps stratified cache
+    # 7. Notebook guard: all 3 ESMM arms unpack TIER2_ESMM_BASE_ARGS (with --uniform-calendar-neg)
+    # while Tier 1 keeps the stratified cache and exposes all 5 optimizer arms (M0_adamw + M0a..M0d)
     nb = json.loads(Path("notebooks/colab_v2_full_negative_dates.ipynb").read_text(encoding="utf-8"))
     t_cell = next("".join(c["source"]) for c in nb["cells"] if c.get("cell_type") == "code" and "RUN_TIER2_ESMM" in "".join(c["source"]))
-    assert t_cell.count('"--uniform-calendar-neg"') == 3
-    tier1_block = t_cell.split("if RUN_TIER2_ESMM:")[0]
+    assert '"--uniform-calendar-neg"' in t_cell
+    assert "TIER2_ESMM_BASE_ARGS" in t_cell
+    tier1_block, tier2_block = t_cell.split("TIER2_ESMM_BASE_ARGS = [")
     assert "--uniform-calendar-neg" not in tier1_block
+    for opt_arm in (
+        "w2_2mem_neg50_mh_rcr_adamw_ep7",
+        "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01",
+        "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_heads_adamw",
+        "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_towers_adamw",
+        "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_towers_heads_adamw",
+    ):
+        assert opt_arm in tier1_block
+    assert tier2_block.count("*TIER2_ESMM_BASE_ARGS") + tier2_block.count("*TIER2_ESMM_STD_ARGS") >= 3
 
     # 8. Canonical liters/kg volume normalization: 1x208L barrel (208.0) vs 10x1L bottle (10.0), non-mutating
     from recommender.experiments.v2_full.replenishment_timing import (
@@ -5163,4 +5221,177 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
     assert list(canon_df["quantity"]) == pytest.approx([208.0, 10.0])
     # Raw input DataFrame must remain untouched
     assert list(raw_df["quantity"]) == pytest.approx([1.0, 10.0])
+
+
+def test_neon_audit_regression_guards() -> None:
+    """Verify every critical Neon audit fix across Muon, FiLM, PRM, ESMM IPW, span v5, and live_demo_server."""
+    from recommender.experiments.v2_full.live_demo_server import (
+        _infer_standalone_arch,
+        _standalone_cust_timing,
+        _standalone_item_timing,
+    )
+    from recommender.experiments.v2_full.multi_horizon import compute_multi_horizon_item_losses
+    from recommender.experiments.v2_full.run_v2_full_wave2 import WeightedRankerLoss
+    from recommender.experiments.v2_full.muon import (
+        HybridMuonAdamW,
+        MUON_HEAD_PREFIXES,
+        partition_muon_parameters,
+    )
+    from recommender.experiments.v2_full.replenishment_timing import _customer_timing, _item_timing
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _infer_wave2_cfg_from_state
+    from recommender.experiments.v2_full.span_replenishment import (
+        _MAX_CV2_LOG_VAR,
+        _MAX_LOG_SIGMA,
+        SPAN_REPLENISHMENT_CACHE_VERSION,
+    )
+    from recommender.experiments.v2_full.wave2b_models import (
+        PerSpanFiLM,
+        PerSpanLinearOut,
+        TopKCloneCopurchaseReranker,
+    )
+
+    # 1. Muon: PerSpanFiLM / PerSpanLinearOut (even with num_spans > 8) & unseen_attn_head route to AdamW;
+    #    _foreach_mul + _foreach_add_ step executes cleanly without TypeError.
+    assert "unseen_attn_head." in MUON_HEAD_PREFIXES
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden = torch.nn.Linear(32, 32, bias=False)
+            self.film = PerSpanFiLM(num_spans=16, dim=32)
+            self.span_out = PerSpanLinearOut(num_spans=16, in_dim=32)
+            self.unseen_attn_head = torch.nn.Linear(32, 32, bias=False)
+
+    dm = _DummyModel()
+    muon_p, _, _, _ = partition_muon_parameters(dm, exclude_prefixes=MUON_HEAD_PREFIXES)
+    muon_ids = {id(p) for p in muon_p}
+    assert id(dm.hidden.weight) in muon_ids
+    assert id(dm.film.gamma) not in muon_ids and id(dm.film.beta) not in muon_ids
+    assert id(dm.span_out.weight) not in muon_ids
+    assert id(dm.unseen_attn_head.weight) not in muon_ids
+
+    opt = HybridMuonAdamW(dm, lr=1e-3, muon_lr=1e-2)
+    loss = dm.span_out(dm.film(dm.hidden(torch.randn(2, 16, 32)))).sum() + dm.unseen_attn_head(torch.randn(2, 32)).sum()
+    loss.backward()
+    # Explicitly verify the batched _foreach_mul + _foreach_add_ update syntax used on CUDA
+    scales = [1.0]
+    upds = [torch.ones_like(dm.hidden.weight)]
+    scaled_upds = torch._foreach_mul(upds, [-0.01 * sc for sc in scales])
+    w_before = dm.hidden.weight.detach().clone()
+    with torch.no_grad():
+        torch._foreach_add_([dm.hidden.weight], scaled_upds)
+    assert torch.allclose(dm.hidden.weight, w_before - 0.01, atol=1e-6)
+    opt.step()
+
+    # 2. Span v5: _MAX_LOG_SIGMA^2 < _MAX_CV2_LOG_VAR prevents E[T_2] < E[T_1] inversion
+    assert SPAN_REPLENISHMENT_CACHE_VERSION == 5
+    assert _MAX_LOG_SIGMA ** 2 < _MAX_CV2_LOG_VAR
+
+    # 3. TopKCloneCopurchaseReranker: zero-copy v_shared parity against v_exp + finite on unseen (-6.0) logits
+    torch.manual_seed(0)
+    prm = TopKCloneCopurchaseReranker(d_model=12, d_hidden=16, d_prm=8, num_heads=2, k_top=4).eval()
+    h_in = torch.randn(2, 10, 5, 16)
+    v_sh = torch.randn(10, 12)
+    v_ex = v_sh.unsqueeze(0).expand(2, -1, -1)
+    mask_in = torch.ones(2, 10, dtype=torch.bool)
+    z0_neg = torch.full((2, 10, 5), -6.0)
+    z0_neg[:, 0, :] = -5.0  # slightly better unseen candidate
+    with torch.no_grad():
+        out_shared, _ = prm(v_exp=v_ex, hidden_s=h_in, z0=z0_neg, pool_mask=mask_in, v_shared=v_sh)
+        out_exp, _ = prm(v_exp=v_ex, hidden_s=h_in, z0=z0_neg, pool_mask=mask_in, v_shared=None)
+    assert out_shared.shape == (2, 10, 5)
+    assert torch.isfinite(out_shared).all()
+    assert torch.allclose(out_shared, out_exp, atol=1e-6)
+
+    # 4. _infer_wave2_cfg_from_state works without _span_one_hot_5d and rejects legacy esmm_order_head
+    fake_state = {
+        "main_span_out.weight": torch.zeros(5, 64),
+        "main_span_out.bias": torch.zeros(5),
+        "esmm_order_gate_head.net.0.weight": torch.zeros(32, 20),
+    }
+    inferred = _infer_wave2_cfg_from_state(fake_state, {"num_candidate_features": 44, "num_customer_features": 14})
+    assert inferred["span_replenishment_enabled"] is True
+    assert inferred["num_item_future_horizons"] == 4
+    assert inferred["esmm_order_gate"] is True
+
+    with pytest.raises(ValueError, match="esmm_order_head"):
+        _infer_wave2_cfg_from_state({"esmm_order_head.0.weight": torch.zeros(5, 10)}, {})
+    with pytest.raises(ValueError, match="esmm_order_head"):
+        _infer_standalone_arch({"esmm_order_head.0.weight": torch.zeros(5, 10)}, {})
+    with pytest.raises(NotImplementedError, match="main_span_out"):
+        _infer_standalone_arch({"main_span_out.weight": torch.zeros(5, 64)}, {})
+
+    # 5. Standalone timing parity with replenishment_timing on >365d gaps, |z|>6, and last_q==0
+    days_long = [10, 500, 950]
+    q_day = 1500
+    t_ref, med_ref, std_ref = _customer_timing(days_long, q_day, (30.0, 15.0))
+    t_st, med_st, std_st = _standalone_cust_timing(days_long, q_day, fallback_med=30.0, fallback_std=15.0)
+    assert np.allclose(t_st, np.asarray(t_ref, dtype=np.float32), atol=1e-6)
+    assert med_st == pytest.approx(med_ref) and std_st == pytest.approx(std_ref)
+
+    it_ref, _, _, _ = _item_timing((days_long, 20.0, 0.0), q_day, (30.0, 15.0))
+    it_st0, it_st1, _ = _standalone_item_timing(
+        days_long, np.asarray([10.0, 10.0, 0.0], dtype=np.float32), q_day, prior_med=30.0, prior_std=15.0
+    )
+    assert it_st0 == pytest.approx(it_ref[0], abs=1e-6)
+    assert it_st1 == pytest.approx(it_ref[1], abs=1e-6)
+
+    # 6. multi_horizon.py h_joint_fn respects Horvitz-Thompson IPW (esmm_horizon_gate_sample_weight)
+    B, C, H = 2, 4, 4
+    cm = torch.zeros(B, C, H)
+    cu = torch.zeros(B, C, H)
+    ord_h = torch.tensor([[3.0, 3.0, 3.0, 3.0], [0.0, 0.0, 0.0, 0.0]])
+    ug_h = torch.zeros(B, H)
+    alw = torch.ones(B, C, dtype=torch.bool)
+    uns = torch.tensor([[False, False, True, True], [False, False, True, True]])
+    tgt = torch.zeros(B, C, H, dtype=torch.bool)
+    tgt[1, 0, 0] = True
+    fval = torch.ones(B, H, dtype=torch.bool)
+    fo = torch.tensor([False, False])
+    j_fn = WeightedRankerLoss(bce_weight=1.0, listwise_weight=0.0, pos_weight=1.0)
+    # Use zero gate BCE weight so ONLY h_joint_fn contributes, verifying w_gate_h flows into h_joint_fn!
+    w_unit = torch.tensor([1.0, 1.0])
+    w_ipw = torch.tensor([10.0, 1.0])
+    joint_m = torch.zeros(B, C, H)
+    joint_m[0, :, :] = 3.0  # high false-positive joint logit on negative row 0
+    joint_u = torch.zeros(B, C, H)
+    joint_u[0, :, :] = 3.0
+    loss_unit = compute_multi_horizon_item_losses(
+        main_horizon_logits=joint_m,
+        unseen_horizon_logits=joint_u,
+        item_targets=tgt,
+        item_valid=fval,
+        allowed_bn=alw,
+        unseen_bn=uns,
+        first_observed=fo,
+        horizon_loss_fn=j_fn,
+        esmm_order_future_logits=ord_h,
+        esmm_any_unseen_future_logits=ug_h,
+        esmm_cond_main_horizon_logits=cm,
+        esmm_cond_unseen_horizon_logits=cu,
+        esmm_horizon_joint_loss_fn=j_fn,
+        esmm_horizon_order_bce_weight=0.0,
+        esmm_horizon_unseen_gate_bce_weight=0.0,
+        esmm_horizon_gate_sample_weight=w_unit,
+    )
+    loss_ipw = compute_multi_horizon_item_losses(
+        main_horizon_logits=joint_m,
+        unseen_horizon_logits=joint_u,
+        item_targets=tgt,
+        item_valid=fval,
+        allowed_bn=alw,
+        unseen_bn=uns,
+        first_observed=fo,
+        horizon_loss_fn=j_fn,
+        esmm_order_future_logits=ord_h,
+        esmm_any_unseen_future_logits=ug_h,
+        esmm_cond_main_horizon_logits=cm,
+        esmm_cond_unseen_horizon_logits=cu,
+        esmm_horizon_joint_loss_fn=j_fn,
+        esmm_horizon_order_bce_weight=0.0,
+        esmm_horizon_unseen_gate_bce_weight=0.0,
+        esmm_horizon_gate_sample_weight=w_ipw,
+    )
+    assert float(loss_ipw) > float(loss_unit)
+
 

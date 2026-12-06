@@ -252,7 +252,7 @@ def build_live_test_caches(
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     print(f"[live-cache] Building causal sequences for {n_test:,} Test baskets...", flush=True)
-    from .replenishment_timing import convert_purchases_to_canonical_volume
+    from .replenishment_timing import VOLUME_UNITS_VERSION, convert_purchases_to_canonical_volume
 
     canon_all_purchases = convert_purchases_to_canonical_volume(all_purchases, catalogue, universe)
     sequences = build_base_name_sequences(
@@ -407,8 +407,9 @@ def build_live_test_caches(
     bn_to_sku_idxs = [[int(x) for x in universe["bn_to_member_pid_indices"][b]] for b in range(n_bn)]
 
     # Compact chronological histories for instant (<0.1ms) causal history display & SKU resolution
+    # Use canonical liters/kg volumes so cust_bn_hist matches sequences and feature engine units.
     test_cid_set = set(cids)
-    df_sorted = all_purchases[["customer_id", "purchase_date", "product_id", "quantity"]].sort_values(
+    df_sorted = canon_all_purchases[["customer_id", "purchase_date", "product_id", "quantity"]].sort_values(
         "purchase_date", kind="stable"
     )
     df_sorted = df_sorted.assign(
@@ -517,6 +518,7 @@ def build_live_test_caches(
             "per_request_params": int(arch_ref.get("per_request_params", 1_125_270)),
             "calibration": {"a": float(prim_dep["a"]), "b": float(prim_dep["b"])},
             "checkpoint_sha256": file_digest(primary_ckpt),
+            "volume_units": VOLUME_UNITS_VERSION,
         },
         "arch": arch_cfg,
         "prod_inputs": prod_inputs_compact,
