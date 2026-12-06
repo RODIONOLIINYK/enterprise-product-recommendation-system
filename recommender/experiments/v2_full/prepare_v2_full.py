@@ -18,7 +18,7 @@ Pipeline:
 from __future__ import annotations
 
 import argparse
-import json
+import pickle
 from pathlib import Path
 import shutil
 import time
@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from recommender.artifacts import atomic_json, file_digest
+from recommender.artifacts import atomic_json, file_digest, json_digest
 from recommender.catalogue import RollingCandidatePool, select_sellable_products
 from recommender.data import HISTORY_COLUMNS, aggregate_purchases, validate_purchases
 from recommender.experiments.roadmap_v2.augmentation import build_strict_60d_aux_labels
@@ -68,6 +68,7 @@ from recommender.shared_data import atomic_torch_save
 from recommender.text import get_company_text, load_cached_embeddings, load_text_encoder
 from recommender.train_retriever import build_customer_metadata
 
+from .cache_persistence import publish_archive, read_manifest, restore_archive
 from .config import (
     BN_STATIC_CACHE_PATH,
     CLEANED_PURCHASES_PATH,
@@ -372,11 +373,14 @@ def load_prepared_metadata(root=PREPARED_ROOT, *, train_cutoff=TRAIN_CUTOFF_V2, 
             raise ValueError(f"{name} feature schema differs from the prepared model inputs.")
         n_rows = len(split["customer_ids"])
         n_items = shared["universe"]["num_base_names"]
-        candidates = np.load(split["cand_38_path"], mmap_mode="r")
+        cand_local = root / f"{name}_cand_38.npy"
+        cand_path = cand_local if cand_local.is_file() else Path(split["cand_38_path"])
+        split["cand_38_path"] = str(cand_path)
+        candidates = np.load(cand_path, mmap_mode="r")
         if candidates.shape != (n_rows, n_items, len(CANDIDATE_38_FEATURE_NAMES)) or candidates.dtype != np.float16:
             raise ValueError(f"{name} candidate array has the wrong shape or dtype.")
         exp_sha = split.get("cand_38_sha256")
-        if exp_sha and file_digest(Path(split["cand_38_path"])) != exp_sha:
+        if exp_sha and file_digest(cand_path) != exp_sha:
             raise ValueError(f"{name} candidate array failed SHA-256 integrity check (expected {exp_sha}).")
         if split["tabular_features"].shape != (n_rows, len(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)):
             raise ValueError(f"{name} customer features have the wrong shape.")
@@ -384,38 +388,89 @@ def load_prepared_metadata(root=PREPARED_ROOT, *, train_cutoff=TRAIN_CUTOFF_V2, 
     return shared, *splits
 
 
-def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
+PREPARED_FILES = ("shared_meta.pt", "train_meta.pt", "val_meta.pt", "train_cand_38.npy", "val_cand_38.npy")
+
+
+def _prepared_source_hashes() -> dict:
+    dev_csv = DEV_PURCHASES_PATH if DEV_PURCHASES_PATH.is_file() else CLEANED_PURCHASES_PATH
+    sources = {
+        "customers_csv": RAW_CUSTOMERS_PATH,
+        "items_csv": RAW_ITEMS_PATH,
+        "cleaned_development_csv": dev_csv,
+        "commercial_dev_parquet": COMMERCIAL_DEV_PARQUET_PATH,
+    }
+    return {name: file_digest(path) if path.is_file() else None for name, path in sources.items()}
+
+
+def _verified_prepared_manifest(root: Path, source_hashes: dict) -> dict | None:
+    manifest = read_manifest(root / "manifest.json")
+    if (
+        manifest is None
+        or manifest.get("dataset") != "v2_full"
+        or manifest.get("heldout_access") is not False
+        or manifest.get("volume_units") != VOLUME_UNITS_VERSION
+        or manifest.get("train_cutoff") != str(TRAIN_CUTOFF_V2)
+        or manifest.get("test_start") != str(TEST_START_V2)
+    ):
+        return None
+    try:
+        if any(manifest["source_sha256"].get(key) != digest for key, digest in source_hashes.items()):
+            return None
+        if not all((root / name).is_file() for name in PREPARED_FILES):
+            return None
+        hashes = manifest.get("output_sha256", {})
+        for split in ("train", "val"):
+            name = f"{split}_cand_38.npy"
+            if file_digest(root / name) != manifest["splits"][split]["cand_38_sha256"]:
+                return None
+        for name in PREPARED_FILES[:3]:
+            if hashes:
+                if file_digest(root / name) != hashes.get(name):
+                    return None
+            else:
+                # Legacy prepared manifests only sealed the large candidate arrays.
+                data = torch.load(root / name, map_location="cpu", weights_only=False)
+                split = name.removesuffix("_meta.pt")
+                if split != "shared":
+                    validate_dated_split(data, split, train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
+                elif data.get("train_cutoff") != str(TRAIN_CUTOFF_V2) or data.get("test_start") != str(TEST_START_V2):
+                    return None
+    except (OSError, EOFError, KeyError, TypeError, AttributeError, ValueError, RuntimeError, pickle.UnpicklingError):
+        return None
+    return manifest
+
+
+def prepare_v2_full_dataset(*, force_features: bool = False, archive_dir: Path | None = None) -> Dict[str, Any]:
     """Build & cache all v2_full development artifacts cleanly (strictly < TEST_START_V2)."""
     t_all = time.perf_counter()
     PREPARED_ROOT.mkdir(parents=True, exist_ok=True)
     manifest_path = PREPARED_ROOT / "manifest.json"
-    if manifest_path.is_file() and not force_features:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (manifest.get("dataset") != "v2_full" or pd.Timestamp(manifest["train_cutoff"]) != TRAIN_CUTOFF_V2
-                or pd.Timestamp(manifest["test_start"]) != TEST_START_V2):
-            raise ValueError("Prepared manifest uses a different dataset or split policy.")
-        if manifest.get("volume_units") != VOLUME_UNITS_VERSION:
-            print(
-                f"[v2-prep] Cached dataset has volume_units={manifest.get('volume_units')!r} != {VOLUME_UNITS_VERSION!r}; "
-                "rebuilding cand_38 and sequences with canonical liters/kg volume...",
-                flush=True,
-            )
-        else:
-            for partition in ("train", "val"):
-                split_info = manifest["splits"][partition]
-                cand_p = Path(split_info["cand_38_memmap"])
-                for artifact in (PREPARED_ROOT / "shared_meta.pt", PREPARED_ROOT / f"{partition}_meta.pt", cand_p):
-                    if not artifact.is_file():
-                        raise FileNotFoundError(f"Incomplete prepared dataset, missing {artifact}")
-                exp_cand_sha = split_info.get("cand_38_sha256")
-                if exp_cand_sha and file_digest(cand_p) != exp_cand_sha:
-                    raise ValueError(
-                        f"Corrupted or incomplete {partition} candidate memmap at {cand_p}: "
-                        f"SHA-256 mismatch (expected {exp_cand_sha}). Re-run with --force-features."
-                    )
-            print(f"[v2-prep] Prepared v2_full dataset already cached at {PREPARED_ROOT}", flush=True)
-            return manifest
     copy_raw_sources()
+    source_hashes = _prepared_source_hashes()
+    files = (*PREPARED_FILES, manifest_path.name)
+
+    def archive_for(hashes):
+        identity = json_digest((VOLUME_UNITS_VERSION, str(TRAIN_CUTOFF_V2), str(TEST_START_V2), hashes))
+        return archive_dir / f"prepared_v2_full_{identity}.tar.zst"
+
+    if not force_features:
+        manifest = _verified_prepared_manifest(PREPARED_ROOT, source_hashes)
+        if archive_dir is not None:
+            archive = archive_for(source_hashes)
+            if manifest is None:
+                legacy = archive_dir / f"prepared_v2_full_{VOLUME_UNITS_VERSION}.tar.zst"
+                for candidate in (archive, legacy):
+                    manifest = restore_archive(
+                        candidate, PREPARED_ROOT, files,
+                        lambda root: _verified_prepared_manifest(root, source_hashes),
+                    )
+                    if manifest is not None:
+                        break
+            if manifest is not None and not archive.is_file():
+                publish_archive(archive, PREPARED_ROOT, files)
+        if manifest is not None:
+            print(f"[v2-prep] Reusing verified prepared data at {PREPARED_ROOT}", flush=True)
+            return manifest
 
     catalogue = load_enriched_catalogue(RAW_ITEMS_PATH, descriptions_path=None)
     dev_purchases, comm_dev_raw = build_cleaned_and_commercial(catalogue)
@@ -654,6 +709,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
         for src_p, dst_p in staged_moves:
             src_p.replace(dst_p)
 
+    source_hashes = _prepared_source_hashes()
     manifest = {
         "dataset": "v2_full",
         "volume_units": VOLUME_UNITS_VERSION,
@@ -663,17 +719,17 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
         "num_skus": len(product_ids),
         "num_base_names": n_bn,
         "trained_base_names": int(universe["trained_base_names"]),
-        "source_sha256": {
-            "dataset_xlsx": file_digest(RAW_WORKBOOK_PATH) if RAW_WORKBOOK_PATH.is_file() else None,
-            "customers_csv": file_digest(RAW_CUSTOMERS_PATH),
-            "items_csv": file_digest(RAW_ITEMS_PATH),
-            "cleaned_development_csv": file_digest(DEV_PURCHASES_PATH) if DEV_PURCHASES_PATH.is_file() else None,
-            "commercial_dev_parquet": file_digest(COMMERCIAL_DEV_PARQUET_PATH),
+        "source_sha256": source_hashes,
+        "output_sha256": {
+            **{name: file_digest(PREPARED_ROOT / name) for name in PREPARED_FILES[:3]},
+            **{f"{split}_cand_38.npy": info["cand_38_sha256"] for split, info in split_summaries.items()},
         },
         "splits": split_summaries,
         "elapsed_seconds": float(time.perf_counter() - t_all),
     }
     atomic_json(manifest, manifest_path, overwrite=True)
+    if archive_dir is not None:
+        publish_archive(archive_for(source_hashes), PREPARED_ROOT, files)
     print(f"[v2-prep] Finished preparing v2_full in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
     return manifest
 
@@ -681,8 +737,9 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force-features", action="store_true")
+    parser.add_argument("--cache-sync-dir", type=Path)
     args = parser.parse_args()
-    prepare_v2_full_dataset(force_features=args.force_features)
+    prepare_v2_full_dataset(force_features=args.force_features, archive_dir=args.cache_sync_dir)
 
 
 if __name__ == "__main__":

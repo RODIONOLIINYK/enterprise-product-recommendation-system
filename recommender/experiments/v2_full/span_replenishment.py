@@ -61,6 +61,7 @@ from recommender.catalogue import load_product_catalogue
 from recommender.sequences import PURCHASE_DATE_ORIGIN
 from recommender.shared_data import atomic_torch_save
 
+from .cache_persistence import SealedCache
 from .config import (
     PREPARED_ROOT,
     RAW_ITEMS_PATH,
@@ -888,6 +889,7 @@ def build_or_load_span_replenishment_cache(
     train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
     test_start: pd.Timestamp = TEST_START_V2,
     force: bool = False,
+    archive_dir: Optional[Path] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed `span_replenishment_v1` cache (`cust_span` + compact CSR `item_params`)."""
     prepared_root = Path(prepared_root)
@@ -959,16 +961,11 @@ def build_or_load_span_replenishment_cache(
         expected_files.append(f"{s_name}_cust_span.pt")
         expected_files.append(f"{s_name}_item_params_csr.pt")
 
-    if not force and manifest_path.is_file() and all((cache_dir / f).is_file() for f in expected_files):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("identity") == identity and all(
-            manifest.get("output_sha256", {}).get(f) == file_digest(cache_dir / f) for f in expected_files
-        ):
-            print(
-                f"[v2-span] Reusing verified span_replenishment_v1 cache ({', '.join(split_names)}) -> {manifest_path}",
-                flush=True,
-            )
-            return cache_dir, manifest
+    cache = SealedCache(cache_dir, {name: name for name in expected_files}, archive_dir)
+    manifest = cache.load(force=force)
+    if manifest is not None:
+        print(f"[v2-span] Reusing verified span replenishment cache -> {manifest_path}", flush=True)
+        return cache_dir, manifest
 
     t0 = time.perf_counter()
     catalogue = load_product_catalogue(raw_items_path)
@@ -1011,6 +1008,7 @@ def build_or_load_span_replenishment_cache(
         "elapsed_seconds": float(time.perf_counter() - t0),
     }
     atomic_json(manifest, manifest_path, overwrite=True)
+    cache.publish()
     print(
         f"[v2-span] Sealed span_replenishment_v1 cache in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}",
         flush=True,

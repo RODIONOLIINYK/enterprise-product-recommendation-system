@@ -72,6 +72,7 @@ from recommender.sequences import DAYS_PER_YEAR, PURCHASE_DATE_ORIGIN
 from recommender.shared_data import atomic_torch_save
 from recommender.train_retriever import build_customer_metadata
 
+from .cache_persistence import SealedCache
 from .config import (
     COMMERCIAL_DEV_PARQUET_PATH,
     COMPANY_TEXT_PARQUET_PATH,
@@ -1311,6 +1312,7 @@ def build_or_load_negative_date_cache(
     train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
     test_start: pd.Timestamp = TEST_START_V2,
     force: bool = False,
+    archive_dir: Optional[Path] = None,
     calendar_sample_size: Optional[int] = None,
     sampling_mode: str = "stratified",
 ) -> Tuple[Path, Dict[str, Any]]:
@@ -1372,13 +1374,11 @@ def build_or_load_negative_date_cache(
     split_names = ("train", "val") if calendar_sample_size is None else ("val",)
     expected_files = [f"neg_{split}_{suffix}" for split in split_names
                       for suffix in ("meta.pt", "cand_38.npy", "extra_cand_5.npy", "item_timing_2.npy")]
-    if not force and manifest_path.is_file() and all((cache_dir / f).is_file() for f in expected_files):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("identity") == identity and all(
-            manifest.get("output_sha256", {}).get(f) == file_digest(cache_dir / f) for f in expected_files
-        ):
-            print(f"[v2-neg] Reusing verified negative-date cache -> {manifest_path}", flush=True)
-            return cache_dir, manifest
+    cache = SealedCache(cache_dir, {name: name for name in expected_files}, archive_dir)
+    manifest = cache.load(force=force)
+    if manifest is not None:
+        print(f"[v2-neg] Reusing verified negative-date cache -> {manifest_path}", flush=True)
+        return cache_dir, manifest
 
     t0 = time.perf_counter()
     test_start_ts = pd.Timestamp(test_start).normalize()
@@ -1622,6 +1622,7 @@ def build_or_load_negative_date_cache(
         "elapsed_seconds": float(time.perf_counter() - t0),
     }
     atomic_json(manifest, manifest_path, overwrite=True)
+    cache.publish()
     print(f"[v2-neg] Sealed negative-date cache in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
     return cache_dir, manifest
 

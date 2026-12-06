@@ -42,6 +42,7 @@ from recommender.experiments.roadmap_v2.native_base_name import (
 )
 from recommender.sequences import PURCHASE_DATE_ORIGIN
 
+from .cache_persistence import SealedCache
 from .prepare_v2_full import load_prepared_metadata
 from .config import (
     COMMERCIAL_DEV_PARQUET_PATH,
@@ -528,6 +529,7 @@ def build_or_load_extra_cand_5(
     train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
     test_start: pd.Timestamp = TEST_START_V2,
     force: bool = False,
+    archive_dir: Optional[Path] = None,
 ) -> Tuple[Path, Path, Dict[str, Any]]:
     """Build or validate sealed `train_extra_cand_5.npy` & `val_extra_cand_5.npy` memmaps."""
     prepared_root = Path(prepared_root)
@@ -562,15 +564,11 @@ def build_or_load_extra_cand_5(
     va_path = cache_dir / "val_extra_cand_5.npy"
     manifest_path = cache_dir / "extra_cand_5_manifest.json"
 
-    if not force and manifest_path.is_file() and tr_path.is_file() and va_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (
-            manifest.get("identity") == identity
-            and manifest.get("output_sha256", {}).get("train") == file_digest(tr_path)
-            and manifest.get("output_sha256", {}).get("val") == file_digest(va_path)
-        ):
-            print(f"[v2-extra5] Reusing verified extra_cand_5 cache -> {manifest_path}", flush=True)
-            return tr_path, va_path, manifest
+    cache = SealedCache(cache_dir, {"train": tr_path.name, "val": va_path.name}, archive_dir, manifest_name=manifest_path.name)
+    manifest = cache.load(force=force)
+    if manifest is not None:
+        print(f"[v2-extra5] Reusing verified extra_cand_5 cache -> {manifest_path}", flush=True)
+        return tr_path, va_path, manifest
 
     t0 = time.perf_counter()
     test_start_ts = pd.Timestamp(test_start).normalize()
@@ -619,6 +617,7 @@ def build_or_load_extra_cand_5(
         "elapsed_seconds": float(time.perf_counter() - t0),
     }
     atomic_json(manifest, manifest_path, overwrite=True)
+    cache.publish()
     print(f"[v2-extra5] Built and sealed extra_cand_5 in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
     return tr_path, va_path, manifest
 

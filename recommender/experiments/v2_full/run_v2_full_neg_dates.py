@@ -24,7 +24,7 @@ zero held-out Test access), reporting:
   - Both raw-logit probabilities AND customer-grouped OOF NLL-calibrated probability blends.
 
 Also supports:
-  - `--prepare-only`: prepare positive + negative-date caches without launching training.
+  - `--prepare-only`: prepare all selected feature and target caches without launching training.
   - `--eval-checkpoint PATH`: evaluate any saved `Wave2BE2ERanker` checkpoint on combined positive
     + negative validation dates (auto-detecting 42D/7D legacy vs 43D/8D due-delta models!).
 """
@@ -46,11 +46,12 @@ from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional
 import numpy as np
 import torch
 
-from recommender.artifacts import atomic_json, file_digest
+from recommender.artifacts import atomic_json, file_digest, json_digest
 from recommender.experiments.roadmap_v2.dated_baskets import validate_dated_split
 from recommender.experiments.roadmap_v2.stage5_base_entity import evaluate_base_name_predictions
 from recommender.shared_data import atomic_torch_save
 
+from .cache_persistence import read_manifest
 from .confident_metrics import (
     DEFAULT_CONFIDENCE_THRESHOLDS,
     apply_esmm_bayes_shift_logits,
@@ -1781,6 +1782,56 @@ def train_and_eval_negative_dates(
     n_pos = len(tr_pos_meta["customer_ids"])
     n_neg = len(neg_tr_meta["customer_ids"])
     n_bn_total = int(tr_pos_meta["allowed_bn"].shape[1])
+
+    # Precompute exact train-population mean HT-IPW weights E[w_gate_h | valid] per future horizon so
+    # `esmm_order_bce_loss` avoids volatile per-minibatch Hajek `w.sum()` collapse on sparse Y_0=0 subsets.
+    esmm_h_order_mean_ws: Optional[Tuple[float, ...]] = None
+    esmm_h_unseen_gate_mean_ws: Optional[Tuple[float, ...]] = None
+    if use_esmm and eff_train_neg_keep_rate is not None and multi_horizon_data is not None:
+        pos_w_np = (
+            pos_sample_weights.detach().cpu().numpy().astype(np.float64)
+            if pos_sample_weights is not None
+            else np.ones((n_pos,), dtype=np.float64)
+        )
+        neg_w_np = (
+            neg_sample_weights.detach().cpu().numpy().astype(np.float64)
+            if neg_sample_weights is not None
+            else np.ones((n_neg,), dtype=np.float64)
+        )
+        # All day-0 positives (returning + first_observed) have inclusion prob pi=1.0 -> weight q_-;
+        # uniform-calendar negatives have pi=q_- -> weight 1.0.
+        pos_ht_w = pos_w_np * float(eff_train_neg_keep_rate)
+        neg_ht_w = neg_w_np
+        pos_mh_tr = multi_horizon_data["pos_train"]
+        neg_mh_tr = multi_horizon_data["neg_train"]
+        pos_valid_all = pos_mh_tr["item_valid"].detach().cpu().numpy().astype(bool)
+        neg_valid_all = neg_mh_tr["item_valid"].detach().cpu().numpy().astype(bool)
+        pos_indptr = pos_mh_tr["item_csr_indptr"].detach().cpu().numpy()
+        neg_indptr = neg_mh_tr["item_csr_indptr"].detach().cpu().numpy()
+        pos_has_seen = (
+            (tr_pos_meta["allowed_bn"].bool() & (~tr_pos_meta["unseen_bn"].bool())).any(dim=-1).cpu().numpy()
+        )
+        neg_has_seen = (
+            (neg_tr_meta["allowed_bn"].bool() & (~neg_tr_meta["unseen_bn"].bool())).any(dim=-1).cpu().numpy()
+        )
+        ord_mws: List[float] = []
+        un_mws: List[float] = []
+        for h_i in range(n_h_cfg):
+            pv = pos_valid_all[:, h_i]
+            nv = neg_valid_all[:, h_i]
+            cnt_o = int(pv.sum()) + int(nv.sum())
+            sum_o = float(pos_ht_w[pv].sum()) + float(neg_ht_w[nv].sum())
+            ord_mws.append(sum_o / float(cnt_o) if cnt_o > 0 else 1.0)
+
+            p_buy = (pos_indptr[h_i, 1:] - pos_indptr[h_i, :-1]) > 0
+            n_buy = (neg_indptr[h_i, 1:] - neg_indptr[h_i, :-1]) > 0
+            pu = pv & p_buy & pos_has_seen
+            nu = nv & n_buy & neg_has_seen
+            cnt_u = int(pu.sum()) + int(nu.sum())
+            sum_u = float(pos_ht_w[pu].sum()) + float(neg_ht_w[nu].sum())
+            un_mws.append(sum_u / float(cnt_u) if cnt_u > 0 else 1.0)
+        esmm_h_order_mean_ws = tuple(ord_mws)
+        esmm_h_unseen_gate_mean_ws = tuple(un_mws)
     eff_workers = (
         (
             min(4, max(2, (os.cpu_count() or 4) // 3))
@@ -1907,7 +1958,11 @@ def train_and_eval_negative_dates(
 
     for ep in range(1, int(epochs) + 1):
         ep_t0 = time.perf_counter()
+        if on_cuda:
+            torch.cuda.reset_peak_memory_stats(dev)
         model.train()
+        train_rows = 0
+        optimizer_steps = 0
         losses, main_losses, opt_a_losses = [], [], []
         dev_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if use_device_accum else None
         dev_main_loss_sum = torch.zeros((), dtype=torch.float32, device=dev) if use_device_accum else None
@@ -1928,6 +1983,8 @@ def train_and_eval_negative_dates(
             num_workers=eff_workers,
             prefetch=eff_prefetch,
         ):
+            train_rows += real_b
+            optimizer_steps += 1
             opt.zero_grad(set_to_none=True)
             valid_batch_mask = vbm_cpu.to(dev, non_blocking=on_cuda) if vbm_cpu is not None else None
             inp, meta_b = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=on_cuda)
@@ -2108,11 +2165,11 @@ def train_and_eval_negative_dates(
                         else torch.ones((meta_b["allowed_bn"].size(0),), dtype=torch.float32, device=dev)
                     )
                     # Exact bounded Horvitz-Thompson IPW for h=1..4 future-span gates under 1d case-control sampling:
-                    # downweights ONLY returning Y_0=1 rows by q_- (`first_observed` has zero negative-date counterparts
-                    # so it is NOT case-control oversampled and keeps weight 1.0).
-                    is_ret_pos_1d = (~meta_b["is_negative_date"].bool()) & (~meta_b["first_observed"].bool())
+                    # ALL day-0 positives (both returning and first_observed) have inclusion prob pi=1.0 -> weight q_-;
+                    # uniform-calendar negative days have pi=q_- -> weight 1.0.
+                    is_pos_1d = ~meta_b["is_negative_date"].bool()
                     esmm_h_gate_sw = w_base_mh * torch.where(
-                        is_ret_pos_1d,
+                        is_pos_1d,
                         eff_train_neg_keep_rate,
                         1.0,
                     )
@@ -2148,6 +2205,8 @@ def train_and_eval_negative_dates(
                     esmm_horizon_order_bce_weight=(eff_esmm_h_ord_ws if use_esmm else 0.0),
                     esmm_horizon_unseen_gate_bce_weight=(eff_esmm_h_un_ws if use_esmm else 0.0),
                     esmm_horizon_gate_sample_weight=esmm_h_gate_sw,
+                    esmm_horizon_order_mean_weights=esmm_h_order_mean_ws,
+                    esmm_horizon_unseen_gate_mean_weights=esmm_h_unseen_gate_mean_ws,
                 )
                 loss = loss + mh_item_loss
                 if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
@@ -2259,6 +2318,9 @@ def train_and_eval_negative_dates(
                 opt_a_losses = [float(dev_opt_a_loss_sum.cpu().item()) / dev_opt_a_steps]
         sch.step()
 
+        # The epoch-end loss read above drains accelerator training work before timing validation.
+        train_finished = time.perf_counter()
+        cuda_train_peak_bytes = torch.cuda.max_memory_allocated(dev) if on_cuda else None
         scored = score_combined_pos_neg_validation(
             model,
             va_pos_meta=va_pos_meta,
@@ -2289,6 +2351,7 @@ def train_and_eval_negative_dates(
             va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
             va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
         )
+        validation_forward_finished = time.perf_counter()
         ev = evaluate_pos_neg_scored(
             scored,
             va_pos_meta=va_pos_meta,
@@ -2303,30 +2366,6 @@ def train_and_eval_negative_dates(
         pos_rank_block = pos_bench.get("oof_ranking_affine", pos_bench["main_only"])
         sel_rank = pos_rank_block["bn_metrics"]
 
-        inf_state = {k: v.detach().cpu() for k, v in strip_wave2b_training_aux(model.state_dict()).items()}
-        gap_priors_payload: Optional[Dict[str, Any]] = None
-        if prod_gap_prior is not None:
-            gap_priors_payload = {
-                "global_cust_median_gap_days": fallback_cust_gap,
-                "global_cust_std_gap_days": fallback_cust_std,
-                "product_median_gap_days": prod_gap_prior,
-                "product_std_gap_days": prod_std_prior,
-            }
-            if gap_priors is not None:
-                if "cust_log_std_prior" in gap_priors:
-                    gap_priors_payload["cust_log_std_prior"] = float(gap_priors["cust_log_std_prior"])
-                if "item_log_std_prior" in gap_priors:
-                    gap_priors_payload["item_log_std_prior"] = float(gap_priors["item_log_std_prior"])
-        ckpt_payload = {
-            "epoch": ep,
-            "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
-            "gap_priors": gap_priors_payload,
-            "train_neg_keep_rate": eff_train_neg_keep_rate,
-            "bayes_logit_shift_1d": bayes_logit_shift_1d,
-            "metrics": ev,
-            "model_state_dict": inf_state,
-        }
-
         cal_key = (
             float(sel_cm["bce_all"]),
             float(sel_cm["noisy_or_date_nll_neg_dates"]),
@@ -2334,15 +2373,41 @@ def train_and_eval_negative_dates(
         )
         nk = (float(sel_rank["bn_ndcg@10"]), int(sel_rank["true_new_bn_hits@10"]), float(sel_rank["bn_recall@10"]))
         dk = (int(sel_rank["true_new_bn_hits@10"]), float(sel_rank["bn_ndcg@10"]), float(sel_rank["bn_recall@10"]))
+        checkpoint_names = []
         if cal_key < best_cal_key:
             best_cal_key = cal_key
-            atomic_torch_save(ckpt_payload, out_dir / "best_calibrated.pt")
+            checkpoint_names.append("best_calibrated.pt")
         if nk > best_ndcg_key:
             best_ndcg_key = nk
-            atomic_torch_save(ckpt_payload, out_dir / "best_ndcg.pt")
+            checkpoint_names.append("best_ndcg.pt")
         if dk > best_disc_key:
             best_disc_key = dk
-            atomic_torch_save(ckpt_payload, out_dir / "best_discovery.pt")
+            checkpoint_names.append("best_discovery.pt")
+        if checkpoint_names:
+            inf_state = {k: v.detach().cpu() for k, v in strip_wave2b_training_aux(model.state_dict()).items()}
+            gap_priors_payload: Optional[Dict[str, Any]] = None
+            if prod_gap_prior is not None:
+                gap_priors_payload = {
+                    "global_cust_median_gap_days": fallback_cust_gap,
+                    "global_cust_std_gap_days": fallback_cust_std,
+                    "product_median_gap_days": prod_gap_prior,
+                    "product_std_gap_days": prod_std_prior,
+                }
+                if gap_priors is not None:
+                    for name in ("cust_log_std_prior", "item_log_std_prior"):
+                        if name in gap_priors:
+                            gap_priors_payload[name] = float(gap_priors[name])
+            ckpt_payload = {
+                "epoch": ep,
+                "model_cfg": {k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()},
+                "gap_priors": gap_priors_payload,
+                "train_neg_keep_rate": eff_train_neg_keep_rate,
+                "bayes_logit_shift_1d": bayes_logit_shift_1d,
+                "metrics": ev,
+                "model_state_dict": inf_state,
+            }
+            for name in checkpoint_names:
+                atomic_torch_save(ckpt_payload, out_dir / name)
 
         cohorts = pos_rank_block.get("cohorts") or {}
         ret_new_10 = int((cohorts.get("returning") or {}).get("true_new_bn_hits@10", 0))
@@ -2362,8 +2427,19 @@ def train_and_eval_negative_dates(
         gate_roc = gate_m.get("date_roc_auc")
         gate_bce = gate_m.get("date_bce")
 
+        epoch_measured = time.perf_counter()
+        timings = {
+            "train_seconds": train_finished - ep_t0,
+            "validation_forward_seconds": validation_forward_finished - train_finished,
+            "validation_metrics_and_checkpoint_seconds": epoch_measured - validation_forward_finished,
+            "epoch_seconds": epoch_measured - ep_t0,
+        }
         ep_rec = {
             "epoch": ep,
+            "train_rows": train_rows,
+            "optimizer_steps": optimizer_steps,
+            "cuda_train_peak_bytes": cuda_train_peak_bytes,
+            "timings": timings,
             "loss": float(np.mean(losses)) if losses else 0.0,
             "main_loss": float(np.mean(main_losses)) if main_losses else 0.0,
             "option_a_loss": float(np.mean(opt_a_losses)) if opt_a_losses else 0.0,
@@ -2427,7 +2503,10 @@ def train_and_eval_negative_dates(
             f"loss={ep_rec['loss']:.4f} (main={ep_rec['main_loss']:.3f} optA={opt_a_loss_str}) | "
             f"PosR@10={ep_rec['pos_bn_recall@10']:.4f} PosNDCG={ep_rec['pos_bn_ndcg@10']:.4f} "
             f"New@10={ep_rec['pos_new_hits@10']} (Ret={ret_new_10} FO={fo_new_10}) "
-            f"PureU@10={pu_10} (Ret={pu_ret_10} @25={pu_25}) ({time.perf_counter() - ep_t0:.1f}s)\n"
+            f"PureU@10={pu_10} (Ret={pu_ret_10} @25={pu_25}) ({timings['epoch_seconds']:.1f}s)\n"
+            f"  Time: train={timings['train_seconds']:.1f}s ({train_rows:,} rows / {optimizer_steps:,} steps), "
+            f"val forward={timings['validation_forward_seconds']:.1f}s, "
+            f"val metrics/checkpoint={timings['validation_metrics_and_checkpoint_seconds']:.1f}s\n"
             f"  Cal&Dates: RawNegBCE={ep_rec['raw_bce_neg_dates']:.5f} "
             f"RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
             f"RawFAR@0.5/0.8={ep_rec['raw_far@0.5']:.3f}/{ep_rec['raw_far@0.8']:.3f} | "
@@ -2436,6 +2515,9 @@ def train_and_eval_negative_dates(
             flush=True,
         )
 
+    final_eval_started = time.perf_counter()
+    for stale_npz in out_dir.glob("predictions_*.npz"):
+        stale_npz.unlink(missing_ok=True)
     final_evals: Dict[str, Any] = {}
     eval_by_ckpt_sha: Dict[str, Tuple[str, Dict[str, Any]]] = {}
     for sel_name, fname in (
@@ -2531,6 +2613,7 @@ def train_and_eval_negative_dates(
             flush=True,
         )
 
+    finished = time.perf_counter()
     summary = {
         "run_name": run_name,
         "dataset": "v2_full_with_negative_dates",
@@ -2541,6 +2624,8 @@ def train_and_eval_negative_dates(
         "epochs": int(epochs),
         "batch_size": int(batch_size),
         "eval_batch_size": (None if eval_batch_size is None else int(eval_batch_size)),
+        "device": torch.cuda.get_device_name(dev) if on_cuda else str(dev),
+        "tpu_accelerator_type": os.environ.get("TPU_ACCELERATOR_TYPE") if on_tpu else None,
         "eval_precision": ("bf16" if use_bf16 else "fp32"),
         "amp_requested": bool(amp),
         "optimizer_config": optimizer_cfg,
@@ -2597,7 +2682,8 @@ def train_and_eval_negative_dates(
             "val_pos": len(va_pos_meta["customer_ids"]),
             "val_neg": len(neg_va_meta["customer_ids"]),
         },
-        "training_seconds": float(time.perf_counter() - t_train),
+        "training_seconds": finished - t_train,
+        "final_evaluation_seconds": finished - final_eval_started,
         "epoch_history": epoch_history,
         "selections": final_evals,
         "checkpoint_sha256": {
@@ -2899,10 +2985,67 @@ def evaluate_existing_checkpoint_on_neg_dates(
     return report
 
 
+def _reuse_completed_run(
+    evidence_path: Path, out_dir: Path, run_identity: str, *, checkpoint_sha: str | None, sync_dir: Path | None,
+) -> bool:
+    locations = []
+    if sync_dir is not None:
+        cwd = Path.cwd()
+        rel_ev = evidence_path
+        if rel_ev.is_absolute():
+            rel_ev = rel_ev.relative_to(cwd) if rel_ev.is_relative_to(cwd) else Path(rel_ev.name)
+        rel_out = out_dir
+        if rel_out.is_absolute():
+            rel_out = rel_out.relative_to(cwd) if rel_out.is_relative_to(cwd) else Path(rel_out.name)
+        locations.append((sync_dir / rel_ev, sync_dir / rel_out))
+    locations.append((evidence_path, out_dir))
+    for path, artifact_dir in locations:
+        report = read_manifest(path)
+        if report is None or report.get("run_identity") != run_identity or report.get("heldout_access") is not False:
+            continue
+        if checkpoint_sha is not None:
+            if report.get("checkpoint_sha256") != checkpoint_sha or not report.get("evaluation"):
+                continue
+        else:
+            checkpoints = report.get("checkpoint_sha256")
+            predictions = report.get("prediction_sha256")
+            if (
+                not isinstance(checkpoints, dict)
+                or set(checkpoints) != {"best_calibrated.pt", "best_ndcg.pt", "best_discovery.pt"}
+                or not isinstance(predictions, dict)
+                or not {"predictions_calibrated_raw_pos.npz", "predictions_ndcg_raw_pos.npz",
+                        "predictions_discovery_raw_pos.npz"}.issubset(predictions)
+                or not report.get("selections")
+            ):
+                continue
+            try:
+                outputs = checkpoints | predictions
+                valid = all(Path(name).name == name and file_digest(artifact_dir / name) == digest
+                            for name, digest in outputs.items())
+            except OSError:
+                valid = False
+            if not valid:
+                continue
+            if artifact_dir != out_dir:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                for name in outputs:
+                    shutil.copy2(artifact_dir / name, out_dir / name)
+                atomic_json(report, out_dir / "result.json", overwrite=True)
+        if path != evidence_path:
+            evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(report, evidence_path, overwrite=True)
+        elif sync_dir is not None:
+            paths = (evidence_path,) if checkpoint_sha is not None else (out_dir, evidence_path)
+            sync_outputs_to_dir(sync_dir, paths)
+        print(f"[v2-neg] Reused verified completed result: {path}", flush=True)
+        return True
+    return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-name", type=str, default="w2_2mem_neg_dates_cfp")
-    parser.add_argument("--prepare-only", action="store_true", help="Prepare positive + negative caches and exit.")
+    parser.add_argument("--prepare-only", action="store_true", help="Prepare all caches selected by the run flags and exit.")
     parser.add_argument(
         "--check-feature-correlations",
         action="store_true",
@@ -2917,7 +3060,7 @@ def main() -> None:
         "--eval-batch-size",
         type=int,
         default=None,
-        help="Optional explicit evaluation batch size override (default: honors --batch-size; only boosts to 256 on CUDA when --batch-size >= 128).",
+        help="Evaluation batch size. Defaults to at least 512 on CUDA/TPU for training batches of 128 or more; five-span models cap evaluation at 128.",
     )
     parser.add_argument("--optimizer", choices=SUPPORTED_OPTIMIZERS, default="adamw")
     parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw/muon, 1e-2 sgdm).")
@@ -3131,7 +3274,25 @@ def main() -> None:
     )
     parser.add_argument("--in-memory", action="store_true")
     parser.add_argument("--sync-dir", type=Path, default=None)
+    parser.add_argument("--cache-sync-dir", type=Path, help="Restore and persist verified feature caches in this directory.")
+    parser.add_argument("--rebuild-caches", action="store_true", help="Recompute all derived caches requested by this invocation.")
+    parser.add_argument("--rebuild-prepared", action="store_true", help="Recompute prepared train and validation features and their derived caches.")
+    parser.add_argument("--reuse-completed", action="store_true", help="Reuse a completed result with matching run inputs and verified checkpoints.")
     args = parser.parse_args()
+
+    # Fail fast on invalid CLI flag combinations BEFORE building multi-GB caches.
+    use_due = not bool(args.no_due_delta_features)
+    use_rr44 = bool(args.repeat_rich_features)
+    use_mh = bool(args.multi_horizon_cycles)
+    if use_rr44 and not use_due:
+        raise ValueError("--repeat-rich-features cannot be combined with --no-due-delta-features.")
+    if bool(args.span_replenishment_features) and not use_mh:
+        raise ValueError("--span-replenishment-features requires --multi-horizon-cycles (5 spans: 1d..31-60d).")
+    if bool(args.span_replenishment_features) and not use_due:
+        raise ValueError("--span-replenishment-features cannot be combined with --no-due-delta-features.")
+    if args.eval_checkpoint is not None and not args.eval_checkpoint.is_file():
+        raise FileNotFoundError(f"Evaluation checkpoint not found: {args.eval_checkpoint}")
+    use_span_repl = bool(args.span_replenishment_features) and use_mh and use_due
 
     if args.check_feature_correlations:
         audit = run_train_only_replenishment_correlation_audit(
@@ -3146,9 +3307,13 @@ def main() -> None:
         print(json.dumps(audit, indent=2), flush=True)
         return
 
-    prepare_v2_full_dataset(force_features=False)
-    tr_e5_p, va_e5_p, _ = build_or_load_extra_cand_5()
-    pos_timing_dir, _ = build_or_load_positive_timing_cache()
+    force_derived = args.rebuild_caches or args.rebuild_prepared
+    prepared_manifest = prepare_v2_full_dataset(
+        force_features=args.rebuild_prepared, archive_dir=args.cache_sync_dir,
+    )
+    cache_opts = {"force": force_derived, "archive_dir": args.cache_sync_dir}
+    tr_e5_p, va_e5_p, extra_manifest = build_or_load_extra_cand_5(**cache_opts)
+    pos_timing_dir, timing_manifest = build_or_load_positive_timing_cache(**cache_opts)
     from .config import RAW_CUSTOMERS_PATH, load_v2_development_purchases
     from recommender.experiments.static_enrichment.metadata import load_enriched_companies
 
@@ -3170,6 +3335,7 @@ def main() -> None:
         max_buffer_days=args.max_buffer_days,
         seed=args.seed,
         sampling_mode=neg_sampling_mode,
+        **cache_opts,
     )
     cal_cache_dir: Optional[Path] = None
     cal_manifest: Optional[Dict[str, Any]] = None
@@ -3179,37 +3345,28 @@ def main() -> None:
             companies=shared_companies,
             calendar_sample_size=int(args.calendar_sample_size),
             seed=args.seed,
+            **cache_opts,
         )
     del shared_dev_purchases, shared_companies
-    if args.prepare_only:
-        print(
-            f"[v2-neg] Preparation complete. Timing cache: {pos_timing_dir} | "
-            f"Negative-date cache: {neg_cache_dir} | Calendar cache: {cal_cache_dir}",
-            flush=True,
-        )
-        return
-
-    dev = resolve_wave2_device(args.device)
-    if dev.type == "cuda":
-        torch.set_float32_matmul_precision("high")
 
     shared_meta, tr_meta, va_meta = load_prepared_metadata(PREPARED_ROOT)
-    mmap_mode = None if args.in_memory else "r"
+    in_memory = args.in_memory and not args.prepare_only
+    mmap_mode = None if in_memory else "r"
     tr_c38 = np.load(tr_meta["cand_38_path"], mmap_mode=mmap_mode)
     va_c38 = np.load(va_meta["cand_38_path"], mmap_mode=mmap_mode)
     tr_e5 = np.load(tr_e5_p, mmap_mode=mmap_mode)
     va_e5 = np.load(va_e5_p, mmap_mode=mmap_mode)
     pos_tr_cu4, pos_va_cu4, pos_tr_it2, pos_va_it2, gap_priors = load_positive_timing_cache(
-        pos_timing_dir, in_memory=args.in_memory
+        pos_timing_dir, in_memory=in_memory
     )
 
     neg_tr_meta, neg_va_meta, neg_tr_c38, neg_va_c38, neg_tr_e5, neg_va_e5, neg_tr_it2, neg_va_it2, _ = (
-        load_negative_date_cache(neg_cache_dir, in_memory=args.in_memory)
+        load_negative_date_cache(neg_cache_dir, in_memory=in_memory)
     )
     calendar_bundle: Optional[Dict[str, Any]] = None
     if cal_cache_dir is not None:
         cal_neg_meta, cal_neg_c38, cal_neg_e5, cal_neg_it2, cal_pos_rows, cal_man = load_returning_calendar_cache(
-            cal_cache_dir, in_memory=args.in_memory
+            cal_cache_dir, in_memory=in_memory
         )
         calendar_bundle = {
             "neg_va_meta": cal_neg_meta,
@@ -3236,14 +3393,6 @@ def main() -> None:
             raise ValueError(f"Expected {NUM_ITEM_FUTURE_HORIZONS} comma-separated horizon weights, got {raw!r}")
         return vals
 
-    use_due = not bool(args.no_due_delta_features)
-    use_rr44 = bool(args.repeat_rich_features) and use_due
-    use_mh = bool(args.multi_horizon_cycles)
-    if bool(args.span_replenishment_features) and not use_mh:
-        raise ValueError("--span-replenishment-features requires --multi-horizon-cycles (5 spans: 1d..31-60d).")
-    if bool(args.span_replenishment_features) and not use_due:
-        raise ValueError("--span-replenishment-features cannot be combined with --no-due-delta-features.")
-    use_span_repl = bool(args.span_replenishment_features) and use_mh and use_due
     enable_cust_cycle = use_mh and (float(args.cust_cycle_bce_weight) > 0.0 or float(args.cust_cycle_pair_weight) > 0.0)
     model_cfg = {
         **DEFAULT_NEG_DATES_MODEL_CFG,
@@ -3282,9 +3431,13 @@ def main() -> None:
     need_mh_cache = use_mh
     need_rr44_cache = use_rr44
     need_span_cache = use_span_repl
-    if args.eval_checkpoint is not None and args.eval_checkpoint.is_file():
+    if args.eval_checkpoint is not None:
+        # For --eval-checkpoint, drive required caches strictly from the checkpoint weights.
         _ck_peek = torch.load(args.eval_checkpoint, map_location="cpu", weights_only=False)
         _st_peek = _ck_peek["model_state_dict"] if isinstance(_ck_peek, Mapping) and "model_state_dict" in _ck_peek else _ck_peek
+        need_mh_cache = False
+        need_rr44_cache = False
+        need_span_cache = False
         if isinstance(_st_peek, Mapping):
             if "item_horizon_head.weight" in _st_peek or "main_span_out.weight" in _st_peek or "_span_one_hot_5d" in _st_peek:
                 need_mh_cache = True
@@ -3299,6 +3452,7 @@ def main() -> None:
             va_pos_meta=va_meta,
             neg_tr_meta=neg_tr_meta,
             neg_va_meta=neg_va_meta,
+            **cache_opts,
         )
         mh_data = load_multi_horizon_cache(mh_dir)
 
@@ -3318,8 +3472,9 @@ def main() -> None:
             shared_meta=shared_meta,
             priors=gap_priors,
             splits=rr_splits,
+            **cache_opts,
         )
-        rr_cust, rr_item = load_repeat_rich_cache(rr_dir, list(rr_splits.keys()), in_memory=args.in_memory)
+        rr_cust, rr_item = load_repeat_rich_cache(rr_dir, list(rr_splits.keys()), in_memory=in_memory)
         pos_tr_ce3, pos_va_ce3 = rr_cust["pos_train"], rr_cust["pos_val"]
         neg_tr_ce3, neg_va_ce3 = rr_cust["neg_train"], rr_cust["neg_val"]
         pos_tr_l10, pos_va_l10 = rr_item["pos_train"], rr_item["pos_val"]
@@ -3343,6 +3498,7 @@ def main() -> None:
             shared_meta=shared_meta,
             priors=gap_priors,
             splits=span_splits,
+            **cache_opts,
         )
         # Forward dynamic train-cutoff EB log-std priors into `gap_priors` so saved checkpoints seal them!
         if "cust_log_std_prior" in span_manifest:
@@ -3354,8 +3510,73 @@ def main() -> None:
         if calendar_bundle is not None:
             calendar_bundle["neg_va_span"] = span_loaded["cal_neg_val"]
 
+    cache_manifests = {
+        "extra_candidate_cache_manifest": extra_manifest,
+        "positive_timing_cache_manifest": timing_manifest,
+        "negative_date_cache_manifest": neg_manifest,
+        "returning_calendar_manifest": cal_manifest,
+        "multi_horizon_cache_manifest": mh_manifest,
+        "repeat_rich_cache_manifest": rr44_manifest,
+        "span_replenishment_cache_manifest": span_manifest,
+    }
+    cache_manifests = {name: manifest for name, manifest in cache_manifests.items() if manifest is not None}
+    cache_ids = {name: manifest["identity"] for name, manifest in cache_manifests.items()}
+    if args.prepare_only:
+        print(f"[v2-neg] Prepared run caches: {json.dumps(cache_ids)}", flush=True)
+        return
+
+    dev = resolve_wave2_device(args.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    out_dir = ARTIFACT_ROOT / f"neg_dates_{args.run_name}-seed{args.seed}"
+    evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
+    checkpoint_sha = None
     if args.eval_checkpoint is not None:
-        out_p = args.eval_out or (EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}.json")
+        checkpoint_sha = file_digest(args.eval_checkpoint)
+        evidence_path = args.eval_out or (
+            EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}_{checkpoint_sha[:10]}.json"
+        )
+    # Exclude pure runtime/orchestration flags that do not alter numerical outputs.
+    control_flags = {
+        "cache_sync_dir", "check_feature_correlations", "device", "eval_checkpoint", "eval_out",
+        "in_memory", "no_compile", "num_workers", "prefetch_batches", "prepare_only",
+        "rebuild_caches", "rebuild_prepared", "reuse_completed", "sync_dir",
+    }
+    precision_str = "bf16" if args.amp and supports_native_bf16(dev) else "fp32"
+    cache_seals = {
+        name: (manifest["identity"], manifest["output_sha256"]) for name, manifest in cache_manifests.items()
+    }
+    if checkpoint_sha is not None:
+        run_identity = json_digest({
+            "version": 3,
+            "mode": "eval_checkpoint",
+            "checkpoint_sha256": checkpoint_sha,
+            "precision": precision_str,
+            "prepared_sources": prepared_manifest["source_sha256"],
+            "cache_seals": cache_seals,
+            "calendar_sample_size": int(args.calendar_sample_size),
+            "neg_share": float(args.neg_share),
+            "uniform_calendar_neg": bool(args.uniform_calendar_neg),
+        })
+    else:
+        run_identity = json_digest({
+            "version": 3,
+            "mode": "train",
+            "arguments": {key: value for key, value in vars(args).items() if key not in control_flags},
+            "model_cfg": {
+                k: (list(v) if isinstance(v, tuple) else v) for k, v in model_cfg.items()
+            },
+            "precision": precision_str,
+            "prepared_sources": prepared_manifest["source_sha256"],
+            "cache_seals": cache_seals,
+            "checkpoint_sha256": None,
+        })
+    if args.reuse_completed and not force_derived and _reuse_completed_run(
+        evidence_path, out_dir, run_identity, checkpoint_sha=checkpoint_sha, sync_dir=args.sync_dir,
+    ):
+        return
+
+    if args.eval_checkpoint is not None:
         report = evaluate_existing_checkpoint_on_neg_dates(
             args.eval_checkpoint,
             shared_meta=shared_meta,
@@ -3382,14 +3603,15 @@ def main() -> None:
             batch_size=args.batch_size,
             eval_batch_size=args.eval_batch_size,
             amp=args.amp,
-            out_path=out_p,
+            out_path=None,
         )
-        sync_outputs_to_dir(args.sync_dir, (out_p,))
-        print(f"[v2-neg] Saved checkpoint evaluation -> {out_p}", flush=True)
+        report.update(cache_manifests, run_identity=run_identity, heldout_access=False)
+        atomic_json(report, evidence_path, overwrite=True)
+        sync_outputs_to_dir(args.sync_dir, (evidence_path,))
+        print(f"[v2-neg] Saved checkpoint evaluation -> {evidence_path}", flush=True)
         print(json.dumps(report["evaluation"]["raw_combined"]["confident_prediction_metrics"], indent=2), flush=True)
         return
 
-    out_dir = ARTIFACT_ROOT / f"neg_dates_{args.run_name}-seed{args.seed}"
     summary = train_and_eval_negative_dates(
         run_name=args.run_name,
         shared_meta=shared_meta,
@@ -3479,18 +3701,14 @@ def main() -> None:
         prefetch_batches=args.prefetch_batches,
         sync_dir=args.sync_dir,
     )
-    summary["negative_date_cache_manifest"] = neg_manifest
-    if cal_manifest is not None:
-        summary["returning_calendar_manifest"] = cal_manifest
-    if mh_manifest is not None:
-        summary["multi_horizon_cache_manifest"] = mh_manifest
-    if rr44_manifest is not None:
-        summary["repeat_rich_cache_manifest"] = rr44_manifest
-    if span_manifest is not None:
-        summary["span_replenishment_cache_manifest"] = span_manifest
-    evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
+    summary.update(
+        cache_manifests,
+        run_identity=run_identity,
+        prediction_sha256={path.name: file_digest(path) for path in out_dir.glob("predictions_*.npz")},
+    )
+    atomic_json(summary, out_dir / "result.json", overwrite=True)
     atomic_json(summary, evidence_path, overwrite=True)
-    sync_outputs_to_dir(args.sync_dir, (evidence_path,))
+    sync_outputs_to_dir(args.sync_dir, (out_dir / "result.json", evidence_path))
     print(f"[v2-neg] Saved experiment summary -> {evidence_path}", flush=True)
 
 

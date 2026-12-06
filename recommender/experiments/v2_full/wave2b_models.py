@@ -148,12 +148,15 @@ class PerSpanLinearOut(nn.Module):
         nn.init.uniform_(self.weight, -bound, bound)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        w = self.weight.to(dtype=h.dtype)
-        b = self.bias.to(dtype=h.dtype)
-        if h.ndim == 3:
-            return (h * w.unsqueeze(0)).sum(dim=-1) + b.unsqueeze(0)
-        if h.ndim == 4:
-            return (h * w.view(1, 1, self.num_spans, self.in_dim)).sum(dim=-1) + b.view(1, 1, self.num_spans)
+        # Always compute final readout logits in float32 (cost ~1.5 MB) to avoid 7-bit bf16 quantization
+        # on [-16, -4] Option A / Main logits while keeping PerSpanFiLM hidden activations in bf16.
+        hf = h.float()
+        w = self.weight.float()
+        b = self.bias.float()
+        if hf.ndim == 3:
+            return (hf * w.unsqueeze(0)).sum(dim=-1) + b.unsqueeze(0)
+        if hf.ndim == 4:
+            return (hf * w.view(1, 1, self.num_spans, self.in_dim)).sum(dim=-1) + b.view(1, 1, self.num_spans)
         raise ValueError(f"Expected 3D or 4D tensor for PerSpanLinearOut, got shape {tuple(h.shape)}")
 
 
@@ -957,7 +960,8 @@ class TopKCloneCopurchaseReranker(nn.Module):
         )
         # Gate residual by max clone attention mass so A_{i,none} = 1.0 mathematically enforces delta1 = 0.0
         cl_gate = clone_mass.max(dim=-1).values
-        delta1 = cl_gate * self.max_delta * torch.tanh(self.clone_ffn(cl_in).squeeze(-1).float())
+        with _autocast_disabled_ctx(z0.device):
+            delta1 = cl_gate * self.max_delta * torch.tanh(self.clone_ffn(cl_in.float()).squeeze(-1).float())
         delta1 = torch.where(top_valid, delta1, torch.zeros_like(delta1))
         z1 = top_z0 + delta1  # (BS, K) resolved post-clone score
 
@@ -1018,14 +1022,16 @@ class TopKCloneCopurchaseReranker(nn.Module):
         )
         # Gate residual by max co-purchase attention mass so A_{i,none} = 1.0 mathematically enforces delta2 = 0.0
         cop_gate = cop_mass.max(dim=-1).values
-        delta2 = cop_gate * self.max_delta * torch.tanh(self.cop_ffn(cop_in).squeeze(-1).float())
+        with _autocast_disabled_ctx(z0.device):
+            delta2 = cop_gate * self.max_delta * torch.tanh(self.cop_ffn(cop_in.float()).squeeze(-1).float())
         delta2 = torch.where(top_valid, delta2, torch.zeros_like(delta2))
 
         total_delta_bsk = torch.where(top_valid, delta1 + delta2, torch.zeros_like(top_z0))
         delta_full_bsc = torch.zeros_like(z_bsc).scatter_add(
             2, top_idx_bsk, total_delta_bsk.view(b_size, n_spans, k_eff)
         )
-        z_out = z0 + delta_full_bsc.transpose(1, 2).to(dtype=orig_dtype)
+        # Keep reranked logits in float32 (matching PerSpanLinearOut & ESMM calibration precision).
+        z_out = z0.float() + delta_full_bsc.transpose(1, 2)
 
         anchor_out: Optional[Dict[str, torch.Tensor]] = None
         if return_anchor_ctx:
@@ -2057,11 +2063,7 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             # Option A, or the shared backbone!
             if logits is not None:
                 main_joint_1d = combine_esmm_logits(ord_1d, logits.detach())
-                logits = (
-                    torch.where(has_seen[:, None], main_joint_1d, logits.detach().float())
-                    if self.option_a_head is None
-                    else main_joint_1d
-                )
+                logits = torch.where(has_seen[:, None], main_joint_1d, logits.detach().float())
                 if candidate_mask is not None:
                     logits = logits.masked_fill(~candidate_mask, -torch.inf)
             if item_horizon_logits is not None and ord_h is not None:

@@ -185,8 +185,16 @@ def esmm_order_bce_loss(
     targets: torch.Tensor,
     valid_mask: torch.Tensor,
     sample_weight: Optional[torch.Tensor] = None,
+    *,
+    expected_mean_weight: Optional[float] = None,
 ) -> torch.Tensor:
-    """Weighted binary cross-entropy for ESMM scalar order-gate `P(buy any item)`."""
+    """Weighted binary cross-entropy for ESMM scalar order-gate `P(buy any item)`.
+
+    When `expected_mean_weight` is provided (e.g., exact train-population `E[w | valid]` under
+    skewed Horvitz-Thompson IPW), normalizes by `valid_count * expected_mean_weight` instead of
+    the volatile per-minibatch Hajek sum `w.sum()`, eliminating small-subset ratio bias and
+    gradient spikes.
+    """
     dtype = torch.float64 if order_logits.device.type == "cpu" else torch.float32
     lg = order_logits.to(dtype)
     tgt = targets.to(device=lg.device, dtype=dtype)
@@ -196,7 +204,10 @@ def esmm_order_bce_loss(
     w = vm.to(dtype)
     if sample_weight is not None:
         w = w * sample_weight.to(device=lg.device, dtype=dtype)
-    denom = w.sum()
+    if expected_mean_weight is not None and float(expected_mean_weight) > 0.0:
+        denom = vm.to(dtype).sum() * float(expected_mean_weight)
+    else:
+        denom = w.sum()
     safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
     return ((bce * w).sum() / safe_denom).to(order_logits.dtype)
 

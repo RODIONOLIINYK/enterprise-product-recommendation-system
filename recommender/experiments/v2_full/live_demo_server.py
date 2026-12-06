@@ -930,7 +930,10 @@ class StandaloneWave2BE2ERanker(nn.Module):
             ord_eff[:, 0:1] = ord_1d
             esmm_ord_eff_np = ord_eff.squeeze(0).cpu().numpy()
 
-            main_logits = combine_esmm_logits(ord_1d, main_logits).masked_fill(~candidate_mask, -torch.inf)
+            main_joint_1d = combine_esmm_logits(ord_1d, main_logits)
+            main_logits = torch.where(has_seen[:, None], main_joint_1d, main_logits.float()).masked_fill(
+                ~candidate_mask, -torch.inf
+            )
             if main_mh_t is not None and ord_h is not None:
                 main_mh_t = combine_esmm_logits(ord_h, main_mh_t).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
             unseen_joint_1d = combine_esmm_unseen_logits(

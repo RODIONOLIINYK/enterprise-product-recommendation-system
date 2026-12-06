@@ -42,6 +42,7 @@ from recommender.artifacts import atomic_json, file_digest, json_digest
 from recommender.sequences import PURCHASE_DATE_ORIGIN
 from recommender.shared_data import atomic_torch_save
 
+from .cache_persistence import SealedCache
 from .config import PREPARED_ROOT, TEST_START_V2, TRAIN_CUTOFF_V2, load_v2_development_purchases
 from .provenance import input_digest
 from .replenishment_timing import validate_development_events
@@ -252,6 +253,7 @@ def build_or_load_multi_horizon_cache(
     train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
     test_start: pd.Timestamp = TEST_START_V2,
     force: bool = False,
+    archive_dir: Optional[Path] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed compact multi-horizon targets for pos/neg train & val splits."""
     train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
@@ -295,13 +297,11 @@ def build_or_load_multi_horizon_cache(
     cache_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = cache_dir / "manifest.json"
     expected_files = ("pos_train.pt", "neg_train.pt", "pos_val.pt", "neg_val.pt")
-    if not force and manifest_path.is_file() and all((cache_dir / f).is_file() for f in expected_files):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("identity") == identity and all(
-            manifest.get("output_sha256", {}).get(f) == file_digest(cache_dir / f) for f in expected_files
-        ):
-            print(f"[v2-mh] Reusing verified multi-horizon targets cache -> {manifest_path}", flush=True)
-            return cache_dir, manifest
+    cache = SealedCache(cache_dir, {name: name for name in expected_files}, archive_dir)
+    manifest = cache.load(force=force)
+    if manifest is not None:
+        print(f"[v2-mh] Reusing verified multi-horizon targets cache -> {manifest_path}", flush=True)
+        return cache_dir, manifest
 
     t0 = time.perf_counter()
     universe = shared_meta["universe"]
@@ -371,6 +371,7 @@ def build_or_load_multi_horizon_cache(
         "elapsed_seconds": float(time.perf_counter() - t0),
     }
     atomic_json(manifest, manifest_path, overwrite=True)
+    cache.publish()
     print(f"[v2-mh] Built multi-horizon target cache in {manifest['elapsed_seconds']:.1f}s -> {manifest_path}", flush=True)
     return cache_dir, manifest
 
@@ -669,6 +670,8 @@ def compute_multi_horizon_item_losses(
     esmm_horizon_order_bce_weight: float | Sequence[float] = 0.0,
     esmm_horizon_unseen_gate_bce_weight: float | Sequence[float] = 0.0,
     esmm_horizon_gate_sample_weight: Optional[torch.Tensor] = None,
+    esmm_horizon_order_mean_weights: Optional[Sequence[float]] = None,
+    esmm_horizon_unseen_gate_mean_weights: Optional[Sequence[float]] = None,
 ) -> torch.Tensor:
     """Compute disjoint future-interval item losses (`1_7d, 8_16d, 17_30d, 31_60d`) on Main & Option A heads.
 
@@ -736,18 +739,30 @@ def compute_multi_horizon_item_losses(
             #    p_order across ALL uncensored rows; p_any_unseen on real-purchase windows with seen pool
             #    (matching `combine_esmm_unseen_logits` 1:1 where `~has_seen` forces `p_any_unseen = 1.0`).
             if w_ord_h > 0.0:
+                exp_ord_mw = (
+                    float(esmm_horizon_order_mean_weights[h_i])
+                    if esmm_horizon_order_mean_weights is not None
+                    else None
+                )
                 total = total + w_ord_h * esmm_order_bce_loss(
                     esmm_order_future_logits[:, h_i].float(),
                     has_any_buy_h.float(),
                     h_valid,
                     w_gate_h,
+                    expected_mean_weight=exp_ord_mw,
                 )
             if esmm_any_unseen_future_logits is not None and w_un_gate_h > 0.0:
+                exp_un_mw = (
+                    float(esmm_horizon_unseen_gate_mean_weights[h_i])
+                    if esmm_horizon_unseen_gate_mean_weights is not None
+                    else None
+                )
                 total = total + w_un_gate_h * esmm_order_bce_loss(
                     esmm_any_unseen_future_logits[:, h_i].float(),
                     has_any_unseen_h.float(),
                     h_valid & has_any_buy_h & has_seen,
                     w_gate_h,
+                    expected_mean_weight=exp_un_mw,
                 )
 
             # 2. Pure conditional ranking (BCE + RCR):

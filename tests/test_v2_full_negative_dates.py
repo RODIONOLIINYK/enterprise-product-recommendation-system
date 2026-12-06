@@ -703,6 +703,20 @@ def test_end_to_end_negative_dates_train_and_eval_smoke(tmp_path: Path):
     assert (out_dir / "best_discovery.pt").is_file()
     assert (out_dir / "result.json").is_file()
     assert len(summary["epoch_history"]) == 2
+    assert summary["device"] == "cpu"
+    assert 0 < summary["final_evaluation_seconds"] < summary["training_seconds"]
+    for epoch in summary["epoch_history"]:
+        assert epoch["train_rows"] == 32
+        assert epoch["optimizer_steps"] == 4
+        assert epoch["cuda_train_peak_bytes"] is None
+        timings = epoch["timings"]
+        phases = (
+            timings["train_seconds"],
+            timings["validation_forward_seconds"],
+            timings["validation_metrics_and_checkpoint_seconds"],
+        )
+        assert all(seconds > 0 for seconds in phases)
+        assert sum(phases) == pytest.approx(timings["epoch_seconds"])
 
     cal_sel = summary["selections"]["calibrated"]
     assert "positive_only_benchmark" in cal_sel
@@ -4559,7 +4573,7 @@ def test_platt_calibration_cuda_newton_oom_fallback_matches_cpu(monkeypatch):
 
 
 def test_colab_notebook_review_fixes_guarded_and_compiles(tmp_path: Path):
-    """Regression test for Colab notebook fixes: cache names, optional 30% ref guard, precision gate, load-only Cell 8."""
+    """Keep live cache validation, guarded historical comparisons, and CPU-only Tier 2 preparation."""
     import json
 
     nb_path = Path("notebooks/colab_v2_full_negative_dates.ipynb")
@@ -4568,16 +4582,15 @@ def test_colab_notebook_review_fixes_guarded_and_compiles(tmp_path: Path):
     for idx, src in enumerate(code_cells):
         compile(src, f"colab_cell_{idx}", "exec")
 
-    # Finding #5: Drive sync scans actual builder directory names
-    sync_cell = next(c for c in code_cells if "DERIVED_CACHE_NAMESPACES" in c)
-    assert '"multi_horizon_targets"' in sync_cell
-    assert '"repeat_rich_v1"' in sync_cell
-    assert '"repeat_rich_44"' not in sync_cell
+    # The script restores the exact sealed cache names used by the builders.
+    sync_cell = next(c for c in code_cells if "cache_sync_args =" in c)
+    assert '"--cache-sync-dir"' in sync_cell
+    assert "restore_derived_caches_from_drive" not in sync_cell
 
-    # Finding #2: Reference reuse checks effective eval_precision
+    # Live reference evaluation uses the runner's verified reuse path.
     ref_cell = next(c for c in code_cells if "EXPECTED_REF_EVAL_PRECISION =" in c)
-    assert 'actual_prec = rep.get("eval_precision", "fp32")' in ref_cell
-    assert "actual_prec == EXPECTED_REF_EVAL_PRECISION" in ref_cell
+    assert 'dataset_args.append("--reuse-completed")' in ref_cell
+    assert '"--eval-checkpoint", str(ref_ckpt)' in ref_cell
 
     # Finding #6: Historical RUN_NEXT_GEN_2EXPS block is strictly load-only (no retraining under nor075 names)
     ng_cell = next(c for c in code_cells if "RUN_NEXT_GEN_2EXPS" in c)
@@ -4586,6 +4599,25 @@ def test_colab_notebook_review_fixes_guarded_and_compiles(tmp_path: Path):
 
     # Finding #1: Optional 30% comparison must NOT crash when 30% ref report is absent, even if 50% ref is mandatory
     import ast
+
+    tier_cell = next(c for c in code_cells if "def prepare_tier2_caches" in c)
+    tier_tree = ast.parse(tier_cell)
+    prepare = next(node for node in tier_tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name == "prepare_tier2_caches")
+    calls = []
+    ns = {
+        "run_module": lambda *args: calls.append(args),
+        "TIER1_COMMON_BASE_ARGS": ["--multi-horizon-cycles"],
+        "TIER2_ESMM_STD_ARGS": ["--uniform-calendar-neg", "--span-replenishment-features"],
+    }
+    exec(compile(ast.Module(body=[prepare], type_ignores=[]), str(nb_path), "exec"), ns)
+    ns["prepare_tier2_caches"]()
+    assert calls == [("run_v2_full_neg_dates", "--prepare-only", "--multi-horizon-cycles",
+                      "--uniform-calendar-neg", "--span-replenishment-features")]
+    calls.clear()
+    ns["prepare_tier2_caches"](force_rebuild=True)
+    assert calls == [("run_v2_full_neg_dates", "--prepare-only", "--rebuild-caches", "--multi-horizon-cycles",
+                      "--uniform-calendar-neg", "--span-replenishment-features")]
 
     cmp_cell = next(c for c in code_cells if "def verify_matching_cache_identity" in c)
     assert 'if share_str != "0.50" and share_str not in ref_cache_ids:' in cmp_cell
@@ -5186,6 +5218,7 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
     assert "eq5span" not in t_cell and "neg17" not in t_cell
     tier1_block, tier2_block = t_cell.split("TIER2_ESMM_BASE_ARGS = [")
     assert "--uniform-calendar-neg" not in tier1_block
+    assert 'MUON_BASE_MODE = "all_muon"' in tier1_block
     for opt_arm in (
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01",
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_heads_adamw",
@@ -5193,7 +5226,124 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_towers_heads_adamw",
     ):
         assert opt_arm in tier1_block
-    assert tier2_block.count("*TIER2_ESMM_BASE_ARGS") + tier2_block.count("*TIER2_ESMM_STD_ARGS") >= 3
+    tier2_base_list = tier2_block.split("]", 1)[0]
+    assert "--repeat-rich-features" not in tier2_base_list
+    assert "_rr44_span_esmm" not in tier2_block
+    assert "RUN_TIER2_TOP32_PRM" not in t_cell
+    assert "TIER2_ESMM_DECAY5SPAN_ARGS" in tier2_block
+    assert '[*TIER2_ESMM_DECAY5SPAN_ARGS, "--top32-prm-reranker"]' in tier2_block
+    assert tier2_block.count("*TIER2_ESMM_BASE_ARGS") + tier2_block.count("*TIER2_ESMM_STD_ARGS") + tier2_block.count("*TIER2_ESMM_DECAY5SPAN_ARGS") >= 3
+
+    # 7b. Verify cand_43 + CUST_11 (no --repeat-rich-features) + 5-span + ESMM + Top32 PRM forward & state-inference
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _infer_wave2_cfg_from_state
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker, strip_wave2b_training_aux
+
+    m_c43 = Wave2BE2ERanker(
+        product_attr_vocab_sizes={
+            "category": 4, "subcategory": 4, "business_line": 4,
+            "tier": 4, "unit": 4, "country_of_origin": 4,
+        },
+        num_cities=5,
+        num_regions=5,
+        num_industries=5,
+        num_candidate_features=43,
+        num_customer_features=11,
+        num_pairwise_bias_features=43,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        aux_60d_enabled=False,
+        num_item_future_horizons=4,
+        num_cust_cycle_horizons=0,
+        cust_mlp_feature_indices=(),
+        esmm_order_gate=True,
+        span_replenishment_enabled=True,
+        top32_prm_reranker=True,
+    )
+    out_c43 = m_c43(
+        company_text_embedding=torch.randn(2, 1024),
+        city_id=torch.ones(2, dtype=torch.long),
+        region_id=torch.ones(2, dtype=torch.long),
+        industry_id=torch.ones(2, dtype=torch.long),
+        customer_features=torch.randn(2, 11),
+        sequence=torch.randn(2, 8, 9),
+        attention_mask=torch.ones(2, 8, dtype=torch.long),
+        seq_product_ids=torch.randint(1, 17, (2, 8)),
+        seq_purchase_dates=torch.linspace(1.0, 2.0, 8).unsqueeze(0).expand(2, -1),
+        prediction_day=torch.full((2,), 800.0),
+        candidate_features=torch.rand(2, 16, 43),
+        candidate_mask=torch.ones(2, 16, dtype=torch.bool),
+        cust_span_feats=torch.rand(2, 5, 4),
+        item_repl_params=torch.rand(2, 16, 4),
+        prod_inputs={
+            "text_embedding": torch.randn(16, 1024),
+            "demand_features": torch.randn(16, 65),
+            "attr_ids": {
+                k: torch.ones(16, dtype=torch.long)
+                for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")
+            },
+        },
+        return_aux=True,
+    )
+    assert out_c43["output"].scores.shape == (2, 16)
+    assert out_c43["esmm_order_logits"].shape == (2, 5)
+    assert out_c43["esmm_any_unseen_logits"].shape == (2, 5)
+    inferred_c43 = _infer_wave2_cfg_from_state(strip_wave2b_training_aux(m_c43.state_dict()), {})
+    assert inferred_c43["num_candidate_features"] == 43
+    assert inferred_c43["num_customer_features"] == 11
+    assert inferred_c43["use_replenishment_timing_43"] is True
+    assert inferred_c43["use_repeat_rich_44"] is False
+    assert inferred_c43["esmm_order_gate"] is True
+    assert inferred_c43["span_replenishment_enabled"] is True
+    assert inferred_c43["top32_prm_reranker"] is True
+
+    # 7c. Neon Pro audit regressions: FP32 readout under bf16 autocast, cold-start output.logits guard,
+    #     and unbiased expected_mean_weight normalization in esmm_order_bce_loss
+    cf_cold = torch.rand(2, 16, 43)
+    cf_cold[0, :, 0] = 0.0  # row 0 = cold-start (~has_seen)
+    cf_cold[1, :4, 0] = 1.0  # row 1 = returning
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_bf16 = m_c43(
+            company_text_embedding=torch.randn(2, 1024),
+            city_id=torch.ones(2, dtype=torch.long),
+            region_id=torch.ones(2, dtype=torch.long),
+            industry_id=torch.ones(2, dtype=torch.long),
+            customer_features=torch.randn(2, 11),
+            sequence=torch.randn(2, 8, 9),
+            attention_mask=torch.ones(2, 8, dtype=torch.long),
+            seq_product_ids=torch.randint(1, 17, (2, 8)),
+            seq_purchase_dates=torch.linspace(1.0, 2.0, 8).unsqueeze(0).expand(2, -1),
+            prediction_day=torch.full((2,), 800.0),
+            candidate_features=cf_cold,
+            candidate_mask=torch.ones(2, 16, dtype=torch.bool),
+            cust_span_feats=torch.rand(2, 5, 4),
+            item_repl_params=torch.rand(2, 16, 4),
+            prod_inputs={
+                "text_embedding": torch.randn(16, 1024),
+                "demand_features": torch.randn(16, 65),
+                "attr_ids": {
+                    k: torch.ones(16, dtype=torch.long)
+                    for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")
+                },
+            },
+            return_aux=True,
+        )
+    assert out_bf16["esmm_cond_main_logits"].dtype == torch.float32
+    assert out_bf16["esmm_cond_unseen_logits"].dtype == torch.float32
+    assert out_bf16["esmm_cond_item_horizon_logits"].dtype == torch.float32
+    assert out_bf16["esmm_cond_unseen_item_horizon_logits"].dtype == torch.float32
+    # Row 0 (~has_seen) must preserve untouched conditional main logits (not multiplied by OOD ord_1d)
+    assert torch.allclose(out_bf16["output"].scores[0], out_bf16["esmm_cond_main_logits"][0], atol=1e-6)
+
+    from recommender.experiments.v2_full.wave2_utils import esmm_order_bce_loss
+
+    lg_ht = torch.tensor([0.5, -0.5, 0.2], dtype=torch.float32)
+    tg_ht = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32)
+    vm_ht = torch.tensor([True, True, True])
+    sw_ht = torch.tensor([0.015, 0.015, 0.015], dtype=torch.float32)  # batch with zero Y_0=0 rows
+    loss_hajek = esmm_order_bce_loss(lg_ht, tg_ht, vm_ht, sw_ht)
+    loss_unbiased = esmm_order_bce_loss(lg_ht, tg_ht, vm_ht, sw_ht, expected_mean_weight=0.50)
+    # With expected_mean_weight=0.50, a batch of only 0.015-weight rows is NOT inflated ~33x!
+    assert float(loss_unbiased) == pytest.approx(float(loss_hajek) * (0.015 / 0.50), rel=1e-5)
 
     # 8. ERP unit-aware canonical liters/kg volume normalization + aligned log1p(2000) sequence cap
     from recommender.experiments.roadmap_v2.stage5_base_entity import build_base_name_sequences
