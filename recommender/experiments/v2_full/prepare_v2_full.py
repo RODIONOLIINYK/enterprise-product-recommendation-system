@@ -110,13 +110,24 @@ PRODUCT_ATTR_KEY_MAP: Dict[str, str] = {
 
 
 def copy_raw_sources(downloads_root: Path = DOWNLOADS_ROOT) -> None:
-    """Copy raw v2_full sources from Downloads into data/v2_full/raw/ (idempotent)."""
+    """Copy raw v2_full sources from Downloads into data/v2_full/raw/ (idempotent).
+
+    When dev-only `cleaned_dev_purchases.csv` (or `cleaned_purchases.csv`) and
+    `commercial_dev_events.parquet` already exist (e.g. on Colab), `dataset.xlsx`
+    is never required or touched.
+    """
     RAW_ROOT.mkdir(parents=True, exist_ok=True)
-    for fname, dst in (
-        ("dataset.xlsx", RAW_WORKBOOK_PATH),
+    has_dev_tables = (
+        (DEV_PURCHASES_PATH.is_file() or CLEANED_PURCHASES_PATH.is_file())
+        and COMMERCIAL_DEV_PARQUET_PATH.is_file()
+    )
+    required = [
         ("customers.csv", RAW_CUSTOMERS_PATH),
         ("items.csv", RAW_ITEMS_PATH),
-    ):
+    ]
+    if not has_dev_tables:
+        required.insert(0, ("dataset.xlsx", RAW_WORKBOOK_PATH))
+    for fname, dst in required:
         if dst.is_file():
             continue
         src = downloads_root / fname
@@ -653,7 +664,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
         "num_base_names": n_bn,
         "trained_base_names": int(universe["trained_base_names"]),
         "source_sha256": {
-            "dataset_xlsx": file_digest(RAW_WORKBOOK_PATH),
+            "dataset_xlsx": file_digest(RAW_WORKBOOK_PATH) if RAW_WORKBOOK_PATH.is_file() else None,
             "customers_csv": file_digest(RAW_CUSTOMERS_PATH),
             "items_csv": file_digest(RAW_ITEMS_PATH),
             "cleaned_development_csv": file_digest(DEV_PURCHASES_PATH) if DEV_PURCHASES_PATH.is_file() else None,
