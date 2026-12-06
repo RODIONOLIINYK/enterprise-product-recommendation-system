@@ -4827,7 +4827,7 @@ def test_audit_wave2_fixes_and_optimization_exact_parity():
     assert "TORCHINDUCTOR_FX_GRAPH_CACHE" in nb_src
     assert "XLA_PERSISTENT_CACHE_PATH" in nb_src
     assert '"--eval-batch-size", "512"' in nb_src
-    assert "RUN_TIER1_EXTRA_NON_ESMM = False" in nb_src
+    assert "RUN_TIER1_EXTRA_NON_ESMM" not in nb_src
     assert '"--esmm-joint-bce-weight", "0.0"' in nb_src
     assert '"--esmm-joint-bce-weight", "0.35"' not in nb_src
 
@@ -5177,15 +5177,16 @@ def test_bucket_a_pure_bug_sampling_and_eval_fixes():
     assert torch.allclose(bs_lg[0], cu_lg[0], atol=1e-6)
 
     # 7. Notebook guard: all 3 ESMM arms unpack TIER2_ESMM_BASE_ARGS (with --uniform-calendar-neg)
-    # while Tier 1 keeps the stratified cache and exposes all 5 optimizer arms (M0_adamw + M0a..M0d)
+    # while Tier 1 keeps the stratified cache and exposes all 4 Muon routing arms (M0a..M0d) with M2b/M2c removed
     nb = json.loads(Path("notebooks/colab_v2_full_negative_dates.ipynb").read_text(encoding="utf-8"))
     t_cell = next("".join(c["source"]) for c in nb["cells"] if c.get("cell_type") == "code" and "RUN_TIER2_ESMM" in "".join(c["source"]))
     assert '"--uniform-calendar-neg"' in t_cell
     assert "TIER2_ESMM_BASE_ARGS" in t_cell
+    assert "RUN_TIER1_EXTRA_NON_ESMM" not in t_cell
+    assert "eq5span" not in t_cell and "neg17" not in t_cell
     tier1_block, tier2_block = t_cell.split("TIER2_ESMM_BASE_ARGS = [")
     assert "--uniform-calendar-neg" not in tier1_block
     for opt_arm in (
-        "w2_2mem_neg50_mh_rcr_adamw_ep7",
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01",
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_heads_adamw",
         "w2_2mem_neg50_mh_rcr_muon_ep7_mlr4e4_mwd01_towers_adamw",
