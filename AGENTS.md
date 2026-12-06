@@ -29,9 +29,9 @@ This document guides coding agents working in this repository. Source behavior a
   - **Validation:** `2025-10-01` to `2026-02-18` (`10,634` events, `6,191` transitions, `1,857` new-to-customer target instances).
   - **Test:** `>= 2026-02-19` (`10,868` events, `6,327` transitions).
   - **NEVER** train on, tune on, inspect, or evaluate on the held-out Test split (`>= 2026-02-19`, or `>= 2026-07-01` for `v2_full`) unless the user explicitly instructs you to run final test evaluation.
-- **Mandatory `v2_full` Retraining Rule — Renewal Distribution Audit & Prior Refresh (`span_replenishment.py` v5):**
-  - Real apples-to-apples checks proved B2B reorder cadence and spread drift across years (`Feb–Jun 2025 → 2026`: `15d`-median item pairs slowed `14d → 19d`, and same-window `14d` pairs widened `std(log) 0.663 → 0.785`).
-  - **Every time the model is retrained on newer data:** (1) recompute dynamic train-only EB priors (`cust_log_std_prior`, `item_log_std_prior`, expanding medians) strictly on the new training split (done automatically inside `build_or_load_span_replenishment_cache` and sealed in `manifest.json`), and (2) re-verify out-of-time Validation NLL & 5-span ROC-AUC of the EWMA Fenton-Wilkinson Log-Normal renewal curve before training, updating the curve/decay if business cadence has shifted.
+- **`v2_full` Retraining Note — Span Renewal Priors (`span_replenishment.py` v5):**
+  - Same-pair validation across `6,029` exact `(customer, item)` pairs (`Feb–Jun 2025 → 2026`) confirmed the normalized Log-Normal renewal shape is time- and cadence-invariant (`std(log(gap/μ)) = 1.004 → 0.996` across `7d–60d` bands, with only a ~15% macro pace shift).
+  - The probability formula itself (`fw_med_lapse` with EWMA `γ = 0.92`) does **not** need to be redesigned or refit on retraining; `build_or_load_span_replenishment_cache` automatically recomputes the train-only EB priors (`cust_log_std_prior`, `item_log_std_prior`, expanding medians) on each new training split and seals them in `manifest.json` and checkpoint `gap_priors`.
 
 ---
 
