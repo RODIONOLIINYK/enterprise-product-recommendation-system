@@ -66,6 +66,17 @@ def _try_get_tpu_device(preferred: Optional[str] = None) -> Optional[torch.devic
             os.environ.setdefault("PJRT_DEVICE", "TPU")
             import torch_xla
 
+            # Enable persistent XLA compilation cache across runs when available
+            cache_dir = os.environ.get("XLA_PERSISTENT_CACHE_PATH", "/content/xla_cache")
+            if cache_dir and (os.path.isdir("/content") or "XLA_PERSISTENT_CACHE_PATH" in os.environ):
+                try:
+                    import torch_xla.runtime as xr
+
+                    os.makedirs(cache_dir, exist_ok=True)
+                    xr.initialize_cache(cache_dir, readonly=False)
+                except Exception:
+                    pass
+
             if hasattr(torch_xla, "device"):
                 return torch_xla.device()
             import torch_xla.core.xla_model as xm
@@ -134,6 +145,16 @@ def tpu_mark_step(dev: torch.device) -> None:
 def tpu_optimizer_step(opt: torch.optim.Optimizer, dev: torch.device) -> None:
     """Execute optimizer step cleanly on CUDA/CPU/MPS/native-TPU and `torch_xla` TPU."""
     if dev.type == "xla":
+        # Fast path on single-chip Colab TPU (v5e-1 / v6e-1): skip all-reduce gradient traversal
+        try:
+            import torch_xla.runtime as xr
+
+            if int(xr.world_size()) == 1:
+                opt.step()
+                tpu_mark_step(dev)
+                return
+        except Exception:
+            pass
         try:
             import torch_xla.core.xla_model as xm
 
@@ -170,12 +191,14 @@ def esmm_order_bce_loss(
     lg = order_logits.to(dtype)
     tgt = targets.to(device=lg.device, dtype=dtype)
     vm = valid_mask.to(device=lg.device, dtype=torch.bool)
-    bce = F.binary_cross_entropy_with_logits(lg, tgt, reduction="none")
+    safe_lg = torch.where(vm, lg, torch.zeros_like(lg))
+    bce = F.binary_cross_entropy_with_logits(safe_lg, tgt, reduction="none")
     w = vm.to(dtype)
     if sample_weight is not None:
         w = w * sample_weight.to(device=lg.device, dtype=dtype)
     denom = w.sum()
-    return ((bce * w).sum() / torch.where(denom > 0, denom, 1.0)).to(order_logits.dtype)
+    safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
+    return ((bce * w).sum() / safe_denom).to(order_logits.dtype)
 
 
 class WeightedRankerLoss(nn.Module):
@@ -242,6 +265,11 @@ class WeightedRankerLoss(nn.Module):
         self.confident_fp_weight = float(confident_fp_weight)
         self.confident_fp_gamma = float(confident_fp_gamma)
         self.neg_date_bce_multiplier = float(neg_date_bce_multiplier)
+        # Pre-register non-persistent buffer only when pos_weight != 1.0 (eliminates 20x/step H2D syncs!)
+        if self.pos_weight != 1.0:
+            self.register_buffer("_pos_weight_buf", torch.tensor([self.pos_weight], dtype=torch.float32), persistent=False)
+        else:
+            self._pos_weight_buf: Optional[torch.Tensor] = None
 
     def forward(
         self,
@@ -301,55 +329,61 @@ class WeightedRankerLoss(nn.Module):
         row_has_pos = pos_mask.any(dim=-1)
         row_has_valid_1d = cmask.any(dim=-1)
 
-        pw = logits.new_tensor([self.pos_weight])
-        bce_terms = F.binary_cross_entropy_with_logits(
-            safe_logits, safe_targets, pos_weight=pw, reduction="none"
-        )
-        bce_valid = torch.where(cmask, bce_terms, torch.zeros_like(bce_terms))
         w_acc = w.to(acc_dtype)
-        empty_date = ~row_has_pos if is_negative_date is None else is_negative_date.bool()
-        w_bce = (
-            torch.where(empty_date, w_acc * self.neg_date_bce_multiplier, w_acc)
-            if self.neg_date_bce_multiplier != 1.0
-            else w_acc
-        )
-        if self.bce_reduction == "sum_per_basket":
-            # Always normalize by unmodified base row weights so neg_date_bce_multiplier
-            # scales empty-row BCE strictly in the numerator (never inflating positive rows
-            # or cancelling out on all-empty batches).
-            bce_denom = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc)).sum()
+        if self.bce_weight > 0.0:
+            pw = None if self._pos_weight_buf is None else self._pos_weight_buf.to(device=logits.device, dtype=logits.dtype)
+            bce_terms = F.binary_cross_entropy_with_logits(
+                safe_logits, safe_targets, pos_weight=pw, reduction="none"
+            )
+            bce_valid = torch.where(cmask, bce_terms, torch.zeros_like(bce_terms))
+            empty_date = ~row_has_pos if is_negative_date is None else is_negative_date.bool()
+            w_bce = (
+                torch.where(empty_date, w_acc * self.neg_date_bce_multiplier, w_acc)
+                if self.neg_date_bce_multiplier != 1.0
+                else w_acc
+            )
+            if self.bce_reduction == "sum_per_basket":
+                # Always normalize by unmodified base row weights so neg_date_bce_multiplier
+                # scales empty-row BCE strictly in the numerator (never inflating positive rows
+                # or cancelling out on all-empty batches).
+                bce_denom = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc)).sum()
+            else:
+                row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
+                bce_denom = (w_acc * row_valid_count).sum()
+            has_bce = bce_denom > 0.0
+            safe_bce_denom = torch.where(has_bce, bce_denom, torch.ones_like(bce_denom))
+            bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
+            loss_bce = torch.where(has_bce, bce_num / safe_bce_denom, torch.zeros_like(bce_num)).to(logits.dtype)
         else:
-            row_valid_count = cmask.sum(dim=-1).to(acc_dtype)
-            bce_denom = (w_acc * row_valid_count).sum()
-        has_bce = bce_denom > 0.0
-        safe_bce_denom = torch.where(has_bce, bce_denom, torch.ones_like(bce_denom))
-        bce_num = (w_bce * bce_valid.to(acc_dtype).sum(dim=-1)).sum()
-        loss_bce = torch.where(has_bce, bce_num / safe_bce_denom, torch.zeros_like(bce_num)).to(logits.dtype)
+            loss_bce = logits.new_zeros(())
 
-        # Listwise Cross-Entropy (never feeds all -inf into softmax or 0 * -inf; branchless for XLA)
-        row_has_valid = row_has_valid_1d.unsqueeze(-1)
-        if self.listwise_mode == "rcr":
-            # Regression-Compatible Listwise CE (Bai et al., CIKM 2023):
-            # q_i = sigmoid(z_i) / sum_j sigmoid(z_j), un-normalized over positives, averaged over all valid rows.
-            log_sig = F.logsigmoid(safe_logits).masked_fill(~cmask, -torch.inf)
-            log_sig = torch.where(row_has_valid, log_sig, torch.zeros_like(log_sig))
-            log_probs = F.log_softmax(log_sig, dim=-1)
-            log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
-            per_row = -(safe_targets * log_probs).to(acc_dtype).sum(dim=-1)
-            lw_weights = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc))
+        # Listwise Cross-Entropy (skipped completely when listwise_weight == 0.0; branchless for XLA)
+        if self.listwise_weight > 0.0:
+            row_has_valid = row_has_valid_1d.unsqueeze(-1)
+            if self.listwise_mode == "rcr":
+                # Regression-Compatible Listwise CE (Bai et al., CIKM 2023):
+                # q_i = sigmoid(z_i) / sum_j sigmoid(z_j), un-normalized over positives, averaged over all valid rows.
+                log_sig = F.logsigmoid(safe_logits).masked_fill(~cmask, -torch.inf)
+                log_sig = torch.where(row_has_valid, log_sig, torch.zeros_like(log_sig))
+                log_probs = F.log_softmax(log_sig, dim=-1)
+                log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
+                per_row = -(safe_targets * log_probs).to(acc_dtype).sum(dim=-1)
+                lw_weights = torch.where(row_has_valid_1d, w_acc, torch.zeros_like(w_acc))
+            else:
+                softmax_logits = safe_logits.masked_fill(~cmask, -torch.inf)
+                softmax_logits = torch.where(row_has_valid, softmax_logits, torch.zeros_like(softmax_logits))
+                log_probs = F.log_softmax(softmax_logits, dim=-1)
+                log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
+                pos_counts = pos_mask.sum(dim=-1, keepdim=True).clamp_min(1)
+                per_row = -((safe_targets / pos_counts) * log_probs).to(acc_dtype).sum(dim=-1)
+                lw_weights = torch.where(row_has_pos, w_acc, torch.zeros_like(w_acc))
+            lw_denom = lw_weights.sum()
+            has_lw = lw_denom > 0.0
+            safe_lw_denom = torch.where(has_lw, lw_denom, torch.ones_like(lw_denom))
+            lw_num = (lw_weights * per_row).sum()
+            loss_lw = torch.where(has_lw, lw_num / safe_lw_denom, torch.zeros_like(lw_num)).to(logits.dtype)
         else:
-            softmax_logits = safe_logits.masked_fill(~cmask, -torch.inf)
-            softmax_logits = torch.where(row_has_valid, softmax_logits, torch.zeros_like(softmax_logits))
-            log_probs = F.log_softmax(softmax_logits, dim=-1)
-            log_probs = torch.where(cmask, log_probs, torch.zeros_like(log_probs))
-            pos_counts = pos_mask.sum(dim=-1, keepdim=True).clamp_min(1)
-            per_row = -((safe_targets / pos_counts) * log_probs).to(acc_dtype).sum(dim=-1)
-            lw_weights = torch.where(row_has_pos, w_acc, torch.zeros_like(w_acc))
-        lw_denom = lw_weights.sum()
-        has_lw = lw_denom > 0.0
-        safe_lw_denom = torch.where(has_lw, lw_denom, torch.ones_like(lw_denom))
-        lw_num = (lw_weights * per_row).sum()
-        loss_lw = torch.where(has_lw, lw_num / safe_lw_denom, torch.zeros_like(lw_num)).to(logits.dtype)
+            loss_lw = logits.new_zeros(())
 
         total_loss = self.bce_weight * loss_bce + self.listwise_weight * loss_lw
 
@@ -525,8 +559,11 @@ def ensure_v2_sequences_for_length(
         hashes = pd.util.hash_pandas_object(frame, index=False).to_numpy()
         return hashlib.sha256(hashes.tobytes()).hexdigest()
 
+    from .replenishment_timing import convert_purchases_to_canonical_volume
+
+    canon_dev_purchases = convert_purchases_to_canonical_volume(dev_purchases, catalogue, universe)
     expected_ident.update(
-        purchases=frame_digest(dev_purchases[["customer_id", "product_id", "purchase_date", "quantity"]]),
+        purchases=frame_digest(canon_dev_purchases[["customer_id", "product_id", "purchase_date", "quantity"]]),
         representatives=frame_digest(representatives[
             ["product_id", "base_name", "product_category", "product_subcategory", "business_line"]
         ]),
@@ -555,7 +592,7 @@ def ensure_v2_sequences_for_length(
         ("val", va_cids, va_days, va_meta),
     ):
         seqs = build_base_name_sequences(
-            dev_purchases,
+            canon_dev_purchases,
             cids,
             days,
             universe,

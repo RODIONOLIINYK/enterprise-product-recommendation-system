@@ -666,14 +666,21 @@ def compute_multi_horizon_item_losses(
     esmm_cond_main_horizon_logits: Optional[torch.Tensor] = None,
     esmm_cond_unseen_horizon_logits: Optional[torch.Tensor] = None,
     esmm_horizon_joint_loss_fn: Optional[Any] = None,
-    esmm_horizon_order_bce_weight: float = 0.0,
-    esmm_horizon_unseen_gate_bce_weight: float = 0.0,
+    esmm_horizon_order_bce_weight: float | Sequence[float] = 0.0,
+    esmm_horizon_unseen_gate_bce_weight: float | Sequence[float] = 0.0,
+    esmm_horizon_gate_sample_weight: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute disjoint future-interval item losses (`1_7d, 8_16d, 17_30d, 31_60d`) on Main & Option A heads.
 
     Strictly applies right-censoring validity mask `item_valid[:, h]` (`q_day + hi < TRAIN_CUTOFF_V2`).
-    Supports optional ESMM factorization (`esmm_order_future_logits` + conditional positive-window
-    ranking + joint all-window BCE).
+    Supports per-horizon loss modules / weights (passing a length-`n_h` sequence for `horizon_loss_fn`,
+    `unseen_horizon_loss_fn`, `esmm_horizon_joint_loss_fn`, or the ESMM gate weights) and stop-gradient-isolated
+    Dual-Gate ESMM:
+      - `esmm_cond_main_horizon_logits`: supervised strictly on ALL returning real-purchase windows (`pos_h_valid & returning`).
+      - `esmm_cond_unseen_horizon_logits`: supervised strictly on unseen-containing purchase windows (`h_valid & has_any_unseen_h`).
+      - `esmm_order_future_logits` / `esmm_any_unseen_future_logits` + joint calibration (`main_horizon_logits` &
+        `unseen_horizon_logits` with detached conditional logits): supervised across all uncensored windows,
+        updating ONLY `esmm_order_head` with zero negative-window gradient flowing into Main or Option A.
     """
     dev = item_targets.device
     b_size = item_targets.size(0)
@@ -684,6 +691,13 @@ def compute_multi_horizon_item_losses(
     )
     if valid_batch_mask is not None:
         w_base = torch.where(valid_batch_mask.bool(), w_base, torch.zeros_like(w_base))
+    w_gate_h = (
+        w_base
+        if esmm_horizon_gate_sample_weight is None
+        else esmm_horizon_gate_sample_weight.to(device=dev, dtype=torch.float32)
+    )
+    if valid_batch_mask is not None and esmm_horizon_gate_sample_weight is not None:
+        w_gate_h = torch.where(valid_batch_mask.bool(), w_gate_h, torch.zeros_like(w_gate_h))
     zeros_w = torch.zeros_like(w_base)
     returning = ~first_observed.bool()
     allowed = allowed_bn.bool()
@@ -693,37 +707,61 @@ def compute_multi_horizon_item_losses(
     n_h = item_targets.size(1)
     use_esmm = esmm_order_future_logits is not None
 
+    def _pick_fn(fn_or_seq: Any, idx: int) -> Any:
+        if isinstance(fn_or_seq, (list, tuple)):
+            return fn_or_seq[idx]
+        return fn_or_seq
+
+    def _pick_w(w_or_seq: float | Sequence[float], idx: int) -> float:
+        if isinstance(w_or_seq, (list, tuple)):
+            return float(w_or_seq[idx])
+        return float(w_or_seq)
+
     for h_i in range(n_h):
         h_valid = item_valid[:, h_i].bool()
         if valid_batch_mask is not None:
             h_valid = h_valid & valid_batch_mask.bool()
         tgt_h = item_targets[:, h_i, :].bool()
         has_any_buy_h = (tgt_h & allowed).any(dim=-1)
+        h_fn = _pick_fn(horizon_loss_fn, h_i)
+        h_unseen_fn = h_fn if unseen_horizon_loss_fn is None else _pick_fn(unseen_horizon_loss_fn, h_i)
+        h_joint_fn = None if esmm_horizon_joint_loss_fn is None else _pick_fn(esmm_horizon_joint_loss_fn, h_i)
+        w_ord_h = _pick_w(esmm_horizon_order_bce_weight, h_i)
+        w_un_gate_h = _pick_w(esmm_horizon_unseen_gate_bce_weight, h_i)
 
         if use_esmm:
             has_any_unseen_h = (tgt_h & unseen & allowed).any(dim=-1)
-            # 1. Exact discrete gate BCE: p_order across ALL uncensored rows; p_any_unseen on returning buy windows
-            if float(esmm_horizon_order_bce_weight) > 0.0:
-                total = total + float(esmm_horizon_order_bce_weight) * esmm_order_bce_loss(
+            has_seen = ((~unseen) & allowed).any(dim=-1)
+            # 1. Exact discrete gate BCE (trains ONLY esmm_order_head):
+            #    p_order across ALL uncensored rows; p_any_unseen on real-purchase windows with seen pool
+            #    (matching `combine_esmm_unseen_logits` 1:1 where `~has_seen` forces `p_any_unseen = 1.0`).
+            if w_ord_h > 0.0:
+                total = total + w_ord_h * esmm_order_bce_loss(
                     esmm_order_future_logits[:, h_i].float(),
                     has_any_buy_h.float(),
                     h_valid,
-                    w_base,
+                    w_gate_h,
                 )
-            if esmm_any_unseen_future_logits is not None and float(esmm_horizon_unseen_gate_bce_weight) > 0.0:
-                total = total + float(esmm_horizon_unseen_gate_bce_weight) * esmm_order_bce_loss(
+            if esmm_any_unseen_future_logits is not None and w_un_gate_h > 0.0:
+                total = total + w_un_gate_h * esmm_order_bce_loss(
                     esmm_any_unseen_future_logits[:, h_i].float(),
                     has_any_unseen_h.float(),
-                    h_valid & has_any_buy_h & returning,
-                    w_base,
+                    h_valid & has_any_buy_h & has_seen,
+                    w_gate_h,
                 )
 
-            # 2. Pure conditional ranking (BCE + RCR): Main on all returning buy windows, Option A ONLY on unseen-buy windows
+            # 2. Pure conditional ranking (BCE + RCR):
+            #    Main strictly on ALL returning real-purchase windows over seen eligible items (`allowed & ~unseen`)
+            #    so ~1,100 discarded unseen logits never pollute Main's RCR denominator; Option A on unseen-purchase windows.
             pos_h_valid = h_valid & has_any_buy_h
             if esmm_cond_main_horizon_logits is not None:
                 if separated_main_targets:
                     active_m = pos_h_valid & returning
-                    mask_m = allowed & (~(tgt_h & unseen)) & active_m[:, None]
+                    mask_m = (
+                        allowed & (~unseen) & active_m[:, None]
+                        if esmm_cond_unseen_horizon_logits is not None
+                        else allowed & (~(tgt_h & unseen)) & active_m[:, None]
+                    )
                     y_m = (tgt_h & (~unseen)).float() * mask_m.float()
                     w_m = torch.where(active_m, w_base, zeros_w)
                 else:
@@ -731,7 +769,7 @@ def compute_multi_horizon_item_losses(
                     y_m = tgt_h.float() * mask_m.float()
                     w_m = torch.where(pos_h_valid, w_base, zeros_w)
                 lg_cm = esmm_cond_main_horizon_logits[:, :, h_i].float()
-                total = total + horizon_loss_fn(lg_cm, y_m, candidate_mask=mask_m, sample_weight=w_m)["loss"]
+                total = total + h_fn(lg_cm, y_m, candidate_mask=mask_m, sample_weight=w_m)["loss"]
 
             if esmm_cond_unseen_horizon_logits is not None:
                 unseen_m = unseen & allowed
@@ -740,17 +778,21 @@ def compute_multi_horizon_item_losses(
                 mask_u = unseen_m & unseen_h_valid[:, None]
                 w_u = torch.where(unseen_h_valid, w_base, zeros_w)
                 lg_cu = esmm_cond_unseen_horizon_logits[:, :, h_i].float()
-                eff_unseen_loss_fn = horizon_loss_fn if unseen_horizon_loss_fn is None else unseen_horizon_loss_fn
-                total = total + float(unseen_head_weight) * eff_unseen_loss_fn(
+                total = total + float(unseen_head_weight) * h_unseen_fn(
                     lg_cu, y_u * mask_u.float(), candidate_mask=mask_u, sample_weight=w_u
                 )["loss"]
 
-            # 3. End-to-end joint calibration BCE across ALL uncensored rows (removes sample selection bias)
-            if esmm_horizon_joint_loss_fn is not None:
+            # 3. End-to-end joint calibration BCE across ALL uncensored rows (pos + neg).
+            #    Because `main_horizon_logits` and `unseen_horizon_logits` detach conditional logits in
+            #    `Wave2BE2ERanker.forward()`, gradients flow ONLY into `esmm_order_head` (zero distortion).
+            #    Under separated targets, restrict `L_joint_main` strictly to returning rows (`h_valid & returning`)
+            #    and seen eligible items (`allowed & (~unseen)`) so unbought unseen items and cold-start negatives
+            #    never create phantom negative buys pulling `p_order` down (C1 & C2 fixes).
+            if h_joint_fn is not None:
                 if main_horizon_logits is not None:
                     if separated_main_targets:
-                        active_jm = h_valid & (returning | (~has_any_buy_h))
-                        mask_jm = allowed & (~(tgt_h & unseen)) & active_jm[:, None]
+                        active_jm = h_valid & returning
+                        mask_jm = allowed & (~unseen) & active_jm[:, None]
                         y_jm = (tgt_h & (~unseen)).float() * mask_jm.float()
                         w_jm = torch.where(active_jm, w_base, zeros_w)
                     else:
@@ -758,7 +800,7 @@ def compute_multi_horizon_item_losses(
                         y_jm = tgt_h.float() * mask_jm.float()
                         w_jm = torch.where(h_valid, w_base, zeros_w)
                     lg_jm = main_horizon_logits[:, :, h_i].float()
-                    total = total + esmm_horizon_joint_loss_fn(
+                    total = total + h_joint_fn(
                         lg_jm, y_jm, candidate_mask=mask_jm, sample_weight=w_jm
                     )["loss"]
                 if unseen_horizon_logits is not None:
@@ -767,7 +809,7 @@ def compute_multi_horizon_item_losses(
                     mask_ju = unseen_m & h_valid[:, None]
                     w_ju = torch.where(h_valid, w_base, zeros_w)
                     lg_ju = unseen_horizon_logits[:, :, h_i].float()
-                    total = total + float(unseen_head_weight) * esmm_horizon_joint_loss_fn(
+                    total = total + float(unseen_head_weight) * h_joint_fn(
                         lg_ju, y_ju * mask_ju.float(), candidate_mask=mask_ju, sample_weight=w_ju
                     )["loss"]
             continue
@@ -783,7 +825,7 @@ def compute_multi_horizon_item_losses(
                 y_m = tgt_h.float() * mask_m.float()
                 w_m = torch.where(h_valid, w_base, zeros_w)
             lg_m = main_horizon_logits[:, :, h_i].float()
-            total = total + horizon_loss_fn(lg_m, y_m, candidate_mask=mask_m, sample_weight=w_m)["loss"]
+            total = total + h_fn(lg_m, y_m, candidate_mask=mask_m, sample_weight=w_m)["loss"]
 
         if unseen_horizon_logits is not None:
             unseen_m = unseen & allowed
@@ -792,8 +834,7 @@ def compute_multi_horizon_item_losses(
             mask_u = unseen_m & h_valid[:, None]
             w_u = torch.where(h_valid, w_base, zeros_w)
             lg_u = unseen_horizon_logits[:, :, h_i].float()
-            eff_unseen_loss_fn = horizon_loss_fn if unseen_horizon_loss_fn is None else unseen_horizon_loss_fn
-            total = total + float(unseen_head_weight) * eff_unseen_loss_fn(
+            total = total + float(unseen_head_weight) * h_unseen_fn(
                 lg_u, y_u * mask_u.float(), candidate_mask=mask_u, sample_weight=w_u
             )["loss"]
 
@@ -847,18 +888,26 @@ class MultiHorizonItemAccumulator:
         if mh_main is None:
             return
         self.has_logits = True
-        unseen_m = unseen_bn.bool().unsqueeze(-1)
-        routed = torch.where(unseen_m, mh_unseen, mh_main) if mh_unseen is not None else mh_main
-        allowed = allowed_bn.bool()
-        valid_any = mh_item_valid.bool().any(dim=0).cpu().tolist()
+        # Always run streaming evaluation reductions on CPU in float64 to avoid:
+        #   - 1,000+ dynamic boolean-indexing XLA recompiles on TPU (`routed[hv]`, `lg_h[has_any]`)
+        #   - slow FP64 emulation/stalls on NVIDIA L4 (`acc_dtype=float64`)
+        mh_main_cpu = mh_main.detach().float().cpu()
+        mh_unseen_cpu = mh_unseen.detach().float().cpu() if mh_unseen is not None else None
+        allowed = allowed_bn.detach().bool().cpu()
+        unseen_m = unseen_bn.detach().bool().cpu().unsqueeze(-1)
+        mh_targets_cpu = mh_item_targets.detach().bool().cpu()
+        mh_valid_cpu = mh_item_valid.detach().bool().cpu()
+
+        routed = torch.where(unseen_m, mh_unseen_cpu, mh_main_cpu) if mh_unseen_cpu is not None else mh_main_cpu
+        valid_any = mh_valid_cpu.any(dim=0).tolist()
 
         for h_i in range(self.n_h):
             if not valid_any[h_i]:
                 continue
-            hv = mh_item_valid[:, h_i].bool()
-            lg_h = routed[hv, :, h_i].float()
+            hv = mh_valid_cpu[:, h_i]
+            lg_h = routed[hv, :, h_i]
             alw_h = allowed[hv]
-            tgt_h = mh_item_targets[hv, h_i, :].bool() & alw_h
+            tgt_h = mh_targets_cpu[hv, h_i, :] & alw_h
 
             safe_lg = torch.where(alw_h, lg_h, torch.zeros_like(lg_h))
             probs = torch.sigmoid(safe_lg)
@@ -866,7 +915,7 @@ class MultiHorizonItemAccumulator:
             bce = F.binary_cross_entropy_with_logits(safe_lg, tgt_f, reduction="none")
             brier = (probs - tgt_f).pow(2)
 
-            acc_dtype = torch.float32 if lg_h.device.type == "mps" else torch.float64
+            acc_dtype = torch.float64
             alw_f = alw_h.to(acc_dtype)
             pos_f = (tgt_h & alw_h).to(acc_dtype)
             neg_m = (~tgt_h) & alw_h
@@ -874,7 +923,6 @@ class MultiHorizonItemAccumulator:
             probs_acc = probs.to(acc_dtype)
             bce_acc = bce.to(acc_dtype)
 
-            # Single device->host scalar vector transfer instead of 10+ `.item()` syncs per horizon
             scalars = torch.stack(
                 [
                     (bce_acc * alw_f).sum(),
@@ -888,7 +936,7 @@ class MultiHorizonItemAccumulator:
                     ((probs >= 0.5) & neg_m).sum().to(acc_dtype),
                     ((probs >= 0.8) & neg_m).sum().to(acc_dtype),
                 ]
-            ).cpu().numpy()
+            ).numpy()
             self.bce_sum[h_i] += float(scalars[0])
             self.brier_sum[h_i] += float(scalars[1])
             self.n_items[h_i] += int(round(scalars[2]))
@@ -1042,20 +1090,23 @@ def evaluate_multi_horizon_item_validation(
     """Stream-evaluate the 4 inference-kept disjoint future item horizon heads (`1_7d..31_60d`) with <5 MB RAM."""
     from .config import STAGE2_BATCH_SIZE
     from .negative_dates import build_mixed_wave2_batch
-    from .wave2_utils import supports_native_bf16, wave2_autocast_context
+    from .wave2_utils import is_tpu_device, supports_native_bf16, tpu_mark_step, wave2_autocast_context
 
-    if getattr(model, "item_horizon_head", None) is None:
+    if int(getattr(model, "num_item_future_horizons", 0)) <= 0 and getattr(model, "item_horizon_head", None) is None:
         return {}
 
     model.eval()
     use_bf16 = bool(amp and supports_native_bf16(dev))
     on_cuda = dev.type == "cuda"
+    on_tpu = is_tpu_device(dev)
     with wave2_autocast_context(dev, use_bf16):
         v_bn = model.precompute_product_vectors(prod_inputs_dev)
+    if on_tpu:
+        tpu_mark_step(dev)
     if eval_batch_size is not None:
         eval_bs = max(1, int(eval_batch_size))
-    elif on_cuda and int(batch_size) >= STAGE2_BATCH_SIZE:
-        eval_bs = max(int(batch_size), 256)
+    elif (on_cuda or on_tpu) and int(batch_size) >= STAGE2_BATCH_SIZE:
+        eval_bs = max(int(batch_size), 512)
     else:
         eval_bs = max(1, int(batch_size))
     n_pos = len(va_pos_meta["customer_ids"])
@@ -1065,6 +1116,7 @@ def evaluate_multi_horizon_item_validation(
 
     acc = MultiHorizonItemAccumulator()
     all_idx = np.arange(n_tot, dtype=np.int64)
+    cpu_dev = torch.device("cpu")
     for start in range(0, n_tot, eval_bs):
         idx = all_idx[start : start + eval_bs]
         inp, meta_b = build_mixed_wave2_batch(
@@ -1091,7 +1143,7 @@ def evaluate_multi_horizon_item_validation(
             fallback_cust_median_gap_days=fallback_cust_median_gap_days,
             fallback_cust_std_gap_days=fallback_cust_std_gap_days,
             pin_memory=on_cuda,
-            cand_dtype=(np.float16 if on_cuda else None),
+            cand_dtype=(np.float16 if (on_cuda or on_tpu) else None),
         )
         mh_b = materialize_mixed_multi_horizon_batch(
             global_indices=idx,
@@ -1099,11 +1151,13 @@ def evaluate_multi_horizon_item_validation(
             pos_mh=va_pos_mh,
             neg_mh=va_neg_mh,
             n_bn=n_bn,
-            dev=dev,
-            pin_memory=on_cuda,
+            dev=cpu_dev,
+            pin_memory=False,
         )
         with wave2_autocast_context(dev, use_bf16):
             res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+        if on_tpu:
+            tpu_mark_step(dev)
         if res["item_horizon_logits"] is None:
             return {}
         acc.update(

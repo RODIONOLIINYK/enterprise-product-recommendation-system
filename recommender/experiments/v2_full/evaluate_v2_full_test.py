@@ -1003,8 +1003,11 @@ def run_v2_full_heldout_test(*, allow_heldout_test: bool = False) -> Dict[str, A
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     print(f"[v2-test] Building strictly causal (< query_day) sequences for {n_test:,} Test baskets...", flush=True)
+    from .replenishment_timing import convert_purchases_to_canonical_volume
+
+    canon_all_purchases = convert_purchases_to_canonical_volume(all_purchases, catalogue, universe)
     sequences = build_base_name_sequences(
-        all_purchases,
+        canon_all_purchases,
         cids,
         days,
         universe,
@@ -1020,7 +1023,7 @@ def run_v2_full_heldout_test(*, allow_heldout_test: bool = False) -> Dict[str, A
 
     print(f"[v2-test] Building strictly causal (< query_day) cand_38 & CUST_11 for {n_test:,} Test baskets...", flush=True)
     engine = NativeBaseNameFeatureEngine(
-        all_purchases,
+        canon_all_purchases,
         full_commercial,
         catalogue,
         companies,

@@ -86,6 +86,8 @@ from .config import (
     TRAIN_CUTOFF_V2,
 )
 
+VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v1"
+
 
 PRODUCT_ATTR_FIELDS: Tuple[str, ...] = (
     "product_category",
@@ -379,20 +381,27 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
         if (manifest.get("dataset") != "v2_full" or pd.Timestamp(manifest["train_cutoff"]) != TRAIN_CUTOFF_V2
                 or pd.Timestamp(manifest["test_start"]) != TEST_START_V2):
             raise ValueError("Prepared manifest uses a different dataset or split policy.")
-        for partition in ("train", "val"):
-            split_info = manifest["splits"][partition]
-            cand_p = Path(split_info["cand_38_memmap"])
-            for artifact in (PREPARED_ROOT / "shared_meta.pt", PREPARED_ROOT / f"{partition}_meta.pt", cand_p):
-                if not artifact.is_file():
-                    raise FileNotFoundError(f"Incomplete prepared dataset, missing {artifact}")
-            exp_cand_sha = split_info.get("cand_38_sha256")
-            if exp_cand_sha and file_digest(cand_p) != exp_cand_sha:
-                raise ValueError(
-                    f"Corrupted or incomplete {partition} candidate memmap at {cand_p}: "
-                    f"SHA-256 mismatch (expected {exp_cand_sha}). Re-run with --force-features."
-                )
-        print(f"[v2-prep] Prepared v2_full dataset already cached at {PREPARED_ROOT}", flush=True)
-        return manifest
+        if manifest.get("volume_units") != VOLUME_UNITS_VERSION:
+            print(
+                f"[v2-prep] Cached dataset has volume_units={manifest.get('volume_units')!r} != {VOLUME_UNITS_VERSION!r}; "
+                "rebuilding cand_38 and sequences with canonical liters/kg volume...",
+                flush=True,
+            )
+        else:
+            for partition in ("train", "val"):
+                split_info = manifest["splits"][partition]
+                cand_p = Path(split_info["cand_38_memmap"])
+                for artifact in (PREPARED_ROOT / "shared_meta.pt", PREPARED_ROOT / f"{partition}_meta.pt", cand_p):
+                    if not artifact.is_file():
+                        raise FileNotFoundError(f"Incomplete prepared dataset, missing {artifact}")
+                exp_cand_sha = split_info.get("cand_38_sha256")
+                if exp_cand_sha and file_digest(cand_p) != exp_cand_sha:
+                    raise ValueError(
+                        f"Corrupted or incomplete {partition} candidate memmap at {cand_p}: "
+                        f"SHA-256 mismatch (expected {exp_cand_sha}). Re-run with --force-features."
+                    )
+            print(f"[v2-prep] Prepared v2_full dataset already cached at {PREPARED_ROOT}", flush=True)
+            return manifest
     copy_raw_sources()
 
     catalogue = load_enriched_catalogue(RAW_ITEMS_PATH, descriptions_path=None)
@@ -436,8 +445,11 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     commercial = aligned_commercial_events(comm_dev_raw, dev_purchases, test_start=TEST_START_V2)
+    from .replenishment_timing import convert_purchases_to_canonical_volume
+
+    canon_dev_purchases = convert_purchases_to_canonical_volume(dev_purchases, catalogue, universe)
     engine = NativeBaseNameFeatureEngine(
-        dev_purchases,
+        canon_dev_purchases,
         commercial,
         catalogue,
         companies,
@@ -491,7 +503,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
 
             print(f"[v2-prep] Building {split} sequences ({n_rows:,} baskets)...", flush=True)
             sequences = build_base_name_sequences(
-                dev_purchases,
+                canon_dev_purchases,
                 cids,
                 days,
                 universe,
@@ -618,6 +630,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
             },
             "train_cutoff": str(TRAIN_CUTOFF_V2),
             "test_start": str(TEST_START_V2),
+            "volume_units": VOLUME_UNITS_VERSION,
         }
         shared_stage = stage_dir / "shared_meta.pt"
         atomic_torch_save(shared_meta, shared_stage)
@@ -629,6 +642,7 @@ def prepare_v2_full_dataset(*, force_features: bool = False) -> Dict[str, Any]:
 
     manifest = {
         "dataset": "v2_full",
+        "volume_units": VOLUME_UNITS_VERSION,
         "train_cutoff": str(TRAIN_CUTOFF_V2),
         "test_start": str(TEST_START_V2),
         "heldout_access": False,

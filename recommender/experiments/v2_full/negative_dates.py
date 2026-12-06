@@ -28,7 +28,7 @@ Also provides zero-rebuild timing features derived directly from cached metadata
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import gc
 import json
 import math
@@ -106,6 +106,8 @@ from .replenishment_timing import (
     compute_train_only_replenishment_priors,
     validate_development_events,
     REPLENISHMENT_TIMING_CACHE_VERSION,
+    VOLUME_UNITS_VERSION,
+    convert_purchases_to_canonical_volume,
     fallback_cust_extra_3_from_inputs,
     fallback_cust_timing_4_from_sequence,
     fallback_item_last10_from_sequence,
@@ -831,6 +833,177 @@ def sample_returning_calendar(purchases, product_ids, universe, pool, val_meta, 
                        "sampled_total": len(negatives)}
 
 
+def sample_uniform_calendar_negative_dates(
+    purchases: pd.DataFrame,
+    product_ids: Sequence[str],
+    universe: Mapping[str, Any],
+    pool: RollingCandidatePool,
+    *,
+    positive_cases: Mapping[str, Sequence[DatedBasket]],
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    test_start: pd.Timestamp = TEST_START_V2,
+    neg_to_pos_ratio: float = 1.0,
+    min_pool_size: int = SLATE_SIZE,
+    seed: int = SEED,
+) -> Tuple[Dict[str, List[DatedBasket]], Dict[str, Any]]:
+    """Sample returning non-purchase dates UNIFORMLY without replacement over all eligible trading days.
+
+    Strictly eliminates all future-peeking (`next_buf`), closed-interval (`pre_due`), and recency-window
+    (`anchors[-8:]`) selection biases:
+      - Training split inspects ONLY purchases `< train_cutoff` (zero validation leakage).
+      - Validation split inspects ONLY purchases `< test_start` (zero held-out Test leakage).
+      - Records exact `population_neg_pairs` and `neg_keep_rate` ($q_- = N_{\\text{neg,sampled}} / N_{\\text{neg,pop}}$)
+        so `esmm_order_logits[:, 0]` receives the exact analytic Bayes log-odds shift $+\\log q_-$ at inference,
+        and `h = 1..4` (`1_7d..31_60d`) gate losses receive exact bounded Horvitz-Thompson IPW (`w = q_-` on
+        `Y_0 = 1` rows, `w = 1.0` on uniformly sampled `Y_0 = 0` rows).
+    """
+    validate_development_events(purchases, test_start)
+    if float(neg_to_pos_ratio) < 0.0:
+        raise ValueError(f"neg_to_pos_ratio must be >= 0, got {neg_to_pos_ratio}")
+
+    train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
+    test_start_ts = pd.Timestamp(test_start).normalize()
+    p_dates_norm = pd.to_datetime(purchases["purchase_date"], format="mixed").dt.normalize()
+    train_purchases = purchases.loc[p_dates_norm < train_cutoff_ts]
+    n_bn = int(universe["num_base_names"])
+    pid_to_bn_arr = np.asarray(universe["pid_idx_to_bn_idx"], dtype=np.int64)
+    pid_arr = np.asarray(product_ids)
+
+    neg_cases: Dict[str, List[DatedBasket]] = {"train": [], "val": []}
+    stats: Dict[str, Any] = {}
+
+    for split_i, split in enumerate(("train", "val")):
+        n_pos = len(positive_cases[split])
+        target_total = int(round(n_pos * float(neg_to_pos_ratio)))
+        if target_total == 0:
+            stats[split] = {
+                "sampling_mode": "uniform_calendar",
+                "positive_orders": n_pos,
+                "target_requested": 0,
+                "sampled_total": 0,
+                "population_pairs": 0,
+                "population_pos_pairs": 0,
+                "population_neg_pairs": 0,
+                "neg_keep_rate": 1.0,
+                "bayes_logit_shift_1d": 0.0,
+                "actual_neg_share": 0.0,
+            }
+            continue
+
+        split_purchases = train_purchases if split == "train" else purchases
+        timelines, buy_sets, events = _precompute_customer_timelines(split_purchases, universe)
+        customers = sorted(timelines, key=lambda cid: (timelines[cid][0], cid))
+        first_days = np.asarray([timelines[cid][0] for cid in customers], dtype=np.int64)
+        cid_to_idx = {cid: idx for idx, cid in enumerate(customers)}
+
+        split_trading_days = sorted(
+            pd.Timestamp(dt)
+            for dt in pd.to_datetime(split_purchases["purchase_date"], format="mixed").dt.normalize().unique()
+            if (pd.Timestamp(dt) < train_cutoff_ts if split == "train" else train_cutoff_ts <= pd.Timestamp(dt) < test_start_ts)
+        )
+
+        # Count exact returning buy days per trading day inside the eligible population
+        buys_per_day: Dict[int, int] = defaultdict(int)
+        for cid, bset in buy_sets.items():
+            f_day = timelines[cid][0]
+            for bday in bset:
+                if bday > f_day:
+                    buys_per_day[bday] += 1
+
+        calendar: List[Tuple[pd.Timestamp, int, np.ndarray, np.ndarray]] = []
+        cumulative: List[int] = []
+        population_pairs = 0
+        population_pos_pairs = 0
+        for ts in split_trading_days:
+            day = int((ts - PURCHASE_DATE_ORIGIN).days)
+            count = int(first_days.searchsorted(day, side="left"))
+            if count <= 0:
+                continue
+            elig_pids = pool.eligible_on(ts)
+            sku_mask = np.isin(pid_arr, list(elig_pids))
+            allowed = np.zeros(n_bn, dtype=bool)
+            allowed[pid_to_bn_arr[sku_mask]] = True
+            if int(allowed.sum()) < int(min_pool_size):
+                continue
+            calendar.append((ts, day, allowed, sku_mask))
+            population_pairs += count
+            population_pos_pairs += int(buys_per_day.get(day, 0))
+            cumulative.append(population_pairs)
+
+        population_neg_pairs = max(0, population_pairs - population_pos_pairs)
+        if population_neg_pairs < target_total:
+            raise ValueError(
+                f"{split} uniform_calendar has only {population_neg_pairs} eligible returning non-buy pairs, "
+                f"requested {target_total}."
+            )
+
+        cum_arr = np.asarray(cumulative, dtype=np.int64)
+        starts_arr = np.asarray([0, *cumulative[:-1]], dtype=np.int64)
+        rng = np.random.default_rng(int(seed) + 1009 * (split_i + 1))
+
+        picked_ids: set[int] = set()
+        picked_pairs: List[Tuple[int, int]] = []  # (slot, cid_idx)
+        while len(picked_pairs) < target_total:
+            need = target_total - len(picked_pairs)
+            # Oversample slightly to account for ~1.3% buy-day rejections & rare collisions
+            draw_n = min(population_pairs, max(need + 64, int(math.ceil(need * 1.08))))
+            draws = rng.integers(0, population_pairs, size=draw_n, dtype=np.int64)
+            slots = np.searchsorted(cum_arr, draws, side="right")
+            cid_idxs = draws - starts_arr[slots]
+            for raw_id, slot, c_idx in zip(draws.tolist(), slots.tolist(), cid_idxs.tolist(), strict=True):
+                if raw_id in picked_ids:
+                    continue
+                _, day_int, _, _ = calendar[slot]
+                cid = customers[c_idx]
+                if day_int in buy_sets[cid]:
+                    continue
+                picked_ids.add(raw_id)
+                picked_pairs.append((slot, c_idx))
+                if len(picked_pairs) == target_total:
+                    break
+
+        picked_pairs.sort(key=lambda sc: (calendar[sc[0]][1], customers[sc[1]]))
+        empty_bn = np.zeros(n_bn, dtype=bool)
+        empty_sku = np.zeros(len(product_ids), dtype=bool)
+        for slot, c_idx in picked_pairs:
+            ts, day_int, allowed_bn, allowed_sku = calendar[slot]
+            cid = customers[c_idx]
+            prior_bn, is_first = _prior_owned_bn_before(cid, day_int, timelines, events, n_bn)
+            if is_first:
+                raise AssertionError(f"Uniform negative date ({cid}, {ts.date()}) unexpectedly precedes first order.")
+            neg_cases[split].append(
+                DatedBasket(
+                    customer=cid,
+                    date=ts,
+                    first=False,
+                    target=empty_bn.copy(),
+                    new=empty_bn.copy(),
+                    allowed=allowed_bn.copy(),
+                    unseen=(allowed_bn & (~prior_bn)),
+                    sku_target=empty_sku.copy(),
+                    sku_allowed=allowed_sku.copy(),
+                )
+            )
+
+        n_sampled = len(neg_cases[split])
+        neg_keep_rate = float(n_sampled / max(population_neg_pairs, 1))
+        stats[split] = {
+            "sampling_mode": "uniform_calendar",
+            "positive_orders": n_pos,
+            "target_requested": target_total,
+            "sampled_total": n_sampled,
+            "population_pairs": int(population_pairs),
+            "population_pos_pairs": int(population_pos_pairs),
+            "population_neg_pairs": int(population_neg_pairs),
+            "real_returning_buy_rate": float(population_pos_pairs / max(population_pairs, 1)),
+            "neg_keep_rate": neg_keep_rate,
+            "bayes_logit_shift_1d": float(math.log(max(neg_keep_rate, 1e-12))),
+            "actual_neg_share": float(n_sampled / max(n_pos + n_sampled, 1)),
+        }
+
+    return neg_cases, stats
+
+
 def _negative_cache_identity(
     *,
     shared_meta: Mapping[str, Any],
@@ -848,28 +1021,31 @@ def _negative_cache_identity(
     seed: int,
     train_cutoff: pd.Timestamp,
     test_start: pd.Timestamp,
+    sampling_mode: str = "stratified",
 ) -> str:
-    return json_digest(
-        {
-            "version": NEGATIVE_DATE_CACHE_VERSION,
-            "neg_to_pos_ratio": float(neg_to_pos_ratio),
-            "pre_due_negative_fraction": float(pre_due_negative_fraction),
-            "min_days_after_prev_purchase": int(min_days_after_prev_purchase),
-            "min_days_before_next_purchase": int(min_days_before_next_purchase),
-            "min_gap_fraction_before_next": float(min_gap_fraction_before_next),
-            "max_gap_fraction_after_prev": float(max_gap_fraction_after_prev),
-            "max_buffer_days": int(max_buffer_days),
-            "min_pool_size": int(min_pool_size),
-            "seed": int(seed),
-            "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
-            "test_start": str(pd.Timestamp(test_start).normalize()),
-            "num_base_names": int(shared_meta["universe"]["num_base_names"]),
-            "base_names": list(shared_meta["universe"]["base_names"]),
-            "train_pos_count": len(tr_meta["customer_ids"]),
-            "val_pos_count": len(va_meta["customer_ids"]),
-            "commercial_sha256": str(commercial_sha256),
-        }
-    )
+    payload: Dict[str, Any] = {
+        "version": NEGATIVE_DATE_CACHE_VERSION,
+        "neg_to_pos_ratio": float(neg_to_pos_ratio),
+        "pre_due_negative_fraction": float(pre_due_negative_fraction),
+        "min_days_after_prev_purchase": int(min_days_after_prev_purchase),
+        "min_days_before_next_purchase": int(min_days_before_next_purchase),
+        "min_gap_fraction_before_next": float(min_gap_fraction_before_next),
+        "max_gap_fraction_after_prev": float(max_gap_fraction_after_prev),
+        "max_buffer_days": int(max_buffer_days),
+        "min_pool_size": int(min_pool_size),
+        "seed": int(seed),
+        "train_cutoff": str(pd.Timestamp(train_cutoff).normalize()),
+        "test_start": str(pd.Timestamp(test_start).normalize()),
+        "num_base_names": int(shared_meta["universe"]["num_base_names"]),
+        "base_names": list(shared_meta["universe"]["base_names"]),
+        "train_pos_count": len(tr_meta["customer_ids"]),
+        "val_pos_count": len(va_meta["customer_ids"]),
+        "commercial_sha256": str(commercial_sha256),
+        "volume_units": VOLUME_UNITS_VERSION,
+    }
+    if str(sampling_mode) != "stratified":
+        payload["sampling_mode"] = str(sampling_mode)
+    return json_digest(payload)
 
 
 _FORK_CAND38_CTX: Dict[str, Any] = {}
@@ -1135,8 +1311,11 @@ def build_or_load_negative_date_cache(
     test_start: pd.Timestamp = TEST_START_V2,
     force: bool = False,
     calendar_sample_size: Optional[int] = None,
+    sampling_mode: str = "stratified",
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed negative-date feature memmaps & metadata under `prepared_root/negative_dates/`."""
+    if sampling_mode not in ("stratified", "uniform_calendar"):
+        raise ValueError(f"Unsupported sampling_mode={sampling_mode!r}; expected 'stratified' or 'uniform_calendar'.")
     eff_ratio = (
         float(neg_to_pos_ratio)
         if neg_to_pos_ratio is not None
@@ -1180,6 +1359,7 @@ def build_or_load_negative_date_cache(
         seed=seed,
         train_cutoff=train_cutoff,
         test_start=test_start,
+        sampling_mode=sampling_mode,
     )
     identity = input_digest((sampling_identity, calendar_sample_size, REPLENISHMENT_TIMING_CACHE_VERSION,
                              shared_meta, tr_meta, va_meta, dev_purchases, catalogue, companies, company_texts))
@@ -1223,8 +1403,9 @@ def build_or_load_negative_date_cache(
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     commercial = aligned_commercial_events(comm_dev_raw, dev_purchases, test_start=test_start)
+    canon_dev_purchases = convert_purchases_to_canonical_volume(dev_purchases, catalogue, universe)
     engine = NativeBaseNameFeatureEngine(
-        dev_purchases,
+        canon_dev_purchases,
         commercial,
         catalogue,
         companies,
@@ -1260,25 +1441,39 @@ def build_or_load_negative_date_cache(
                 for c in va_meta["customer_ids"]
             ],
         }
-        neg_cases, sample_stats = sample_negative_date_cases(
-            dev_purchases,
-            product_ids,
-            universe,
-            pool,
-            positive_cases=pos_counts_stub,
-            train_cutoff=train_cutoff,
-            test_start=test_start,
-            neg_to_pos_ratio=eff_ratio,
-            pre_due_negative_fraction=pre_due_negative_fraction,
-            min_days_after_prev_purchase=min_days_after_prev_purchase,
-            min_days_before_next_purchase=min_days_before_next_purchase,
-            min_gap_fraction_before_next=min_gap_fraction_before_next,
-            max_gap_fraction_after_prev=max_gap_fraction_after_prev,
-            max_buffer_days=max_buffer_days,
-            fallback_cust_median_gap_days=gap_priors["global_cust_median_gap_days"],
-            min_pool_size=min_pool_size,
-            seed=seed,
-        )
+        if sampling_mode == "uniform_calendar":
+            neg_cases, sample_stats = sample_uniform_calendar_negative_dates(
+                dev_purchases,
+                product_ids,
+                universe,
+                pool,
+                positive_cases=pos_counts_stub,
+                train_cutoff=train_cutoff,
+                test_start=test_start,
+                neg_to_pos_ratio=eff_ratio,
+                min_pool_size=min_pool_size,
+                seed=seed,
+            )
+        else:
+            neg_cases, sample_stats = sample_negative_date_cases(
+                dev_purchases,
+                product_ids,
+                universe,
+                pool,
+                positive_cases=pos_counts_stub,
+                train_cutoff=train_cutoff,
+                test_start=test_start,
+                neg_to_pos_ratio=eff_ratio,
+                pre_due_negative_fraction=pre_due_negative_fraction,
+                min_days_after_prev_purchase=min_days_after_prev_purchase,
+                min_days_before_next_purchase=min_days_before_next_purchase,
+                min_gap_fraction_before_next=min_gap_fraction_before_next,
+                max_gap_fraction_after_prev=max_gap_fraction_after_prev,
+                max_buffer_days=max_buffer_days,
+                fallback_cust_median_gap_days=gap_priors["global_cust_median_gap_days"],
+                min_pool_size=min_pool_size,
+                seed=seed,
+            )
     print(f"[v2-neg] Sampled negative dates: {sample_stats}", flush=True)
 
     reg_map, ind_map = _build_customer_region_industry_maps(
@@ -1305,7 +1500,7 @@ def build_or_load_negative_date_cache(
 
         print(f"[v2-neg] Building {split} negative sequences & features ({n_rows:,} empty dates)...", flush=True)
         sequences = build_base_name_sequences(
-            dev_purchases,
+            canon_dev_purchases,
             cids,
             days,
             universe,
@@ -1405,6 +1600,7 @@ def build_or_load_negative_date_cache(
 
     manifest = {
         "version": NEGATIVE_DATE_CACHE_VERSION,
+        "volume_units": VOLUME_UNITS_VERSION,
         "identity": identity,
         "neg_order_share": None if calendar_sample_size is not None else float(eff_share),
         "neg_to_pos_ratio": float(eff_ratio),
@@ -1582,7 +1778,14 @@ def build_mixed_wave2_batch(
         cust_dim = NUM_CUST_7_FEATURES
 
     eff_cand_dtype = np.dtype(np.float32 if cand_dtype is None else cand_dtype)
-    cand_out = np.empty((n_b, n_bn, cand_dim), dtype=eff_cand_dtype)
+    use_direct_pin = bool(pin_memory and dev.type == "cuda")
+    if use_direct_pin:
+        t_cand_dtype = torch.float16 if eff_cand_dtype == np.float16 else torch.float32
+        cand_tensor = torch.empty((n_b, n_bn, cand_dim), dtype=t_cand_dtype, pin_memory=True)
+        cand_out = cand_tensor.numpy()
+    else:
+        cand_out = np.empty((n_b, n_bn, cand_dim), dtype=eff_cand_dtype)
+        cand_tensor = torch.from_numpy(cand_out)
     text_emb = torch.empty((n_b, text_dim), dtype=torch.float32)
     city_id = torch.empty((n_b,), dtype=torch.long)
     region_id = torch.empty((n_b,), dtype=torch.long)
@@ -1777,7 +1980,6 @@ def build_mixed_wave2_batch(
         neg_item_timing2_mm, neg_cust_timing4, neg_item_last10_mm, neg_cust_extra3, neg_sample_weights,
     )
 
-    cand_tensor = torch.from_numpy(np.ascontiguousarray(cand_out))
     is_neg_tensor = torch.from_numpy(is_neg)
     model_inputs_cpu: Dict[str, Any] = {
         "company_text_embedding": text_emb,
@@ -1805,12 +2007,12 @@ def build_mixed_wave2_batch(
     }
     if pin_memory and dev.type == "cuda":
         for k, v in model_inputs_cpu.items():
-            if isinstance(v, torch.Tensor):
+            if isinstance(v, torch.Tensor) and not v.is_pinned():
                 model_inputs_cpu[k] = v.pin_memory()
         for k, v in targets_and_masks_cpu.items():
             if k == "allowed_bn":
                 targets_and_masks_cpu[k] = model_inputs_cpu["candidate_mask"]
-            elif isinstance(v, torch.Tensor):
+            elif isinstance(v, torch.Tensor) and not v.is_pinned():
                 targets_and_masks_cpu[k] = v.pin_memory()
     if not transfer_to_device:
         return model_inputs_cpu, targets_and_masks_cpu

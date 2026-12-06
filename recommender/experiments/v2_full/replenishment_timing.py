@@ -472,6 +472,9 @@ def compute_train_only_replenishment_priors(
     }
 
 
+VOLUME_UNITS_VERSION: str = "canonical_liters_kg_v1"
+
+
 def _build_pid_to_bn_and_pack_vol(
     catalogue: pd.DataFrame,
     universe: Mapping[str, Any],
@@ -489,6 +492,25 @@ def _build_pid_to_bn_and_pack_vol(
             pid_vol[p_str] = float(vol) if (vol is not None and math.isfinite(vol) and vol > 0.0) else 1.0
 
     return {pid: (bn_i, pid_vol.get(pid, 1.0)) for pid, bn_i in pid_to_bn_idx.items()}
+
+
+def convert_purchases_to_canonical_volume(
+    purchases: pd.DataFrame,
+    catalogue: pd.DataFrame,
+    universe: Mapping[str, Any],
+) -> pd.DataFrame:
+    """Return a copy of `purchases` with `quantity` normalized to canonical liters/kg (`qty * pack_vol`).
+
+    Uses the exact same `_build_pid_to_bn_and_pack_vol` pack-size parser as `replenishment_timing.py`
+    and `span_replenishment.py`. Never mutates `purchases` in place so raw piece counts on disk stay intact.
+    """
+    pid_map = _build_pid_to_bn_and_pack_vol(catalogue, universe)
+    out = purchases.copy()
+    pids = out["product_id"].astype(str).str.strip()
+    pack_vol = pids.map(lambda p: pid_map[p][1] if p in pid_map else 1.0).to_numpy(dtype=np.float64)
+    qty = pd.to_numeric(out["quantity"], errors="coerce").fillna(1.0).clip(lower=0.0).to_numpy(dtype=np.float64)
+    out["quantity"] = qty * pack_vol
+    return out
 
 
 def compute_replenishment_timing_arrays(

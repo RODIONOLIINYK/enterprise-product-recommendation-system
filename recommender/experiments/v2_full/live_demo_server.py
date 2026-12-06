@@ -109,7 +109,9 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
     eff["num_item_future_horizons"] = (
         int(state["item_horizon_head.weight"].shape[0]) if "item_horizon_head.weight" in state else 0
     )
-    eff["esmm_order_gate"] = any(k.startswith("esmm_order_head.") for k in state)
+    eff["esmm_order_gate"] = any(
+        k.startswith("esmm_order_gate_head.") or k.startswith("esmm_order_head.") for k in state
+    )
     if "mlp_blocks.0.0.weight" in state:
         mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
         extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
@@ -455,6 +457,53 @@ def _compute_legacy_due_delta_43_8(
     return item_dd, cust_dd
 
 
+class _StandalonePerSpanFiLM(nn.Module):
+    def __init__(self, num_spans: int, dim: int) -> None:
+        super().__init__()
+        self.num_spans = int(num_spans)
+        self.dim = int(dim)
+        self.gamma = nn.Parameter(torch.zeros((self.num_spans, self.dim), dtype=torch.float32))
+        self.beta = nn.Parameter(torch.zeros((self.num_spans, self.dim), dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        g = self.gamma.to(dtype=x.dtype).unsqueeze(0) if x.ndim == 3 else self.gamma.to(dtype=x.dtype).view(1, 1, self.num_spans, self.dim)
+        b = self.beta.to(dtype=x.dtype).unsqueeze(0) if x.ndim == 3 else self.beta.to(dtype=x.dtype).view(1, 1, self.num_spans, self.dim)
+        return (1.0 + g) * x + b
+
+
+class _StandalonePerSpanLinearOut(nn.Module):
+    def __init__(self, num_spans: int, in_dim: int) -> None:
+        super().__init__()
+        self.num_spans = int(num_spans)
+        self.in_dim = int(in_dim)
+        self.weight = nn.Parameter(torch.empty((self.num_spans, self.in_dim), dtype=torch.float32))
+        self.bias = nn.Parameter(torch.zeros((self.num_spans,), dtype=torch.float32))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        w = self.weight.to(dtype=h.dtype)
+        b = self.bias.to(dtype=h.dtype)
+        if h.ndim == 3:
+            return (h * w.unsqueeze(0)).sum(dim=-1) + b.unsqueeze(0)
+        return (h * w.view(1, 1, self.num_spans, self.in_dim)).sum(dim=-1) + b.view(1, 1, self.num_spans)
+
+
+class _StandaloneESMMGateMLP(nn.Module):
+    def __init__(self, in_dim: int, *, hidden_dim: int = 64, num_spans: int = 5, dropout: float = 0.1, init_bias: float = 0.0) -> None:
+        super().__init__()
+        self.fc_in = nn.Linear(int(in_dim), int(hidden_dim))
+        self.norm = nn.LayerNorm(int(hidden_dim))
+        self.span_film = _StandalonePerSpanFiLM(int(num_spans), int(hidden_dim))
+        self.act = nn.GELU()
+        self.drop = nn.Dropout(float(dropout))
+        self.span_out = _StandalonePerSpanLinearOut(int(num_spans), int(hidden_dim))
+        with torch.no_grad():
+            self.span_out.bias.fill_(float(init_bias))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.drop(self.act(self.span_film(self.norm(self.fc_in(x)))))
+        return self.span_out(h)
+
+
 class StandaloneWave2BE2ERanker(nn.Module):
     """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible across 42D/7D, 43D/8D, 43D/11D, 44D/14D, MH, and ESMM)."""
 
@@ -551,28 +600,33 @@ class StandaloneWave2BE2ERanker(nn.Module):
             nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
         )
         self.num_esmm_spans: int = 1 + self.num_item_future_horizons
-        self.esmm_order_head: Optional[nn.Sequential] = None
+        if self.num_customer_features == 14:
+            self.esmm_static_cust_indices: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13)
+        elif self.num_customer_features == 11:
+            self.esmm_static_cust_indices = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10)
+        else:
+            self.esmm_static_cust_indices = tuple(range(self.num_customer_features))
+        self.esmm_unseen_cust_indices: Tuple[int, ...] = tuple(
+            i for i in (0, 1, 2) if i < self.num_customer_features
+        )
+        self.esmm_order_gate_head: Optional[nn.Module] = None
+        self.esmm_unseen_gate_head: Optional[nn.Module] = None
         if self.esmm_order_gate:
-            esmm_in_dim = (
-                self.num_customer_features
-                + self.attr_emb_dim
-                + 5
-                + len(ESMM_UNSEEN_AFFINITY_INDICES)
-                + 6
-                + self.num_esmm_spans
+            order_in_dim = len(self.esmm_static_cust_indices) + 2 + 4
+            unseen_gate_in_dim = (
+                len(self.esmm_unseen_cust_indices) + 4 + len(ESMM_UNSEEN_AFFINITY_INDICES) + 4
             )
-            self.esmm_order_head = nn.Sequential(
-                nn.Linear(esmm_in_dim, 64),
-                nn.LayerNorm(64),
-                nn.GELU(),
-                nn.Dropout(0.1),
-                nn.Linear(64, 2),
+            self.esmm_order_gate_head = _StandaloneESMMGateMLP(
+                order_in_dim, hidden_dim=64, num_spans=self.num_esmm_spans, dropout=0.1, init_bias=0.0
+            )
+            self.esmm_unseen_gate_head = _StandaloneESMMGateMLP(
+                unseen_gate_in_dim, hidden_dim=64, num_spans=self.num_esmm_spans, dropout=0.1, init_bias=-1.4
             )
         self.option_a_head = OptionAUnseenHead(
             d_model=self.d_model,
             mlp_widths=mlp_widths,
             num_item_future_horizons=self.num_item_future_horizons,
-            num_cust_mlp_features=self.num_cust_mlp_features,
+            num_cust_mlp_features=(0 if self.esmm_order_gate else self.num_cust_mlp_features),
         )
 
     def _compute_esmm_gates(
@@ -590,7 +644,7 @@ class StandaloneWave2BE2ERanker(nn.Module):
         cond_unseen_1d: Optional[torch.Tensor],
         cond_unseen_h: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        assert self.esmm_order_head is not None
+        assert self.esmm_order_gate_head is not None and self.esmm_unseen_gate_head is not None
         b_size, c_slate, f_cand = candidate_features.shape
         seq_len = attention_mask.size(1)
         n_spans = self.num_esmm_spans
@@ -611,7 +665,6 @@ class StandaloneWave2BE2ERanker(nn.Module):
 
         valid_seq = attention_mask.bool()
         n_valid = valid_seq.sum(dim=-1, keepdim=True).float()
-        seq_len_norm = (n_valid / float(max(self.max_seq_len, 1))).clamp(0.0, 1.0)
         mean_hist_qty = torch.where(
             n_valid > 0.0,
             (sequence[..., 0].float() * valid_seq.float()).sum(dim=-1, keepdim=True) / n_valid.clamp_min(1.0),
@@ -641,8 +694,8 @@ class StandaloneWave2BE2ERanker(nn.Module):
             torch.zeros_like(recent_cnt),
         ).clamp(0.0, 1.0)
 
-        profile_5 = torch.cat(
-            [seen_sku_count_norm, seq_len_norm, mean_hist_qty, hist_unique_ratio, recent_novelty_rate], dim=-1
+        profile_4 = torch.cat(
+            [seen_sku_count_norm, mean_hist_qty, hist_unique_ratio, recent_novelty_rate], dim=-1
         )
 
         if f_cand > max(ESMM_UNSEEN_AFFINITY_INDICES):
@@ -708,28 +761,31 @@ class StandaloneWave2BE2ERanker(nn.Module):
         unseen_prob_sum = (torch.log1p(p_u.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
         unseen_prob_max = p_u.max(dim=-1).values.clamp(0.0, 1.0)
 
-        span_summaries = torch.stack(
-            [
-                weighted_due_count,
-                weighted_qty_due,
-                seen_prob_sum,
-                seen_prob_max,
-                unseen_prob_sum,
-                unseen_prob_max,
-            ],
-            dim=-1,
+        order_seen_summaries = torch.stack(
+            [weighted_due_count, weighted_qty_due, seen_prob_sum, seen_prob_max], dim=-1
         )
+        unseen_gate_summaries = torch.stack(
+            [unseen_prob_sum, unseen_prob_max, seen_prob_sum, seen_prob_max], dim=-1
+        )
+        static_cust = (
+            customer_features[:, list(self.esmm_static_cust_indices)].float()
+            if len(self.esmm_static_cust_indices) != self.num_customer_features
+            else customer_features.float()
+        )
+        order_base = torch.cat([static_cust, profile_4[:, :2]], dim=-1)
+        order_in = torch.cat(
+            [order_base.unsqueeze(1).expand(-1, n_spans, -1), order_seen_summaries], dim=-1
+        ).float()
 
-        ind_emb = self.industry_embedding(industry_id)
-        cust_base = torch.cat(
-            [customer_features.float(), ind_emb.float(), profile_5, raw_aff_4], dim=-1
-        )
-        span_eye = torch.eye(n_spans, dtype=torch.float32, device=dev).unsqueeze(0).expand(b_size, -1, -1)
-        gate_in = torch.cat(
-            [cust_base.unsqueeze(1).expand(-1, n_spans, -1), span_summaries, span_eye], dim=-1
-        ).to(dtype=ind_emb.dtype)
-        gate_out = self.esmm_order_head(gate_in)
-        return gate_out[..., 0], gate_out[..., 1], has_seen
+        unseen_cust = customer_features[:, list(self.esmm_unseen_cust_indices)].float()
+        unseen_base = torch.cat([unseen_cust, profile_4, raw_aff_4], dim=-1)
+        unseen_in = torch.cat(
+            [unseen_base.unsqueeze(1).expand(-1, n_spans, -1), unseen_gate_summaries], dim=-1
+        ).float()
+
+        ord_logits = self.esmm_order_gate_head(order_in).float()
+        un_gate_logits = self.esmm_unseen_gate_head(unseen_in).float()
+        return ord_logits, un_gate_logits, has_seen
 
     @torch.no_grad()
     def precompute_product_vectors(self, prod_inputs: Mapping[str, Any]) -> torch.Tensor:
@@ -831,13 +887,16 @@ class StandaloneWave2BE2ERanker(nn.Module):
         if self.item_horizon_head is not None:
             main_mh_t = self.item_horizon_head(hidden).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
         unseen_logits, unseen_mh_t = self.option_a_head(
-            v_exp, h_att, candidate_features, cust_mlp_feats=cust_mlp_feats
+            v_exp,
+            h_att,
+            candidate_features,
+            cust_mlp_feats=(cust_mlp_feats if self.option_a_head.num_cust_mlp_features > 0 else None),
         )
         unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
         if unseen_mh_t is not None:
             unseen_mh_t = unseen_mh_t.masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
 
-        if self.esmm_order_head is not None:
+        if self.esmm_order_gate_head is not None:
             esmm_order_logits, esmm_any_unseen_logits, has_seen = self._compute_esmm_gates(
                 customer_features=customer_features,
                 industry_id=industry_id,
@@ -859,9 +918,12 @@ class StandaloneWave2BE2ERanker(nn.Module):
             main_logits = combine_esmm_logits(ord_1d, main_logits).masked_fill(~candidate_mask, -torch.inf)
             if main_mh_t is not None and ord_h is not None:
                 main_mh_t = combine_esmm_logits(ord_h, main_mh_t).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
-            unseen_logits = combine_esmm_unseen_logits(
+            unseen_joint_1d = combine_esmm_unseen_logits(
                 ord_1d, un_gate_1d, unseen_logits, has_seen[:, None]
-            ).masked_fill(~candidate_mask, -torch.inf)
+            )
+            unseen_logits = torch.where(has_seen[:, None], unseen_joint_1d, unseen_logits).masked_fill(
+                ~candidate_mask, -torch.inf
+            )
             if unseen_mh_t is not None and ord_h is not None and un_gate_h is not None:
                 unseen_mh_t = combine_esmm_unseen_logits(
                     ord_h, un_gate_h, unseen_mh_t, has_seen[:, None, None]

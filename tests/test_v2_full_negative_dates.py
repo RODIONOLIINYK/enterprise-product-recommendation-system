@@ -3011,10 +3011,14 @@ def test_hybrid_muon_optimizer_partition_ns5_and_scheduler() -> None:
         "item_horizon_head.weight",
         "option_a_head.main_head.weight",
         "option_a_head.item_horizon_head.weight",
-        "esmm_order_head.4.weight",
+        "esmm_order_gate_head.span_out.weight",
+        "esmm_order_gate_head.span_film.gamma",
+        "esmm_unseen_gate_head.span_out.weight",
+        "esmm_unseen_gate_head.span_film.gamma",
     ):
         assert req_adamw in adamw_set, f"{req_adamw} must be routed to AdamW, not Muon"
-    assert "esmm_order_head.0.weight" in set(summary["muon_names"])
+    assert "esmm_order_gate_head.fc_in.weight" in set(summary["muon_names"])
+    assert "esmm_unseen_gate_head.fc_in.weight" in set(summary["muon_names"])
 
     opt, cfg = build_optimizer(
         all_trainable,
@@ -3207,12 +3211,15 @@ def test_esmm_and_equal_5span_losses_and_e2e_muon_training(tmp_path: Path) -> No
     assert s_esmm["optimizer_config"]["optimizer"] == "muon"
     assert s_esmm["loss_config"]["esmm_order_gate"] is True
     assert s_esmm["loss_config"]["esmm_unseen_gate_bce_weight"] == pytest.approx(0.25)
-    # Verify saved checkpoint preserves esmm_order_head.* and auto-infers esmm_order_gate=True + stage-separated (0,1,2)
+    # Verify saved checkpoint preserves split esmm_order_gate_head.* & esmm_unseen_gate_head.* and auto-infers esmm_order_gate=True
     ckpt = torch.load(esmm_dir / "best_calibrated.pt", map_location="cpu", weights_only=False)
     st = ckpt["model_state_dict"]
-    assert any(k.startswith("esmm_order_head.") for k in st)
-    assert st["esmm_order_head.4.weight"].shape == (2, 64)
-    assert any(k.startswith("esmm_order_head.") for k in strip_wave2b_training_aux(st))
+    assert any(k.startswith("esmm_order_gate_head.") for k in st)
+    assert any(k.startswith("esmm_unseen_gate_head.") for k in st)
+    assert st["esmm_order_gate_head.span_out.weight"].shape == (5, 64)
+    assert st["esmm_unseen_gate_head.span_out.weight"].shape == (5, 64)
+    assert any(k.startswith("esmm_order_gate_head.") for k in strip_wave2b_training_aux(st))
+    assert any(k.startswith("esmm_unseen_gate_head.") for k in strip_wave2b_training_aux(st))
     inferred_esmm = _infer_wave2_cfg_from_state(st, base_tiny)
     assert inferred_esmm["esmm_order_gate"] is True
     assert inferred_esmm["cust_mlp_feature_indices"] == (0, 1, 2)
@@ -3354,6 +3361,741 @@ def test_muon_weight_decay_override_and_heads_adamw_partitioning():
         else:
             assert g["lr"] == pytest.approx(1e-3)
             assert g["weight_decay"] == pytest.approx(0.01)
+
+
+def test_muon_towers_adamw_partitioning_alone_and_with_heads():
+    """`--muon-towers-adamw` routes tower matrices to AdamW; combined with heads only memory + cross-attn stay Muon."""
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import build_optimizer
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes={"category": 5, "subcategory": 8, "business_line": 4, "tier": 3, "unit": 4, "country": 4},
+        num_cities=10,
+        num_regions=5,
+        num_industries=5,
+        memory_layers=2,
+        num_candidate_features=43,
+        num_customer_features=11,
+        cust_mlp_feature_indices=(0, 1, 2, 7, 8, 9, 10),
+        pure_v_query=True,
+        num_pairwise_bias_features=42,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        unseen_attn_aux_enabled=False,
+        num_item_future_horizons=4,
+        aux_60d_enabled=False,
+        d_model=32,
+        num_heads=4,
+        memory_ffn_dim=64,
+        mlp_widths=(64, 32),
+    )
+    tower_prefixes = ("product_tower.", "cust_text_proj.", "cust_tab_proj.", "token0_fusion.")
+    head_prefixes = ("mlp_blocks.", "option_a_head.")
+    common = dict(optimizer_name="muon", model=model, lr=1e-3, muon_lr=4e-4, weight_decay=0.01, muon_weight_decay=0.1)
+
+    opt_t, cfg_t = build_optimizer(model.parameters(), muon_towers_adamw=True, **common)
+    opt_th, cfg_th = build_optimizer(model.parameters(), muon_towers_adamw=True, muon_heads_adamw=True, **common)
+    _, cfg_h = build_optimizer(model.parameters(), muon_heads_adamw=True, **common)
+
+    assert cfg_t["muon_towers_adamw"] is True and cfg_t["muon_heads_adamw"] is False
+    assert cfg_th["muon_towers_adamw"] is True and cfg_th["muon_heads_adamw"] is True
+
+    ps_t = opt_t.partition_summary
+    muon_t = ps_t["muon_names"] + ps_t["muon_qkv_names"]
+    assert not any(n.startswith(tower_prefixes) for n in muon_t)
+    assert all(any(n.startswith(p) for n in ps_t["adamw_names"]) for p in tower_prefixes)
+    assert any(n.startswith(head_prefixes) for n in muon_t)  # heads stay on Muon in the towers-only arm
+
+    ps_th = opt_th.partition_summary
+    muon_th = ps_th["muon_names"] + ps_th["muon_qkv_names"]
+    assert muon_th and all(n.startswith(("memory_encoder.", "cross_attention.")) for n in muon_th)
+
+    assert cfg_th["muon_params"] < cfg_t["muon_params"]
+    assert cfg_th["muon_params"] < cfg_h["muon_params"]
+    assert cfg_t["muon_params"] + cfg_t["adamw_params"] == cfg_th["muon_params"] + cfg_th["adamw_params"]
+
+
+def test_span_replenishment_math_parity_and_sigma_sensitivity(tmp_path: Path):
+    """Verify 5-span smooth renewal parity (scalar vs torch), gap-std lapse sensitivity, and CSR cache roundtrip."""
+    from recommender.experiments.v2_full.span_replenishment import (
+        NUM_CUST_SPAN_FEATURES,
+        NUM_ITEM_SPAN_FEATURES,
+        NUM_SPANS_5,
+        compute_item_span_feats_from_params_torch,
+        compute_lapse_survival_scalar,
+        compute_live_span_replenishment_from_history,
+        compute_span_raw_expected_and_due_z_scalar,
+        materialize_mixed_span_batch,
+    )
+
+    # 1. Exact scalar vs PyTorch parity across diverse regimes (weekly, steady, erratic, slow, ultra-fast, qty-adjusted)
+    cases = [
+        (3.0, 7.0, 3.0, 1.0),     # active weekly buyer
+        (40.0, 20.0, 3.0, 1.0),   # steady 20d buyer silent 40d -> lapsed
+        (40.0, 20.0, 20.0, 1.0),  # erratic 20d buyer silent 40d -> still moderate
+        (15.0, 60.0, 12.0, 1.0),  # 60d buyer due in 45d -> peaks in 31-60d
+        (2.0, 2.0, 3.0, 1.0),     # ultra-fast buyer exercising steady-state tail
+        (10.0, 14.0, 4.0, 2.0),   # bought 2x normal volume -> shifted first cycle
+    ]
+    params_t = torch.tensor([cases + [(0.0, 0.0, 0.0, 0.0)]], dtype=torch.float32)  # (1, 7, 4)
+    out_t = compute_item_span_feats_from_params_torch(params_t)
+    assert out_t.shape == (1, 7, NUM_SPANS_5, NUM_ITEM_SPAN_FEATURES)
+    # Inactive item (mu=0) must be strictly zero
+    assert float(out_t[0, 6].abs().max()) == pytest.approx(0.0)
+    for idx, (d, mu, sig, ratio) in enumerate(cases):
+        e_norm, due_z, _, lapse_s = compute_span_raw_expected_and_due_z_scalar(d, mu, sig, ratio=ratio)
+        np.testing.assert_allclose(out_t[0, idx, :, 0].numpy(), e_norm, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(out_t[0, idx, :, 1].numpy(), due_z, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(out_t[0, idx, :, 2].numpy(), np.full(5, lapse_s), atol=1e-5, rtol=1e-5)
+
+    # 2. Behavioral sanity checks:
+    # Weekly buyer (idx 0): expected purchases monotonically increase across wider spans
+    w_exp = out_t[0, 0, :, 0].numpy()
+    assert w_exp[0] < w_exp[1] < w_exp[2] < w_exp[3] < w_exp[4]
+    assert w_exp[4] > 0.65
+    # 60d buyer due in 45d (idx 3): 31-60d >> 1-7d
+    slow_exp = out_t[0, 3, :, 0].numpy()
+    assert slow_exp[4] > 5.0 * slow_exp[1]
+    # Gap-std sensitivity: at d=40, mu=20, steady (sigma=3) drops sharply while erratic (sigma=20) stays high
+    s_steady = compute_lapse_survival_scalar(40.0, 20.0, 3.0)
+    s_erratic = compute_lapse_survival_scalar(40.0, 20.0, 20.0)
+    assert s_steady < 0.06
+    assert s_erratic > 0.65
+    assert compute_lapse_survival_scalar(10.0, 5.0, 3.0) < 0.50
+
+    # 3. Live history helper + CSR batch scatter roundtrip
+    c_live, i_live = compute_live_span_replenishment_from_history(
+        query_day=100,
+        cust_order_days=[70, 80, 90, 105],  # 105 is future and must be strictly ignored!
+        item_history={2: ([70, 90, 105], [10.0, 20.0, 30.0])},
+        n_bn=6,
+    )
+    assert c_live.shape == (1, NUM_SPANS_5, NUM_CUST_SPAN_FEATURES)
+    assert i_live.shape == (1, 6, 4)
+    assert float(i_live[0, 2, 0]) == pytest.approx(10.0)  # 100 - 90 (105 ignored)
+    assert float(i_live[0, 2, 3]) == pytest.approx(2.0)   # 20 / 10 ratio
+
+    fake_split = {
+        "cust_span": c_live,
+        "row_ptr_np": np.array([0, 1], dtype=np.int64),
+        "bn_idx_np": np.array([2], dtype=np.int16),
+        "params_np": i_live[0, 2:3].numpy().astype(np.float16),
+    }
+    mb = materialize_mixed_span_batch(
+        global_indices=np.array([0, 1], dtype=np.int64),
+        n_pos=1,
+        pos_span=fake_split,
+        neg_span=fake_split,
+        n_bn=6,
+        dev=torch.device("cpu"),
+    )
+    np.testing.assert_allclose(mb["cust_span_feats"][0].numpy(), c_live[0].numpy(), atol=1e-5)
+    np.testing.assert_allclose(mb["item_repl_params"][0, 2].numpy(), i_live[0, 2].numpy(), atol=1e-2)
+
+
+def test_esmm_stop_gradient_isolation_and_decaying_span_weights(tmp_path: Path):
+    """Verify ESMM strictly blocks negative-date gradients from Main/Option A/backbone & runs decaying 5-span E2E."""
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_ITEM_FUTURE_HORIZONS,
+        compute_multi_horizon_item_losses,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        _infer_wave2_cfg_from_state,
+        train_and_eval_negative_dates,
+    )
+    from recommender.experiments.v2_full.run_v2_full_wave2 import compute_wave2_weighted_separated_losses
+    from recommender.experiments.v2_full.span_replenishment import (
+        NUM_CUST_SPAN_FEATURES,
+        NUM_SPANS_5,
+    )
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss, esmm_order_bce_loss
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker, strip_wave2b_training_aux
+
+    # 1. Exact autograd stop-gradient proof on Wave2BE2ERanker with span_replenishment_enabled + esmm_order_gate
+    b_size, c_slate, seq_len = 4, 8, 6
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes={"category": 5, "subcategory": 6, "business_line": 4, "tier": 3, "unit": 4, "country": 4},
+        num_cities=6,
+        num_regions=4,
+        num_industries=4,
+        num_demand_features=8,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        unseen_attn_aux_enabled=False,
+        text_dim=16,
+        d_model=16,
+        num_heads=4,
+        memory_ffn_dim=32,
+        memory_layers=1,
+        max_seq_len=seq_len,
+        mlp_widths=(32, 16),
+        aux_60d_enabled=False,
+        num_item_future_horizons=NUM_ITEM_FUTURE_HORIZONS,
+        cust_mlp_feature_indices=(),
+        esmm_order_gate=True,
+        span_replenishment_enabled=True,
+        seed=42,
+    )
+    assert model.num_cust_mlp_features == 0
+    assert model.num_token0_cust_features == 9
+    assert model.num_hist_key_stats == 10
+    assert model.main_static_rel_dim == 4
+    assert model.main_span_extra_dim == 3
+    assert model.option_a_head is not None and model.option_a_head.static_extra_features == 9
+    assert model.option_a_head.factored_block0_span_film is True
+    assert model.option_a_head.span_films is not None and len(model.option_a_head.span_films) == 2
+    assert model.esmm_order_gate_head is not None and model.esmm_order_gate_head.fc_in.in_features == 19
+    assert model.esmm_unseen_gate_head is not None and model.esmm_unseen_gate_head.fc_in.in_features == 15
+    prod_inputs = {
+        "text_embedding": torch.randn(c_slate, 16),
+        "demand_features": torch.zeros(c_slate, 8),
+        "attr_ids": {
+            "category": torch.ones(c_slate, dtype=torch.long),
+            "subcategory": torch.ones(c_slate, dtype=torch.long),
+            "business_line": torch.ones(c_slate, dtype=torch.long),
+            "tier": torch.ones(c_slate, dtype=torch.long),
+            "unit": torch.ones(c_slate, dtype=torch.long),
+            "country": torch.ones(c_slate, dtype=torch.long),
+        },
+    }
+    cand_f = torch.rand(b_size, c_slate, 44)
+    cand_f[:, :4, 0] = 1.0
+    cand_f[:, 4:, 0] = 0.0
+    item_params = torch.zeros(b_size, c_slate, 4)
+    item_params[:, :4, 0] = 10.0
+    item_params[:, :4, 1] = 14.0
+    item_params[:, :4, 2] = 4.0
+    item_params[:, :4, 3] = 1.0
+    inp = dict(
+        company_text_embedding=torch.randn(b_size, 16),
+        city_id=torch.ones(b_size, dtype=torch.long),
+        region_id=torch.ones(b_size, dtype=torch.long),
+        industry_id=torch.ones(b_size, dtype=torch.long),
+        customer_features=torch.rand(b_size, 14),
+        sequence=torch.rand(b_size, seq_len, 9),
+        attention_mask=torch.ones(b_size, seq_len, dtype=torch.long),
+        seq_product_ids=torch.ones(b_size, seq_len, dtype=torch.long),
+        seq_purchase_dates=torch.linspace(0.1, 0.5, seq_len).unsqueeze(0).expand(b_size, -1),
+        prediction_day=torch.full((b_size,), 200.0),
+        candidate_features=cand_f,
+        candidate_mask=torch.ones(b_size, c_slate, dtype=torch.bool),
+        cust_span_feats=torch.rand(b_size, NUM_SPANS_5, NUM_CUST_SPAN_FEATURES),
+        item_repl_params=item_params,
+        prod_inputs=prod_inputs,
+        return_aux=True,
+    )
+
+    # (a) Backprop L_gate + L_joint on ALL-NEGATIVE batch -> ONLY esmm_order_head receives gradients!
+    model.zero_grad(set_to_none=True)
+    res = model(**inp)
+    zero_tgt = torch.zeros(b_size, c_slate, dtype=torch.bool)
+    allowed = torch.ones(b_size, c_slate, dtype=torch.bool)
+    unseen = cand_f[..., 0] < 0.5
+    first_obs = torch.zeros(b_size, dtype=torch.bool)
+    w_ones = torch.ones(b_size, dtype=torch.float32)
+    jnt_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.35, listwise_weight=0.0, bce_reduction="sum_per_basket")
+    l_gate = esmm_order_bce_loss(res["esmm_order_logits"][:, 0], torch.zeros(b_size), torch.ones(b_size, dtype=torch.bool), w_ones)
+    l_jnt = compute_wave2_weighted_separated_losses(
+        main_logits=res["output"].logits,
+        main_aux_60d_logits=None,
+        gen_unseen_logits=res["unseen_logits"],
+        gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed,
+        unseen_bn=unseen,
+        target_bn=zero_tgt,
+        aux_60d_bn=zero_tgt,
+        full_window=first_obs,
+        first_observed=first_obs,
+        main_loss_fn=jnt_fn,
+        main_aux_loss_fn=jnt_fn,
+        unseen_next_loss_fn=jnt_fn,
+        unseen_60d_loss_fn=jnt_fn,
+        separated_main_targets=True,
+        sample_weight=w_ones,
+        static_shapes=True,
+        is_negative_date=torch.ones(b_size, dtype=torch.bool),
+        include_all_negative_in_unseen=True,
+    )["loss"]
+    l_mh_jnt = compute_multi_horizon_item_losses(
+        main_horizon_logits=res["item_horizon_logits"],
+        unseen_horizon_logits=res["unseen_item_horizon_logits"],
+        item_targets=torch.zeros(b_size, NUM_ITEM_FUTURE_HORIZONS, c_slate, dtype=torch.bool),
+        item_valid=torch.ones(b_size, NUM_ITEM_FUTURE_HORIZONS, dtype=torch.bool),
+        allowed_bn=allowed,
+        unseen_bn=unseen,
+        first_observed=first_obs,
+        horizon_loss_fn=jnt_fn,
+        esmm_order_future_logits=res["esmm_order_logits"][:, 1:],
+        esmm_any_unseen_future_logits=res["esmm_any_unseen_logits"][:, 1:],
+        esmm_cond_main_horizon_logits=res["esmm_cond_item_horizon_logits"],
+        esmm_cond_unseen_horizon_logits=res["esmm_cond_unseen_item_horizon_logits"],
+        esmm_horizon_joint_loss_fn=[jnt_fn] * NUM_ITEM_FUTURE_HORIZONS,
+        esmm_horizon_order_bce_weight=(0.29, 0.20, 0.15, 0.11),
+        esmm_horizon_unseen_gate_bce_weight=(0.14, 0.10, 0.08, 0.05),
+    )
+    (l_gate + l_jnt + l_mh_jnt).backward()
+    def _is_gate_param(name: str) -> bool:
+        return name.startswith("esmm_order_gate_head.") or name.startswith("esmm_unseen_gate_head.")
+
+    gate_grad_sum = sum(
+        float(p.grad.abs().sum()) for n, p in model.named_parameters() if _is_gate_param(n) and p.grad is not None
+    )
+    non_gate_grad_sum = sum(
+        float(p.grad.abs().sum()) for n, p in model.named_parameters() if not _is_gate_param(n) and p.grad is not None
+    )
+    assert gate_grad_sum > 0.0
+    assert non_gate_grad_sum == pytest.approx(0.0)
+
+    # (a2) Verify ZERO cross-gradient between esmm_unseen_gate_head (p_any_unseen) and esmm_order_gate_head (p_order)
+    model.zero_grad(set_to_none=True)
+    res_ug = model(**inp)
+    l_ug_only = esmm_order_bce_loss(
+        res_ug["esmm_any_unseen_logits"][:, 0], torch.ones(b_size), torch.ones(b_size, dtype=torch.bool), w_ones
+    )
+    l_ug_only.backward()
+    ug_grad = sum(
+        float(p.grad.abs().sum())
+        for n, p in model.named_parameters()
+        if n.startswith("esmm_unseen_gate_head.") and p.grad is not None
+    )
+    ord_grad_from_ug = sum(
+        float(p.grad.abs().sum())
+        for n, p in model.named_parameters()
+        if n.startswith("esmm_order_gate_head.") and p.grad is not None
+    )
+    assert ug_grad > 0.0
+    assert ord_grad_from_ug == pytest.approx(0.0)
+
+    # (b) Backprop L_cond on repeat-only orders -> Main gets grad, Option A gets ZERO grad, esmm_order_head gets ZERO grad
+    model.zero_grad(set_to_none=True)
+    res2 = model(**inp)
+    rep_tgt = torch.zeros(b_size, c_slate, dtype=torch.bool)
+    rep_tgt[:, 0] = True
+    cond_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.42, listwise_weight=0.52, bce_reduction="sum_per_basket", listwise_mode="rcr")
+    ld_cond = compute_wave2_weighted_separated_losses(
+        main_logits=res2["esmm_cond_main_logits"],
+        main_aux_60d_logits=None,
+        gen_unseen_logits=res2["esmm_cond_unseen_logits"],
+        gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed,
+        unseen_bn=unseen,
+        target_bn=rep_tgt,
+        aux_60d_bn=zero_tgt,
+        full_window=first_obs,
+        first_observed=first_obs,
+        main_loss_fn=cond_fn,
+        main_aux_loss_fn=cond_fn,
+        unseen_next_loss_fn=cond_fn,
+        unseen_60d_loss_fn=cond_fn,
+        separated_main_targets=True,
+        sample_weight=w_ones,
+        static_shapes=True,
+        valid_batch_mask=torch.ones(b_size, dtype=torch.bool),
+        include_all_negative_in_unseen=False,
+    )
+    ld_cond["loss"].backward()
+    assert float(ld_cond["option_a_loss"].detach()) == pytest.approx(0.0)
+    assert not hasattr(model, "main_span_head")
+    assert model.item_horizon_head is None
+    assert model.option_a_head is not None and model.option_a_head.item_horizon_head is None
+    assert model.option_a_head.num_cust_mlp_features == 0
+    assert sum(float(p.grad.abs().sum()) for n, p in model.named_parameters() if n.startswith("main_span_out.") and p.grad is not None) > 0.0
+    assert sum(float(p.grad.abs().sum()) for n, p in model.named_parameters() if n.startswith("main_span_films.") and p.grad is not None) > 0.0
+    assert sum(float(p.grad.abs().sum()) for n, p in model.named_parameters() if n.startswith("option_a_head.") and p.grad is not None) == pytest.approx(0.0)
+    assert sum(float(p.grad.abs().sum()) for n, p in model.named_parameters() if _is_gate_param(n) and p.grad is not None) == pytest.approx(0.0)
+
+    # 2. E2E 1-epoch smoke train of ESMM + 5-Span Replenishment + Decaying 5-Span Weights + checkpoint auto-detect
+    n_bn_e2e, n_tr_e2e, seq_e2e = 10, 8, 8
+    tr_base = int((pd.Timestamp("2025-10-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(
+        n_rows=12, n_bn=n_bn_e2e, n_train_bn=n_tr_e2e, seq_len=seq_e2e, base_day=tr_base, is_neg=False, seed=61
+    )
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(
+        n_rows=12, n_bn=n_bn_e2e, n_train_bn=n_tr_e2e, seq_len=seq_e2e, base_day=tr_base, is_neg=True, seed=62
+    )
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn_e2e, n_train_bn=n_tr_e2e, seq_len=seq_e2e, base_day=va_base, is_neg=False, seed=63
+    )
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(
+        n_rows=8, n_bn=n_bn_e2e, n_train_bn=n_tr_e2e, seq_len=seq_e2e, base_day=va_base, is_neg=True, seed=64
+    )
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    shared_meta = {
+        "universe": {"num_base_names": n_bn_e2e, "trained_base_names": n_tr_e2e, "base_names": [f"b{i}" for i in range(n_bn_e2e)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {"text_embedding": torch.randn(n_bn_e2e, 1024), "demand_features": torch.rand(n_bn_e2e, 12), "attr_ids": {k: torch.zeros(n_bn_e2e, dtype=torch.long) for k in attr_vocabs}},
+    }
+
+    def _csr_mh(n_rows: int, seed_v: int) -> dict:
+        r = np.random.default_rng(seed_v)
+        indptr = np.zeros((NUM_ITEM_FUTURE_HORIZONS, n_rows + 1), dtype=np.int64)
+        idx_lists = []
+        for h in range(NUM_ITEM_FUTURE_HORIZONS):
+            flat = []
+            for row in range(n_rows):
+                k = int(r.integers(0, 3))
+                if k > 0:
+                    flat.extend(sorted(r.choice(n_tr_e2e, size=k, replace=False).tolist()))
+                indptr[h, row + 1] = len(flat)
+            idx_lists.append(torch.tensor(flat, dtype=torch.int16))
+        return {
+            "cust_targets": torch.zeros((n_rows, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n_rows, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n_rows, NUM_ITEM_FUTURE_HORIZONS), dtype=torch.bool),
+            "item_csr_indptr": torch.from_numpy(indptr),
+            "item_csr_indices": idx_lists,
+        }
+
+    def _fake_span(meta):
+        n = len(meta["customer_ids"])
+        rp = np.arange(n + 1, dtype=np.int64)
+        bi = np.zeros(n, dtype=np.int16)
+        pr = np.tile(np.array([[10.0, 14.0, 4.0, 1.0]], dtype=np.float16), (n, 1))
+        return {
+            "cust_span": torch.rand(n, NUM_SPANS_5, NUM_CUST_SPAN_FEATURES),
+            "row_ptr_np": rp,
+            "bn_idx_np": bi,
+            "params_np": pr,
+        }
+
+    mh_data = {"pos_train": _csr_mh(12, 71), "neg_train": _csr_mh(12, 72), "pos_val": _csr_mh(8, 73), "neg_val": _csr_mh(8, 74)}
+    span_data = {"pos_train": _fake_span(tr_p), "pos_val": _fake_span(va_p), "neg_train": _fake_span(tr_n), "neg_val": _fake_span(va_n)}
+    cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_ffn_dim": 64,
+        "memory_layers": 1,
+        "seq_len": seq_e2e,
+        "mlp_widths": (64, 32),
+        "use_repeat_rich_44": True,
+        "num_candidate_features": 44,
+        "num_customer_features": 14,
+        "num_pairwise_bias_features": 44,
+        "cust_mlp_feature_indices": (),
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+        "num_cust_cycle_horizons": 0,
+        "esmm_order_gate": True,
+        "span_replenishment_enabled": True,
+    }
+    out_d = tmp_path / "esmm_span_decay"
+    summary = train_and_eval_negative_dates(
+        run_name="smoke_esmm_span_decay",
+        shared_meta=shared_meta,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data=mh_data,
+        span_replenishment_data=span_data,
+        bce_weight=0.42,
+        listwise_weight=0.52,
+        item_horizon_bce_weights=(0.34, 0.23, 0.18, 0.13),
+        item_horizon_listwise_weights=(0.42, 0.29, 0.22, 0.15),
+        esmm_order_bce_weight=0.35,
+        esmm_unseen_gate_bce_weight=0.18,
+        esmm_joint_bce_weight=0.21,
+        esmm_horizon_order_bce_weights=(0.29, 0.20, 0.15, 0.11),
+        esmm_horizon_unseen_gate_bce_weights=(0.14, 0.10, 0.08, 0.05),
+        esmm_horizon_joint_bce_weights=(0.17, 0.12, 0.09, 0.06),
+        model_cfg=cfg,
+        out_dir=out_d,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=4e-4,
+        weight_decay=0.01,
+        muon_weight_decay=0.1,
+        muon_heads_adamw=True,
+        dev=torch.device("cpu"),
+    )
+    assert summary["loss_config"]["span_replenishment_enabled"] is True
+    assert summary["loss_config"]["item_horizon_bce_weights"] == [0.34, 0.23, 0.18, 0.13]
+    assert summary["loss_config"]["esmm_horizon_order_bce_weights"] == [0.29, 0.20, 0.15, 0.11]
+    ckpt = torch.load(out_d / "best_calibrated.pt", map_location="cpu", weights_only=False)
+    st = ckpt["model_state_dict"]
+    assert "_span_one_hot_5d" in st
+    assert "_span_one_hot_5d" in strip_wave2b_training_aux(st)
+    assert not any(k.startswith("main_span_head.") for k in st)
+    assert any(k.startswith("main_span_films.") for k in st)
+    assert "main_span_out.weight" in st
+    assert "option_a_head.span_films.0.gamma" in st
+    assert "option_a_head.span_out.weight" in st
+    inferred = _infer_wave2_cfg_from_state(st, cfg)
+    assert inferred["span_replenishment_enabled"] is True
+    assert inferred["esmm_order_gate"] is True
+    assert inferred["num_customer_features"] == 14
+    assert inferred["use_repeat_rich_44"] is True
+    assert inferred["cust_mlp_feature_indices"] == ()
+    # Verify strict=True roundtrip reload from inferred config
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _make_wave2_model
+    reloaded = _make_wave2_model(shared_meta, inferred, training_aux=False, seed=42, dev=torch.device("cpu"))
+    reloaded.load_state_dict(strip_wave2b_training_aux(st), strict=True)
+
+
+def test_top32_clone_copurchase_prm_reranker_isolation_and_roundtrip(tmp_path: Path):
+    """Verify separate Top-32 2-step Clone->CoPurchase PRM arm: zero-init identity, cold-start safety,
+    bounded residuals, ESMM stop-grad isolation, Muon head routing, and E2E strict=True reload."""
+    from recommender.experiments.v2_full.multi_horizon import NUM_ITEM_FUTURE_HORIZONS
+    from recommender.experiments.v2_full.muon import MUON_HEAD_PREFIXES, partition_muon_parameters
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import (
+        _infer_wave2_cfg_from_state,
+        _make_wave2_model,
+        train_and_eval_negative_dates,
+    )
+    from recommender.experiments.v2_full.span_replenishment import (
+        NUM_CUST_SPAN_FEATURES,
+        NUM_SPANS_5,
+    )
+    from recommender.experiments.v2_full.wave2_utils import esmm_order_bce_loss
+    from recommender.experiments.v2_full.wave2b_models import (
+        TopKCloneCopurchaseReranker,
+        Wave2BE2ERanker,
+        strip_wave2b_training_aux,
+    )
+
+    # 1. Direct module test: zero-init identity, cold-start (0 seen & 1 seen) finite safety, bounded delta
+    torch.manual_seed(11)
+    prm = TopKCloneCopurchaseReranker(
+        d_model=16, d_hidden=12, d_prm=16, num_heads=4, k_top=6, max_delta=1.5, accept_partner_anchors=True
+    )
+    b_size, c_slate, n_spans = 3, 10, 5
+    v_exp = torch.randn(b_size, c_slate, 16)
+    h_s = torch.randn(b_size, c_slate, n_spans, 12)
+    z0 = torch.randn(b_size, c_slate, n_spans, requires_grad=True)
+    # Row 0: 6 valid items; Row 1: 1 valid item; Row 2: 0 valid items (cold-start)
+    pmask = torch.zeros(b_size, c_slate, dtype=torch.bool)
+    pmask[0, :6] = True
+    pmask[1, 0] = True
+    z_out_init, anchor_ctx = prm(v_exp=v_exp, hidden_s=h_s, z0=z0, pool_mask=pmask, return_anchor_ctx=True)
+    assert torch.isfinite(z_out_init).all()
+    assert torch.allclose(z_out_init, z0, atol=1e-6)  # exact zero-init identity
+    assert anchor_ctx is not None and not anchor_ctx["z"].requires_grad
+
+    # Perturb output readouts to verify bounded residual & non-zero gradients across both steps
+    with torch.no_grad():
+        prm.clone_ffn[-1].weight.fill_(0.5)
+        prm.cop_ffn[-1].weight.fill_(0.5)
+    z_out_act, _ = prm(v_exp=v_exp, hidden_s=h_s, z0=z0, pool_mask=pmask, partner_ctx=anchor_ctx)
+    assert torch.isfinite(z_out_act).all()
+    delta = (z_out_act - z0).detach()
+    assert float(delta.abs().max()) <= 3.0 + 1e-5  # <= 2 * max_delta
+    assert float(delta[2].abs().max()) == pytest.approx(0.0)  # 0 valid items -> 0 residual
+    loss = (z_out_act * pmask.unsqueeze(-1).float()).sum()
+    loss.backward()
+    assert prm.clone_ffn[-1].weight.grad is not None and float(prm.clone_ffn[-1].weight.grad.abs().max()) > 0.0
+    assert prm.cop_ffn[-1].weight.grad is not None and float(prm.cop_ffn[-1].weight.grad.abs().max()) > 0.0
+    assert prm.clone_beta_cos.grad is not None and torch.isfinite(prm.clone_beta_cos.grad).all()
+    assert prm.cop_gamma_z.grad is not None and torch.isfinite(prm.cop_gamma_z.grad).all()
+
+    # 2. Model integration: Muon head routing + ESMM negative-date stop-grad isolation
+    seq_len = 6
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes={"category": 5, "subcategory": 6, "business_line": 4, "tier": 3, "unit": 4, "country": 4},
+        num_cities=6,
+        num_regions=4,
+        num_industries=4,
+        num_demand_features=8,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        unseen_attn_aux_enabled=False,
+        text_dim=16,
+        d_model=16,
+        num_heads=4,
+        memory_ffn_dim=32,
+        memory_layers=1,
+        max_seq_len=seq_len,
+        mlp_widths=(32, 16),
+        aux_60d_enabled=False,
+        num_item_future_horizons=NUM_ITEM_FUTURE_HORIZONS,
+        cust_mlp_feature_indices=(),
+        esmm_order_gate=True,
+        span_replenishment_enabled=True,
+        top32_prm_reranker=True,
+        seed=42,
+    )
+    assert model.main_prm_reranker is not None and model.unseen_prm_reranker is not None
+    muon_2d, muon_qkv, _, _ = partition_muon_parameters(model, exclude_prefixes=MUON_HEAD_PREFIXES)
+    muon_ids = {id(p) for p in (*muon_2d, *muon_qkv)}
+    for n, p in model.named_parameters():
+        if n.startswith("main_prm_reranker.") or n.startswith("unseen_prm_reranker."):
+            assert id(p) not in muon_ids  # routed to AdamW under --muon-heads-adamw
+
+    # Negative-date ESMM loss must send EXACT 0.0 gradient to main_prm_reranker & unseen_prm_reranker
+    prod_inputs = {
+        "text_embedding": torch.randn(c_slate, 16),
+        "demand_features": torch.zeros(c_slate, 8),
+        "attr_ids": {
+            k: torch.ones(c_slate, dtype=torch.long)
+            for k in ("category", "subcategory", "business_line", "tier", "unit", "country")
+        },
+    }
+    cand_f = torch.rand(4, c_slate, 44)
+    cand_f[:3, :4, 0] = 1.0
+    cand_f[:3, 4:, 0] = 0.0
+    cand_f[3, :, 0] = 0.0  # cold-start row with 0 seen items!
+    out = model(
+        company_text_embedding=torch.randn(4, 16),
+        city_id=torch.ones(4, dtype=torch.long),
+        region_id=torch.ones(4, dtype=torch.long),
+        industry_id=torch.ones(4, dtype=torch.long),
+        customer_features=torch.rand(4, 14),
+        sequence=torch.rand(4, seq_len, 9),
+        attention_mask=torch.ones(4, seq_len, dtype=torch.long),
+        seq_product_ids=torch.ones(4, seq_len, dtype=torch.long),
+        seq_purchase_dates=torch.linspace(0.1, 0.5, seq_len).unsqueeze(0).expand(4, -1),
+        prediction_day=torch.full((4,), 400.0),
+        candidate_features=cand_f,
+        candidate_mask=torch.ones(4, c_slate, dtype=torch.bool),
+        cust_span_feats=torch.rand(4, NUM_SPANS_5, NUM_CUST_SPAN_FEATURES),
+        item_repl_params=torch.rand(4, c_slate, 4),
+        prod_inputs=prod_inputs,
+        return_aux=True,
+    )
+    neg_loss = (
+        esmm_order_bce_loss(out["esmm_order_logits"][:, 0], torch.zeros(4), torch.ones(4, dtype=torch.bool))
+        + torch.nn.functional.binary_cross_entropy_with_logits(out["output"].scores, torch.zeros(4, c_slate))
+        + torch.nn.functional.binary_cross_entropy_with_logits(out["unseen_logits"], torch.zeros(4, c_slate))
+    )
+    model.zero_grad(set_to_none=True)
+    neg_loss.backward()
+    for n, p in model.named_parameters():
+        if n.startswith("main_prm_reranker.") or n.startswith("unseen_prm_reranker."):
+            assert p.grad is None or float(p.grad.abs().max()) == 0.0
+
+    # 3. Full 1-epoch E2E smoke training + checkpoint auto-inference + strict=True reload
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+    n_bn, n_tr_bn, seq_e2e = 10, 8, 6
+    tr_base = int((pd.Timestamp("2025-09-01") - PURCHASE_DATE_ORIGIN).days)
+    va_base = int((pd.Timestamp("2026-03-01") - PURCHASE_DATE_ORIGIN).days)
+    tr_p, tr_p_c38, tr_p_e5 = _make_synthetic_split(n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_e2e, base_day=tr_base, is_neg=False, seed=81)
+    tr_n, tr_n_c38, tr_n_e5 = _make_synthetic_split(n_rows=12, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_e2e, base_day=tr_base, is_neg=True, seed=82)
+    va_p, va_p_c38, va_p_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_e2e, base_day=va_base, is_neg=False, seed=83)
+    va_n, va_n_c38, va_n_e5 = _make_synthetic_split(n_rows=8, n_bn=n_bn, n_train_bn=n_tr_bn, seq_len=seq_e2e, base_day=va_base, is_neg=True, seed=84)
+    for m in (tr_p, tr_n, va_p, va_n):
+        m["text_embedding"] = torch.randn(len(m["customer_ids"]), 1024)
+    attr_vocabs = {k: {"X": 1, "<NONE>": 0} for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    shared_meta = {
+        "universe": {"num_base_names": n_bn, "trained_base_names": n_tr_bn, "base_names": [f"b{i}" for i in range(n_bn)]},
+        "vocabs": {"city_vocab": {"c1": 1, "c2": 2, "c3": 3}, "region_vocab": {"r1": 1, "r2": 2, "r3": 3}, "industry_vocab": {"i1": 1, "i2": 2, "i3": 3}},
+        "enrichment": {"product_vocabs": attr_vocabs},
+        "prod_inputs": {
+            "text_embedding": torch.randn(n_bn, 1024),
+            "demand_features": torch.rand(n_bn, 12),
+            "attr_ids": {k: torch.zeros(n_bn, dtype=torch.long) for k in attr_vocabs},
+        },
+    }
+
+    def _dummy_mh(n: int):
+        indptr = torch.zeros((4, n + 1), dtype=torch.long)
+        idxs = []
+        for h in range(4):
+            lst = []
+            for r in range(n):
+                if (r + h) % 2 == 0:
+                    lst.append((r + h) % n_tr_bn)
+                indptr[h, r + 1] = len(lst)
+            idxs.append(torch.tensor(lst, dtype=torch.int16))
+        return {
+            "cust_targets": torch.randint(0, 2, (n, 8), dtype=torch.bool),
+            "cust_valid": torch.ones((n, 8), dtype=torch.bool),
+            "item_valid": torch.ones((n, 4), dtype=torch.bool),
+            "item_csr_indptr": indptr,
+            "item_csr_indices": idxs,
+        }
+
+    def _dummy_span(n: int):
+        return {
+            "cust_span": torch.rand(n, NUM_SPANS_5, NUM_CUST_SPAN_FEATURES),
+            "row_ptr_np": np.arange(n + 1, dtype=np.int64),
+            "bn_idx_np": np.zeros(n, dtype=np.int16),
+            "params_np": np.tile(np.array([[10.0, 14.0, 4.0, 1.0]], dtype=np.float16), (n, 1)),
+        }
+
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import DEFAULT_NEG_DATES_MODEL_CFG
+    cfg = {
+        **DEFAULT_NEG_DATES_MODEL_CFG,
+        "d_model": 32,
+        "num_heads": 4,
+        "memory_ffn_dim": 64,
+        "memory_layers": 1,
+        "seq_len": seq_e2e,
+        "mlp_widths": (64, 32),
+        "use_repeat_rich_44": True,
+        "num_candidate_features": 44,
+        "num_customer_features": 14,
+        "num_pairwise_bias_features": 44,
+        "cust_mlp_feature_indices": (),
+        "aux_60d_enabled": False,
+        "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS,
+        "num_cust_cycle_horizons": 0,
+        "esmm_order_gate": True,
+        "span_replenishment_enabled": True,
+        "top32_prm_reranker": True,
+    }
+    out_d = tmp_path / "esmm_top32prm"
+    summary = train_and_eval_negative_dates(
+        run_name="smoke_esmm_top32prm",
+        shared_meta=shared_meta,
+        tr_pos_meta=tr_p,
+        va_pos_meta=va_p,
+        neg_tr_meta=tr_n,
+        neg_va_meta=va_n,
+        tr_pos_cand38_mm=tr_p_c38,
+        va_pos_cand38_mm=va_p_c38,
+        tr_pos_extra5_mm=tr_p_e5,
+        va_pos_extra5_mm=va_p_e5,
+        neg_tr_cand38_mm=tr_n_c38,
+        neg_va_cand38_mm=va_n_c38,
+        neg_tr_extra5_mm=tr_n_e5,
+        neg_va_extra5_mm=va_n_e5,
+        multi_horizon_data={"pos_train": _dummy_mh(12), "neg_train": _dummy_mh(12), "pos_val": _dummy_mh(8), "neg_val": _dummy_mh(8)},
+        span_replenishment_data={"pos_train": _dummy_span(12), "neg_train": _dummy_span(12), "pos_val": _dummy_span(8), "neg_val": _dummy_span(8)},
+        model_cfg=cfg,
+        out_dir=out_d,
+        seed=42,
+        epochs=1,
+        batch_size=8,
+        optimizer_name="muon",
+        lr=1e-3,
+        muon_lr=4e-4,
+        weight_decay=0.01,
+        muon_weight_decay=0.1,
+        muon_heads_adamw=True,
+        dev=torch.device("cpu"),
+    )
+    assert summary["loss_config"]["top32_prm_reranker"] is True
+    st = torch.load(out_d / "best_calibrated.pt", map_location="cpu", weights_only=False)["model_state_dict"]
+    inferred = _infer_wave2_cfg_from_state(st, cfg)
+    assert inferred["top32_prm_reranker"] is True
+    assert inferred["span_replenishment_enabled"] is True
+    assert inferred["esmm_order_gate"] is True
+    reloaded_prm = _make_wave2_model(shared_meta, inferred, training_aux=False, seed=42, dev=torch.device("cpu"))
+    reloaded_prm.load_state_dict(strip_wave2b_training_aux(st), strict=True)
+
 
 
 def test_single_pass_multi_horizon_eval_matches_standalone_exactly():
@@ -3848,3 +4590,577 @@ def test_v2_full_all_internal_imports_resolve():
                 if alias.name != "*" and not hasattr(mod, alias.name):
                     bad.append((str(py_path), node.lineno, full, alias.name))
     assert bad == []
+
+
+def test_audit_wave2_fixes_and_optimization_exact_parity():
+    """Verify exact numerical parity and bug fixes from the hostile ESMM/Features/TPU/L4 audit."""
+    import json
+    from recommender.experiments.v2_full.multi_horizon import (
+        NUM_ITEM_FUTURE_HORIZONS,
+        compute_multi_horizon_item_losses,
+    )
+    from recommender.experiments.v2_full.muon import zeropower_via_newtonschulz5
+    from recommender.experiments.v2_full.span_replenishment import (
+        NUM_SPANS_5,
+        compute_item_span_feats_from_params_torch,
+        compute_live_span_replenishment_from_history,
+        compute_span_raw_expected_and_due_z_scalar,
+    )
+    from recommender.experiments.v2_full.wave2_utils import WeightedRankerLoss, esmm_order_bce_loss
+    from recommender.experiments.v2_full.wave2b_models import (
+        Wave2BE2ERanker,
+        _combine_esmm_logp_with_cond,
+        _run_span_mlp,
+    )
+
+    torch.manual_seed(123)
+    # 1. 6-edge erfc span expansion exact parity vs scalar reference
+    params = torch.zeros((2, 4, 4), dtype=torch.float32)
+    params[0, 0] = torch.tensor([12.0, 20.0, 6.0, 1.3])
+    params[0, 1] = torch.tensor([0.0, 5.0, 2.0, 0.8])
+    params[1, 2] = torch.tensor([45.0, 14.0, 4.0, 2.1])
+    active = torch.tensor([[True, True, False, False], [False, False, True, False]])
+    feats_t, raw_e_t = compute_item_span_feats_from_params_torch(params, active_mask=active, return_raw_expected=True)
+    for b in range(2):
+        for c in range(4):
+            if not active[b, c]:
+                assert torch.all(feats_t[b, c] == 0.0)
+                continue
+            d, mu, sig, ratio = [float(x) for x in params[b, c].tolist()]
+            ref_norm, ref_dz, ref_e, ref_s = compute_span_raw_expected_and_due_z_scalar(d, mu, sig, ratio=ratio)
+            np.testing.assert_allclose(raw_e_t[b, c].numpy(), ref_e, atol=1e-5, rtol=1e-4)
+            np.testing.assert_allclose(feats_t[b, c, :, 0].numpy(), ref_norm, atol=1e-5, rtol=1e-4)
+            np.testing.assert_allclose(feats_t[b, c, :, 1].numpy(), ref_dz, atol=1e-5, rtol=1e-4)
+            np.testing.assert_allclose(feats_t[b, c, :, 2].numpy(), np.full(NUM_SPANS_5, ref_s), atol=1e-5, rtol=1e-4)
+
+    # 2. Live span same-day order dedup & multi-pack volume summing
+    c_a, i_a = compute_live_span_replenishment_from_history(
+        query_day=40,
+        cust_order_days=[10, 10, 10, 30],
+        item_history={0: ([10, 10, 30], [5.0, 3.0, 4.0]), 1: ([10], [2.0])},
+        n_bn=2,
+        cust_prior=(20.0, 8.0),
+        prod_med_prior=np.array([20.0, 25.0], dtype=np.float32),
+        prod_std_prior=np.array([6.0, 7.0], dtype=np.float32),
+    )
+    c_b, i_b = compute_live_span_replenishment_from_history(
+        query_day=40,
+        cust_order_days=[10, 30],
+        item_history={0: ([10, 30], [8.0, 4.0]), 1: ([10], [2.0])},
+        n_bn=2,
+        cust_prior=(20.0, 8.0),
+        prod_med_prior=np.array([20.0, 25.0], dtype=np.float32),
+        prod_std_prior=np.array([6.0, 7.0], dtype=np.float32),
+    )
+    np.testing.assert_allclose(c_a.numpy(), c_b.numpy(), atol=1e-6)
+    np.testing.assert_allclose(i_a.numpy(), i_b.numpy(), atol=1e-6)
+
+    # 3. Batched 3D Muon NS exact parity vs 2D NS
+    mats = torch.randn((4, 32, 48), dtype=torch.float32)
+    out_3d = zeropower_via_newtonschulz5(mats, steps=5)
+    out_2d = torch.stack([zeropower_via_newtonschulz5(mats[i], steps=5) for i in range(4)], dim=0)
+    assert torch.allclose(out_3d, out_2d, atol=1e-5, rtol=1e-4)
+
+    # 4. Pure-Q SDPA + right-associated bilinear bias + factored _run_span_mlp exact parity
+    vocab = {k: 3 for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    mdl = Wave2BE2ERanker(
+        product_attr_vocab_sizes=vocab,
+        num_cities=4,
+        num_regions=4,
+        num_industries=4,
+        num_demand_features=12,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        d_model=32,
+        num_heads=4,
+        memory_ffn_dim=64,
+        memory_layers=1,
+        max_seq_len=8,
+        mlp_widths=(64, 32),
+        aux_60d_enabled=False,
+        num_item_future_horizons=NUM_ITEM_FUTURE_HORIZONS,
+        esmm_order_gate=True,
+        span_replenishment_enabled=True,
+        top32_prm_reranker=True,
+        seed=42,
+    ).eval()
+    with torch.no_grad():
+        mdl.statistics_attention_weights.normal_(0.0, 0.2)
+    b_s, c_s, m_s = 3, 10, 9
+    v_bn = torch.randn(c_s, 32)
+    v_exp = v_bn.unsqueeze(0).expand(b_s, -1, -1)
+    cand_f = torch.randn(b_s, c_s, 44)
+    mem = torch.randn(b_s, m_s, 32)
+    k_mask = torch.zeros(b_s, m_s, dtype=torch.bool)
+    k_mask[:, -2:] = True
+    ks = torch.randn(b_s, m_s, mdl.statistics_attention_weights.size(2))
+    # Compare fast SDPA + right-associated bias (return_diagnostics=False, v_shared=v_bn) vs MHA (return_diagnostics=True)
+    _, h_fast, _ = mdl._attend_candidates(v_exp, cand_f, mem, k_mask, ks, False, v_shared=v_bn)
+    _, h_ref, _ = mdl._attend_candidates(v_exp, cand_f, mem, k_mask, ks, True, v_shared=None)
+    assert torch.allclose(h_fast, h_ref, atol=1e-5, rtol=1e-4)
+
+    # Factored _run_span_mlp parity vs dense torch.cat(..., span_eye)
+    static_m = torch.randn(b_s, c_s, mdl.mlp_blocks[0][0].in_features - (3 + NUM_SPANS_5))
+    item_sp3 = torch.randn(b_s, c_s, NUM_SPANS_5, 3)
+    eye_dense = torch.eye(NUM_SPANS_5).view(1, 1, NUM_SPANS_5, NUM_SPANS_5).expand(b_s, c_s, -1, -1)
+    h_fact = _run_span_mlp(mdl.mlp_blocks, static_m, item_span_in=item_sp3, num_spans=NUM_SPANS_5, include_span_eye=True)
+    h_dense = _run_span_mlp(mdl.mlp_blocks, static_m, torch.cat([item_sp3, eye_dense], dim=-1))
+    assert torch.allclose(h_fact, h_dense, atol=1e-5, rtol=1e-4)
+
+    # 5. Missing span tensors raises ValueError when span_replenishment_enabled=True
+    with pytest.raises(ValueError, match="item_repl_params"):
+        mdl(
+            company_text_embedding=torch.randn(b_s, 1024),
+            city_id=torch.ones(b_s, dtype=torch.long),
+            region_id=torch.ones(b_s, dtype=torch.long),
+            industry_id=torch.ones(b_s, dtype=torch.long),
+            customer_features=torch.randn(b_s, 14),
+            sequence=torch.zeros(b_s, 8, 9),
+            attention_mask=torch.ones(b_s, 8, dtype=torch.long),
+            seq_product_ids=torch.ones(b_s, 8, dtype=torch.long),
+            seq_purchase_dates=torch.zeros(b_s, 8),
+            prediction_day=torch.full((b_s,), 100.0),
+            candidate_features=cand_f,
+            precomputed_v_bn=v_bn,
+        )
+
+    # 6. M3: _combine_esmm_logp_with_cond stays float32 even on bf16 cond_logit
+    j_bf16 = _combine_esmm_logp_with_cond(torch.tensor([-0.5]), torch.tensor([-2.0], dtype=torch.bfloat16))
+    assert j_bf16.dtype == torch.float32
+
+    # 7. esmm_order_bce_loss sanitizes NaN/inf on invalid slots
+    bad_lg = torch.tensor([0.5, float("nan"), float("-inf")], requires_grad=True)
+    loss_gate = esmm_order_bce_loss(bad_lg, torch.tensor([1.0, 0.0, 1.0]), torch.tensor([True, False, False]))
+    assert torch.isfinite(loss_gate)
+    loss_gate.backward()
+    assert torch.isfinite(bad_lg.grad).all()
+    assert bad_lg.grad[1].item() == 0.0 and bad_lg.grad[2].item() == 0.0
+
+    # 8. C1, C2 & H2 in compute_multi_horizon_item_losses:
+    #    Row 0: first_observed, all targets 0 -> C2: must produce ZERO grad on L_joint_main
+    #    Row 1: returning, has_seen=False (all items unseen), buys item 0 -> H2: ZERO grad on L_gate_unseen; C1: ZERO grad on L_joint_main
+    lg_jm = torch.zeros((2, 4, 4), requires_grad=True)
+    lg_un_gate = torch.zeros((2, 4), requires_grad=True)
+    allowed_b = torch.ones((2, 4), dtype=torch.bool)
+    unseen_b = torch.ones((2, 4), dtype=torch.bool)  # zero seen items on both rows
+    first_obs = torch.tensor([True, False])
+    item_t = torch.zeros((2, 4, 4), dtype=torch.bool)
+    item_t[1, 0, 0] = True
+    item_v = torch.ones((2, 4), dtype=torch.bool)
+    j_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=1.0, listwise_weight=0.0)
+    l_mh = compute_multi_horizon_item_losses(
+        main_horizon_logits=lg_jm,
+        unseen_horizon_logits=None,
+        item_targets=item_t,
+        item_valid=item_v,
+        allowed_bn=allowed_b,
+        unseen_bn=unseen_b,
+        first_observed=first_obs,
+        horizon_loss_fn=j_fn,
+        separated_main_targets=True,
+        esmm_order_future_logits=torch.zeros((2, 4)),
+        esmm_any_unseen_future_logits=lg_un_gate,
+        esmm_cond_main_horizon_logits=None,
+        esmm_cond_unseen_horizon_logits=None,
+        esmm_horizon_joint_loss_fn=j_fn,
+        esmm_horizon_order_bce_weight=0.0,
+        esmm_horizon_unseen_gate_bce_weight=1.0,
+    )
+    l_mh.backward()
+    assert lg_jm.grad is None or float(lg_jm.grad.abs().max()) == 0.0
+    assert lg_un_gate.grad is None or float(lg_un_gate.grad.abs().max()) == 0.0
+
+    # 9. Colab notebook config guards
+    nb = json.loads(Path("notebooks/colab_v2_full_negative_dates.ipynb").read_text(encoding="utf-8"))
+    nb_src = "\n".join("".join(c["source"]) for c in nb["cells"] if c.get("cell_type") == "code")
+    assert "TORCHINDUCTOR_FX_GRAPH_CACHE" in nb_src
+    assert "XLA_PERSISTENT_CACHE_PATH" in nb_src
+    assert '"--eval-batch-size", "512"' in nb_src
+    assert "RUN_TIER1_EXTRA_NON_ESMM = False" in nb_src
+    assert '"--esmm-joint-bce-weight", "0.0"' in nb_src
+    assert '"--esmm-joint-bce-weight", "0.35"' not in nb_src
+
+
+def test_bucket_a_pure_bug_sampling_and_eval_fixes():
+    """Verify all Bucket A pure-bug, uniform-calendar sampling, IPW, bias-init, and ESMM gate-eval fixes."""
+    import json
+    import math
+    from pathlib import Path
+    import pandas as pd
+
+    from recommender.experiments.v2_full.confident_metrics import (
+        apply_esmm_bayes_shift_logits,
+        evaluate_esmm_order_gate,
+        fit_oof_esmm_gate_calibration,
+    )
+    from recommender.experiments.v2_full.multi_horizon import compute_multi_horizon_item_losses
+    from recommender.experiments.v2_full.negative_dates import (
+        _negative_cache_identity,
+        sample_uniform_calendar_negative_dates,
+    )
+    from recommender.experiments.v2_full.run_v2_full_neg_dates import _apply_output_bias_init
+    from recommender.experiments.v2_full.run_v2_full_wave2 import (
+        WeightedRankerLoss,
+        compute_wave2_weighted_separated_losses,
+    )
+    from recommender.experiments.v2_full.wave2b_models import (
+        TopKCloneCopurchaseReranker,
+        Wave2BE2ERanker,
+        combine_esmm_logits,
+    )
+
+    # 1. Uniform-calendar negative sampling: zero buy-day overlap, zero next_buf peeking, exact q_- & Bayes shift, distinct cache id
+    days = pd.date_range("2025-01-01", periods=10, freq="D")
+    # Customer A buys on day 0 and day 5 -> days 1,2,3,4,6,7,8,9 are ALL valid returning non-buy days (incl. day 4 = 1d before buy!)
+    # Customer B buys on day 0 and day 9 -> days 1..8 are valid returning non-buy days
+    # Customer C buys every day -> establishes all 10 trading days (and pool eligibility from day 1 onwards)
+    rows_synth = [
+        {"customer_id": "A", "purchase_date": days[0], "product_id": "s1"},
+        {"customer_id": "A", "purchase_date": days[5], "product_id": "s1"},
+        {"customer_id": "B", "purchase_date": days[0], "product_id": "s1"},
+        {"customer_id": "B", "purchase_date": days[9], "product_id": "s1"},
+    ] + [{"customer_id": "C", "purchase_date": d, "product_id": "s1"} for d in days]
+    df_all = pd.DataFrame(rows_synth)
+    prod_ids = ["s1"]
+    uni_synth = {
+        "num_base_names": 1,
+        "bn_to_idx": {"bn1": 0},
+        "all_pid_to_bn": {"s1": "bn1"},
+        "pid_idx_to_bn_idx": np.array([0], dtype=np.int64),
+    }
+
+    class _MiniPool:
+        def eligible_on(self, _ts):
+            return {"s1"}
+
+    pos_cases_synth = {
+        "train": [None] * 16,  # request 16 negatives at ratio=1.0 (all 16 returning non-buy pairs for A + B)
+        "val": [],
+    }
+    tc = days[-1] + pd.Timedelta(days=1)
+    ts_end = tc + pd.Timedelta(days=5)
+    sampled_all_dict, stats_all_dict = sample_uniform_calendar_negative_dates(
+        df_all,
+        prod_ids,
+        uni_synth,
+        _MiniPool(),
+        positive_cases=pos_cases_synth,
+        train_cutoff=tc,
+        test_start=ts_end,
+        neg_to_pos_ratio=1.0,
+        min_pool_size=1,
+        seed=42,
+    )
+    sampled_all = sampled_all_dict["train"]
+    stats_all = stats_all_dict["train"]
+    assert len(sampled_all) == 16
+    # Day 4 (1 day before A's buy on day 5) MUST be sampled when all 16 pairs are requested (zero next_buf peeking!)
+    assert days[4] in {b.date for b in sampled_all if b.customer == "A"}
+    assert stats_all["sampling_mode"] == "uniform_calendar"
+    assert stats_all["population_neg_pairs"] == 16
+    assert stats_all["neg_keep_rate"] == pytest.approx(1.0)
+    assert stats_all["bayes_logit_shift_1d"] == pytest.approx(0.0)
+
+    # Subsample 4 out of 16 -> exact q_- = 0.25, shift = log(0.25) < 0
+    sampled_sub_dict, stats_sub_dict = sample_uniform_calendar_negative_dates(
+        df_all,
+        prod_ids,
+        uni_synth,
+        _MiniPool(),
+        positive_cases={"train": [None] * 4, "val": []},
+        train_cutoff=tc,
+        test_start=ts_end,
+        neg_to_pos_ratio=1.0,
+        min_pool_size=1,
+        seed=42,
+    )
+    sampled_sub = sampled_sub_dict["train"]
+    stats_sub = stats_sub_dict["train"]
+    assert len(sampled_sub) == 4
+    assert stats_sub["neg_keep_rate"] == pytest.approx(0.25)
+    assert stats_sub["bayes_logit_shift_1d"] == pytest.approx(math.log(0.25))
+    # Zero overlap with any positive purchase date
+    buy_pairs = {(r.customer_id, pd.Timestamp(r.purchase_date).normalize()) for r in df_all.itertuples()}
+    assert not ({(b.customer, b.date) for b in sampled_sub} & buy_pairs)
+
+    id_kw = dict(
+        shared_meta={"universe": {"num_base_names": 2, "base_names": ["a", "b"]}},
+        tr_meta={"customer_ids": ["A", "B"]},
+        va_meta={"customer_ids": ["A"]},
+        commercial_sha256="sha_dummy",
+        neg_to_pos_ratio=1.0,
+        pre_due_negative_fraction=0.5,
+        min_days_after_prev_purchase=1,
+        min_days_before_next_purchase=3,
+        min_gap_fraction_before_next=0.2,
+        max_gap_fraction_after_prev=0.8,
+        max_buffer_days=14,
+        min_pool_size=1,
+        seed=42,
+        train_cutoff=tc,
+        test_start=ts_end,
+    )
+    id_strat = _negative_cache_identity(**id_kw, sampling_mode="stratified")
+    id_strat_default = _negative_cache_identity(**id_kw)
+    id_unif = _negative_cache_identity(**id_kw, sampling_mode="uniform_calendar")
+    assert id_strat == id_strat_default
+    assert id_unif != id_strat
+
+    # 2. Main seen-only mask in ESMM (1d + future horizons): unseen slots receive EXACT 0.0 gradient
+    B, C = 3, 6
+    main_lg_1d = torch.randn(B, C, requires_grad=True)
+    unseen_lg_1d = torch.randn(B, C, requires_grad=True)
+    allowed = torch.ones(B, C, dtype=torch.bool)
+    unseen = torch.zeros(B, C, dtype=torch.bool)
+    unseen[:, 3:] = True  # cols 0..2 seen, cols 3..5 unseen
+    target = torch.zeros(B, C, dtype=torch.bool)
+    target[:, 0] = True
+    target[0, 4] = True
+    fo = torch.zeros(B, dtype=torch.bool)
+    loss_fn = WeightedRankerLoss(pos_weight=1.0, bce_weight=0.7, listwise_weight=1.0, listwise_mode="rcr")
+    ld = compute_wave2_weighted_separated_losses(
+        main_logits=main_lg_1d,
+        main_aux_60d_logits=None,
+        gen_unseen_logits=unseen_lg_1d,
+        gen_unseen_aux_60d_logits=None,
+        allowed_bn=allowed,
+        unseen_bn=unseen,
+        target_bn=target,
+        aux_60d_bn=torch.zeros_like(target),
+        full_window=torch.zeros(B, dtype=torch.bool),
+        first_observed=fo,
+        main_loss_fn=loss_fn,
+        main_aux_loss_fn=loss_fn,
+        unseen_next_loss_fn=loss_fn,
+        unseen_60d_loss_fn=loss_fn,
+        separated_main_targets=True,
+        static_shapes=True,
+        main_seen_only_mask=True,
+    )
+    ld["loss"].backward()
+    assert float(main_lg_1d.grad[:, 3:].abs().max()) == 0.0
+    assert float(main_lg_1d.grad[:, :3].abs().max()) > 0.0
+
+    # Same for future horizons + bounded Horvitz-Thompson IPW on esmm_horizon_gate_sample_weight
+    cond_mh_m = torch.randn(2, C, 4, requires_grad=True)
+    cond_mh_u = torch.randn(2, C, 4, requires_grad=True)
+    ord_fut = torch.zeros(2, 4, requires_grad=True)
+    ug_fut = torch.zeros(2, 4, requires_grad=True)
+    mh_tgt = torch.zeros(2, 4, C, dtype=torch.bool)
+    mh_tgt[:, :, 0] = True
+    mh_tgt[:, :, 4] = True
+    mh_val = torch.ones(2, 4, dtype=torch.bool)
+    q_minus = 0.2
+    ipw_w = torch.tensor([q_minus, 1.0], dtype=torch.float32)  # row 0 = Y_0=1, row 1 = Y_0=0
+    l_mh = compute_multi_horizon_item_losses(
+        main_horizon_logits=None,
+        unseen_horizon_logits=None,
+        item_targets=mh_tgt,
+        item_valid=mh_val,
+        allowed_bn=allowed[:2],
+        unseen_bn=unseen[:2],
+        first_observed=fo[:2],
+        horizon_loss_fn=loss_fn,
+        unseen_horizon_loss_fn=loss_fn,
+        separated_main_targets=True,
+        esmm_order_future_logits=ord_fut,
+        esmm_any_unseen_future_logits=ug_fut,
+        esmm_cond_main_horizon_logits=cond_mh_m,
+        esmm_cond_unseen_horizon_logits=cond_mh_u,
+        esmm_horizon_order_bce_weight=1.0,
+        esmm_horizon_unseen_gate_bce_weight=1.0,
+        esmm_horizon_gate_sample_weight=ipw_w,
+    )
+    l_mh.backward()
+    assert float(cond_mh_m.grad[:, 3:, :].abs().max()) == 0.0
+    assert float(cond_mh_m.grad[:, :3, :].abs().max()) > 0.0
+    # Row 0 gate grad magnitude must be exactly q_minus * Row 1 gate grad magnitude (identical targets & logits!)
+    ratio_ord = float((ord_fut.grad[0] / ord_fut.grad[1]).mean())
+    ratio_ug = float((ug_fut.grad[0] / ug_fut.grad[1]).mean())
+    assert ratio_ord == pytest.approx(q_minus, rel=1e-5)
+    assert ratio_ug == pytest.approx(q_minus, rel=1e-5)
+
+    # 3. Output bias init: ESMM Main = -1.8, Option A = -6.0; non-ESMM Main = -6.0
+    vocab = {k: 3 for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")}
+    common_m_kw = dict(
+        product_attr_vocab_sizes=vocab,
+        num_cities=3,
+        num_regions=3,
+        num_industries=3,
+        num_demand_features=12,
+        d_model=16,
+        num_heads=2,
+        memory_layers=1,
+        memory_ffn_dim=32,
+        mlp_widths=(16,),
+        max_seq_len=4,
+        num_candidate_features=44,
+        num_customer_features=14,
+        num_pairwise_bias_features=44,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        unseen_dropout_cold_prob=0.0,
+        aux_60d_enabled=False,
+        num_item_future_horizons=4,
+        span_replenishment_enabled=True,
+    )
+    m_esmm = Wave2BE2ERanker(**common_m_kw, esmm_order_gate=True)
+    _apply_output_bias_init(m_esmm, -6.0)
+    assert m_esmm.main_span_out is not None and float(m_esmm.main_span_out.bias[0].item()) == pytest.approx(-1.8)
+    assert m_esmm.option_a_head.span_out is not None and float(m_esmm.option_a_head.span_out.bias[0].item()) == pytest.approx(-6.0)
+    assert m_esmm.option_a_head.factored_block0_span_film is True
+
+    m_std = Wave2BE2ERanker(**common_m_kw, esmm_order_gate=False)
+    _apply_output_bias_init(m_std, -6.0)
+    assert m_std.main_span_out is not None and float(m_std.main_span_out.bias[0].item()) == pytest.approx(-6.0)
+
+    # 4. TopKCloneCopurchaseReranker: true none-sink guarantee + bounded Step 2 sigmoid anchor scaling
+    prm = TopKCloneCopurchaseReranker(
+        d_model=16, d_hidden=16, d_prm=16, num_heads=2, k_top=4, accept_partner_anchors=True
+    ).eval()
+    with torch.no_grad():
+        prm.clone_ffn[-1].weight.fill_(0.5)
+        prm.clone_ffn[-1].bias.fill_(0.5)
+        prm.cop_ffn[-1].weight.fill_(0.5)
+        prm.cop_ffn[-1].bias.fill_(0.5)
+        prm.clone_none_bias.fill_(100.0)
+        prm.cop_none_bias.fill_(100.0)
+    z0 = torch.randn(2, 6, 5)
+    v_exp_prm = torch.randn(2, 6, 16)
+    h_s_prm = torch.randn(2, 6, 5, 16)
+    mask_c = torch.ones(2, 6, dtype=torch.bool)
+    partner_ctx = {
+        "v": torch.randn(10, 2, 16),
+        "h": torch.randn(10, 2, 16),
+        "z": torch.full((10, 2), 50.0),
+        "valid": torch.ones(10, 2, dtype=torch.bool),
+    }
+    z_out, _ = prm(v_exp=v_exp_prm, hidden_s=h_s_prm, z0=z0, pool_mask=mask_c, partner_ctx=partner_ctx)
+    assert float((z_out.detach() - z0).abs().max()) < 1e-6
+
+    # 5. first_observed (~has_seen) 1d unseen_logits bypass untrained ord_1d
+    m_esmm.eval()
+    cand_fo = torch.zeros(2, 6, 44)
+    cand_fo[0, :, 0] = 0.0  # row 0: cold-start first_observed (~has_seen)
+    cand_fo[1, :3, 0] = 1.0  # row 1: returning (has_seen)
+    v_bn_6 = torch.randn(6, 16)
+    span_c = torch.zeros(2, 5, 4)
+    span_i = torch.zeros(2, 6, 4)
+    fwd_kw = dict(
+        company_text_embedding=torch.zeros(2, 1024),
+        city_id=torch.ones(2, dtype=torch.long),
+        region_id=torch.ones(2, dtype=torch.long),
+        industry_id=torch.ones(2, dtype=torch.long),
+        customer_features=torch.zeros(2, 14),
+        sequence=torch.zeros(2, 4, 9),
+        attention_mask=torch.ones(2, 4, dtype=torch.long),
+        seq_product_ids=torch.ones(2, 4, dtype=torch.long),
+        seq_purchase_dates=torch.zeros(2, 4),
+        prediction_day=torch.full((2,), 50.0),
+        candidate_features=cand_fo,
+        candidate_mask=torch.ones(2, 6, dtype=torch.bool),
+        precomputed_v_bn=v_bn_6,
+        cust_span_feats=span_c,
+        item_repl_params=span_i,
+        return_aux=False,
+    )
+    with torch.no_grad():
+        m_esmm.esmm_order_gate_head.span_out.bias.fill_(5.0)
+        r_hi = m_esmm(**fwd_kw)
+        m_esmm.esmm_order_gate_head.span_out.bias.fill_(-5.0)
+        r_lo = m_esmm(**fwd_kw)
+    # Row 0 (first_observed) 1d unseen_logits must be IDENTICAL regardless of ord_1d; Row 1 (returning) must change!
+    assert torch.allclose(r_hi["unseen_logits"][0], r_lo["unseen_logits"][0], atol=1e-6)
+    assert float((r_hi["unseen_logits"][1] - r_lo["unseen_logits"][1]).abs().max()) > 1.0
+    # Even with return_aux=False, ESMM conditional logits are returned for gate-only calibration
+    assert r_hi["esmm_cond_main_logits"] is not None and r_hi["esmm_cond_unseen_logits"] is not None
+
+    # 6. Direct ESMM gate evaluation, analytic Bayes shift, and OOF gate-only calibration
+    n_d = 40
+    is_neg = torch.tensor([False] * 20 + [True] * 20, dtype=torch.bool)
+    ord_lg = torch.tensor([2.5] * 20 + [-2.5] * 20, dtype=torch.float32)
+    ug_lg = torch.zeros(n_d, dtype=torch.float32)
+    cm_lg = torch.randn(n_d, 6)
+    cu_lg = torch.randn(n_d, 6)
+    alw_d = torch.ones(n_d, 6, dtype=torch.bool)
+    uns_d = torch.zeros(n_d, 6, dtype=torch.bool)
+    uns_d[:, 3:] = True
+    uns_d[0, :] = True  # row 0 is cold-start first_observed (~has_seen)
+    tgt_d = torch.zeros(n_d, 6, dtype=torch.bool)
+    tgt_d[:20, 0] = True
+    tgt_d[:5, 4] = True
+    cids = [f"c{i % 10}" for i in range(n_d)]
+
+    gm = evaluate_esmm_order_gate(ord_lg, is_neg, has_seen=(alw_d & ~uns_d).any(dim=-1), bayes_logit_shift_1d=math.log(0.1))
+    assert gm["date_roc_auc"] == pytest.approx(1.0)
+    assert gm["n_excluded_first_observed"] == 1
+    assert gm["bayes_shifted"]["mean_prob_all"] < gm["mean_prob_all"]
+
+    cal_lg, cal_meta = fit_oof_esmm_gate_calibration(
+        ord_lg,
+        ug_lg,
+        cm_lg,
+        cu_lg,
+        allowed_bn=alw_d,
+        unseen_bn=uns_d,
+        target_bn=tgt_d,
+        is_negative_date=is_neg,
+        customer_ids=cids,
+        n_folds=2,
+    )
+    assert cal_meta["calibration_mode"] == "esmm_gate_oof"
+    # Cold-start row 0 keeps exact untouched cond_unseen_logits
+    assert torch.allclose(cal_lg[0], cu_lg[0], atol=1e-6)
+    # Returning row 1: within-seen item probability ratio P(0)/P(1) MUST equal exact sigmoid(cm[1,0])/sigmoid(cm[1,1])!
+    p_cal_seen = torch.sigmoid(cal_lg[1, :3])
+    p_cond_seen = torch.sigmoid(cm_lg[1, :3])
+    assert float(p_cal_seen[0] / p_cal_seen[1]) == pytest.approx(float(p_cond_seen[0] / p_cond_seen[1]), rel=1e-5)
+
+    # Analytic Bayes shift helper matches exact combine_esmm_logits
+    shift_v = math.log(0.05)
+    bs_lg = apply_esmm_bayes_shift_logits(
+        ord_lg, ug_lg, cm_lg, cu_lg, allowed_bn=alw_d, unseen_bn=uns_d, bayes_logit_shift_1d=shift_v
+    )
+    exp_seen_r1 = combine_esmm_logits(ord_lg[1:2, None] + shift_v, cm_lg[1:2, :3])
+    assert torch.allclose(bs_lg[1:2, :3], exp_seen_r1, atol=1e-6)
+    assert torch.allclose(bs_lg[0], cu_lg[0], atol=1e-6)
+
+    # 7. Notebook guard: all 3 ESMM arms pass --uniform-calendar-neg while Tier 1 keeps stratified cache
+    nb = json.loads(Path("notebooks/colab_v2_full_negative_dates.ipynb").read_text(encoding="utf-8"))
+    t_cell = next("".join(c["source"]) for c in nb["cells"] if c.get("cell_type") == "code" and "RUN_TIER2_ESMM" in "".join(c["source"]))
+    assert t_cell.count('"--uniform-calendar-neg"') == 3
+    tier1_block = t_cell.split("if RUN_TIER2_ESMM:")[0]
+    assert "--uniform-calendar-neg" not in tier1_block
+
+    # 8. Canonical liters/kg volume normalization: 1x208L barrel (208.0) vs 10x1L bottle (10.0), non-mutating
+    from recommender.experiments.v2_full.replenishment_timing import (
+        VOLUME_UNITS_VERSION,
+        convert_purchases_to_canonical_volume,
+    )
+
+    cat_vol = pd.DataFrame(
+        [
+            {"product_id": "p_drum", "product_name": "Oil 5W-30 208L"},
+            {"product_id": "p_bottle", "product_name": "Oil 5W-30 1L"},
+        ]
+    )
+    uni_vol = {
+        "bn_to_idx": {"oil": 0},
+        "all_pid_to_bn": {"p_drum": "oil", "p_bottle": "oil"},
+    }
+    raw_df = pd.DataFrame(
+        [
+            {"customer_id": "C1", "product_id": "p_drum", "quantity": 1.0},
+            {"customer_id": "C1", "product_id": "p_bottle", "quantity": 10.0},
+        ]
+    )
+    canon_df = convert_purchases_to_canonical_volume(raw_df, cat_vol, uni_vol)
+    assert VOLUME_UNITS_VERSION == "canonical_liters_kg_v1"
+    assert list(canon_df["quantity"]) == pytest.approx([208.0, 10.0])
+    # Raw input DataFrame must remain untouched
+    assert list(raw_df["quantity"]) == pytest.approx([1.0, 10.0])
+

@@ -406,6 +406,7 @@ def compute_wave2_weighted_separated_losses(
     is_negative_date: Optional[torch.Tensor] = None,
     include_all_negative_in_unseen: bool = False,
     unseen_zero_target_bce_mask: bool = False,
+    main_seen_only_mask: bool = False,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Compute per-basket weighted Main + Option A losses (conflict-free separated when enabled).
 
@@ -474,7 +475,11 @@ def compute_wave2_weighted_separated_losses(
         zeros_w = torch.zeros_like(base_w)
 
         if separated_main_targets:
-            main_mask = allowed & (~(target & unseen)) & main_active[:, None]
+            main_mask = (
+                allowed & (~unseen) & main_active[:, None]
+                if main_seen_only_mask
+                else allowed & (~(target & unseen)) & main_active[:, None]
+            )
             y_main = (target & (~unseen)).float() * main_mask.float()
             w_main = torch.where(main_active, base_w, zeros_w)
             l_main = main_loss_fn(
@@ -583,7 +588,7 @@ def compute_wave2_weighted_separated_losses(
             a_ret = allowed[main_active]
             u_ret = unseen[main_active]
             t_ret = target[main_active]
-            main_mask = a_ret & (~(t_ret & u_ret))
+            main_mask = (a_ret & (~u_ret)) if main_seen_only_mask else (a_ret & (~(t_ret & u_ret)))
             y_main = (t_ret & (~u_ret)).float() * main_mask.float()
             main_lg = main_logits[main_active].float().masked_fill(~main_mask, -torch.inf)
             w_ret = sample_weight[main_active] if sample_weight is not None else None

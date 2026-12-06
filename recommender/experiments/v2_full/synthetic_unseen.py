@@ -665,8 +665,11 @@ def compute_synthetic_returning_features(
         }
 
     # Instantiate engine strictly on < train_cutoff (reuses exact taxonomy, relationship tables & 90d manager shares)
+    from .replenishment_timing import convert_purchases_to_canonical_volume
+
+    canon_purchases = convert_purchases_to_canonical_volume(purchases, catalogue, universe)
     engine = NativeBaseNameFeatureEngine(
-        purchases,
+        canon_purchases,
         commercial_events,
         catalogue,
         companies,

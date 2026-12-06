@@ -37,7 +37,7 @@ import torch
 from recommender.experiments.roadmap_v2.stage5_base_entity import evaluate_base_name_predictions
 
 from .train_v2_full_baseline import rank_eligible_formulations
-from .wave2b_models import _customer_fold_assignment
+from .wave2b_models import _customer_fold_assignment, combine_esmm_logits, combine_esmm_unseen_logits
 
 
 DEFAULT_CONFIDENCE_THRESHOLDS: Tuple[float, ...] = (0.5, 0.7, 0.8, 0.9)
@@ -972,3 +972,271 @@ def evaluate_combined_pos_neg_predictions(
         "positive_date_ranking": ranking_metrics,
         "confident_prediction_metrics": confident_metrics,
     }
+
+
+def _to_numpy_1d(x: Union[torch.Tensor, np.ndarray], dtype: Any) -> np.ndarray:
+    if isinstance(x, torch.Tensor):
+        arr = x.detach().cpu().float().numpy() if x.dtype == torch.bfloat16 else x.detach().cpu().numpy()
+    else:
+        arr = np.asarray(x)
+    arr = np.asarray(arr, dtype=dtype).reshape(-1)
+    return arr
+
+
+def _summarize_binary_gate_logits(
+    z: np.ndarray,
+    y_pos: np.ndarray,
+    *,
+    thresholds: Sequence[float] = DEFAULT_CONFIDENCE_THRESHOLDS,
+    n_ece_bins: int = 15,
+) -> Dict[str, Any]:
+    """Compute exact proper scoring rules, calibration, ROC/PR-AUC, and FAR directly on 1D gate logits."""
+    n = int(len(z))
+    y64 = y_pos.astype(np.float64)
+    n_pos = int(y_pos.sum())
+    n_neg = n - n_pos
+    if n == 0:
+        return {
+            "n_dates": 0,
+            "n_pos_dates": 0,
+            "n_neg_dates": 0,
+            "actual_pos_rate": 0.0,
+            "date_roc_auc": None,
+            "date_pr_auc": None,
+            "date_bce": 0.0,
+            "date_brier": 0.0,
+            "mean_prob_all": 0.0,
+            "mean_prob_pos_dates": 0.0,
+            "mean_prob_neg_dates": 0.0,
+            "ece_15": 0.0,
+            "overconfidence_error_15": 0.0,
+        }
+    p = _stable_sigmoid(z)
+    bce = _stable_bce_from_logits(z, y64)
+    brier = (p - y64) ** 2
+    roc_auc, pr_auc = _safe_auc(y_pos.astype(np.uint8), z)
+
+    bin_idx = np.minimum((p * int(n_ece_bins)).astype(np.int64), int(n_ece_bins) - 1)
+    bin_cnt = np.bincount(bin_idx, minlength=int(n_ece_bins))
+    bin_p = np.bincount(bin_idx, weights=p, minlength=int(n_ece_bins))
+    bin_y = np.bincount(bin_idx, weights=y64, minlength=int(n_ece_bins))
+    nonempty = bin_cnt > 0
+    avg_conf = np.zeros(int(n_ece_bins), dtype=np.float64)
+    avg_acc = np.zeros(int(n_ece_bins), dtype=np.float64)
+    avg_conf[nonempty] = bin_p[nonempty] / bin_cnt[nonempty]
+    avg_acc[nonempty] = bin_y[nonempty] / bin_cnt[nonempty]
+    w = bin_cnt / float(n)
+    ece = float(np.sum(w * np.abs(avg_conf - avg_acc)))
+    oce = float(np.sum(w * np.maximum(0.0, avg_conf - avg_acc)))
+
+    out: Dict[str, Any] = {
+        "n_dates": n,
+        "n_pos_dates": n_pos,
+        "n_neg_dates": n_neg,
+        "actual_pos_rate": float(n_pos / float(n)),
+        "date_roc_auc": roc_auc,
+        "date_pr_auc": pr_auc,
+        "date_bce": float(np.mean(bce)),
+        "date_brier": float(np.mean(brier)),
+        "mean_prob_all": float(np.mean(p)),
+        "mean_prob_pos_dates": float(np.mean(p[y_pos])) if n_pos > 0 else 0.0,
+        "mean_prob_neg_dates": float(np.mean(p[~y_pos])) if n_neg > 0 else 0.0,
+        "ece_15": ece,
+        "overconfidence_error_15": oce,
+    }
+    for tau in thresholds:
+        tk = _format_tau(float(tau))
+        out[f"neg_date_false_alarm_rate@{tk}"] = float(np.mean(p[~y_pos] >= float(tau))) if n_neg > 0 else 0.0
+        out[f"pos_date_recall@{tk}"] = float(np.mean(p[y_pos] >= float(tau))) if n_pos > 0 else 0.0
+    return out
+
+
+def evaluate_esmm_order_gate(
+    esmm_order_logits_1d: Union[torch.Tensor, np.ndarray],
+    is_negative_date: Union[torch.Tensor, np.ndarray],
+    *,
+    has_seen: Optional[Union[torch.Tensor, np.ndarray]] = None,
+    bayes_logit_shift_1d: Optional[float] = None,
+    thresholds: Sequence[float] = DEFAULT_CONFIDENCE_THRESHOLDS,
+    n_ece_bins: int = 15,
+) -> Dict[str, Any]:
+    """Evaluate the discrete ESMM `p_order_1d` gate directly (without Noisy-OR or joint-logit distortion).
+
+    Evaluates strictly on returning rows (`has_seen == True`) when `has_seen` is supplied, matching
+    how `esmm_order_head` is trained and invoked at inference (`first_observed` cold-start rows do
+    not pass through the `1d` order gate).
+    """
+    z = _to_numpy_1d(esmm_order_logits_1d, np.float64)
+    neg = _to_numpy_1d(is_negative_date, bool)
+    if z.shape != neg.shape:
+        raise ValueError(f"Shape mismatch: esmm_order_logits_1d={z.shape}, is_negative_date={neg.shape}")
+    if has_seen is not None:
+        ret = _to_numpy_1d(has_seen, bool)
+        if ret.shape != z.shape:
+            raise ValueError(f"Shape mismatch: has_seen={ret.shape}, esmm_order_logits_1d={z.shape}")
+    else:
+        ret = np.ones_like(neg, dtype=bool)
+
+    y_pos = ~neg[ret]
+    z_ret = z[ret]
+    out = _summarize_binary_gate_logits(z_ret, y_pos, thresholds=thresholds, n_ece_bins=n_ece_bins)
+    out["n_total_dates"] = int(len(z))
+    out["n_excluded_first_observed"] = int((~ret).sum())
+    if bayes_logit_shift_1d is not None:
+        shift = float(bayes_logit_shift_1d)
+        out["bayes_logit_shift_1d"] = shift
+        out["bayes_shifted"] = _summarize_binary_gate_logits(
+            z_ret + shift, y_pos, thresholds=thresholds, n_ece_bins=n_ece_bins
+        )
+    return out
+
+
+def apply_esmm_bayes_shift_logits(
+    esmm_order_logits_1d: torch.Tensor,
+    esmm_any_unseen_logits_1d: Optional[torch.Tensor],
+    cond_main_logits: torch.Tensor,
+    cond_unseen_logits: Optional[torch.Tensor],
+    *,
+    allowed_bn: torch.Tensor,
+    unseen_bn: torch.Tensor,
+    bayes_logit_shift_1d: float,
+) -> torch.Tensor:
+    """Apply exact closed-form Bayes log-odds shift `+log(q_-)` strictly to `esmm_order_logits_1d` and recombine."""
+    alw = allowed_bn.bool().cpu()
+    uns = unseen_bn.bool().cpu()
+    has_seen = (alw & (~uns)).any(dim=-1)
+    ord_shifted = esmm_order_logits_1d.detach().cpu().float() + float(bayes_logit_shift_1d)
+    cm = cond_main_logits.detach().cpu().float()
+    seen_joint = combine_esmm_logits(ord_shifted[:, None], cm)
+    if cond_unseen_logits is not None:
+        cu = cond_unseen_logits.detach().cpu().float()
+        if esmm_any_unseen_logits_1d is not None:
+            ug = esmm_any_unseen_logits_1d.detach().cpu().float()
+            uns_joint = combine_esmm_unseen_logits(ord_shifted[:, None], ug[:, None], cu, has_seen[:, None])
+        else:
+            uns_joint = combine_esmm_logits(ord_shifted[:, None], cu)
+        uns_eff = torch.where(has_seen[:, None], uns_joint, cu)
+        comb = torch.where(uns, uns_eff, seen_joint)
+    else:
+        comb = torch.where(has_seen[:, None], seen_joint, cm)
+    return comb.masked_fill(~alw, -torch.inf)
+
+
+def fit_oof_esmm_gate_calibration(
+    esmm_order_logits_1d: Union[torch.Tensor, np.ndarray],
+    esmm_any_unseen_logits_1d: Optional[Union[torch.Tensor, np.ndarray]],
+    cond_main_logits: Union[torch.Tensor, np.ndarray],
+    cond_unseen_logits: Optional[Union[torch.Tensor, np.ndarray]],
+    *,
+    allowed_bn: Union[torch.Tensor, np.ndarray],
+    unseen_bn: Union[torch.Tensor, np.ndarray],
+    target_bn: Union[torch.Tensor, np.ndarray],
+    is_negative_date: Union[torch.Tensor, np.ndarray],
+    customer_ids: Sequence[str],
+    n_folds: int = 2,
+    chunk_size: int = 2048,
+) -> Tuple[torch.Tensor, Dict[str, Any]]:
+    """Customer-grouped OOF gate-level Platt calibration for ESMM models.
+
+    Calibrates ONLY the discrete date-level gates (`esmm_order_logits_1d` on returning dates and
+    `esmm_any_unseen_logits_1d` on positive returning dates) and recombines them with the untouched
+    conditional item heads (`cond_main_logits`, `cond_unseen_logits`) via exact ESMM probability
+    multiplication (`combine_esmm_logits`, `combine_esmm_unseen_logits`).
+
+    Unlike joint-logit Platt scaling, this preserves exact ESMM factorization and exact within-day
+    item-to-item conditional probability ratios (`P(i)/P(j)`) while adjusting for training vs.
+    deployment negative-date base-rate shifts.
+    """
+    z_ord = _to_numpy_1d(esmm_order_logits_1d, np.float64)
+    z_ug = _to_numpy_1d(esmm_any_unseen_logits_1d, np.float64) if esmm_any_unseen_logits_1d is not None else None
+    cm_np = _to_numpy_2d(cond_main_logits, np.float64)
+    cu_np = _to_numpy_2d(cond_unseen_logits, np.float64) if cond_unseen_logits is not None else None
+    alw = _to_numpy_2d(allowed_bn, bool)
+    uns = _to_numpy_2d(unseen_bn, bool)
+    tgt = _to_numpy_2d(target_bn, bool)
+    neg = _to_numpy_1d(is_negative_date, bool)
+    pos = ~neg
+    has_seen = (alw & (~uns)).any(axis=1)
+    y_any_unseen = (tgt & uns & alw).any(axis=1)
+    folds = _customer_fold_assignment(customer_ids, n_folds=n_folds)
+
+    oof_ord = z_ord.copy()
+    oof_ug = z_ug.copy() if z_ug is not None else None
+    fold_records: List[Dict[str, Any]] = []
+    for f in range(int(n_folds)):
+        val_m = folds == f
+        fit_m = ~val_m
+        ord_fit_mask = fit_m & has_seen
+        a_ord, b_ord, nll_ord = _fit_platt_2param_chunked(
+            z_ord[:, None], pos[:, None], ord_fit_mask[:, None], chunk_size=chunk_size
+        )
+        oof_ord[val_m] = a_ord * z_ord[val_m] + b_ord
+
+        a_ug, b_ug, nll_ug = 1.0, 0.0, 0.0
+        if z_ug is not None and oof_ug is not None:
+            ug_fit_mask = fit_m & has_seen & pos
+            a_ug, b_ug, nll_ug = _fit_platt_2param_chunked(
+                z_ug[:, None], y_any_unseen[:, None], ug_fit_mask[:, None], chunk_size=chunk_size
+            )
+            oof_ug[val_m] = a_ug * z_ug[val_m] + b_ug
+
+        fold_records.append(
+            {
+                "fold": f,
+                "oof_queries": int(val_m.sum()),
+                "fit_queries": int(fit_m.sum()),
+                "a_order": float(a_ord),
+                "b_order": float(b_ord),
+                "fit_nll_order": float(nll_ord),
+                "single_class_order": a_ord == 0.0,
+                "a_unseen_gate": float(a_ug),
+                "b_unseen_gate": float(b_ug),
+                "fit_nll_unseen_gate": float(nll_ug),
+                "single_class_unseen_gate": a_ug == 0.0,
+            }
+        )
+
+    a_ord_f, b_ord_f, nll_ord_f = _fit_platt_2param_chunked(
+        z_ord[:, None], pos[:, None], has_seen[:, None], chunk_size=chunk_size
+    )
+    a_ug_f, b_ug_f, nll_ug_f = 1.0, 0.0, 0.0
+    if z_ug is not None:
+        a_ug_f, b_ug_f, nll_ug_f = _fit_platt_2param_chunked(
+            z_ug[:, None], y_any_unseen[:, None], (has_seen & pos)[:, None], chunk_size=chunk_size
+        )
+
+    ord_t = torch.from_numpy(oof_ord.astype(np.float32))
+    cm_t = torch.from_numpy(cm_np.astype(np.float32))
+    alw_t = torch.from_numpy(alw)
+    uns_t = torch.from_numpy(uns)
+    has_seen_t = torch.from_numpy(has_seen)
+    seen_joint = combine_esmm_logits(ord_t[:, None], cm_t)
+    if cu_np is not None:
+        cu_t = torch.from_numpy(cu_np.astype(np.float32))
+        if oof_ug is not None:
+            ug_t = torch.from_numpy(oof_ug.astype(np.float32))
+            uns_joint = combine_esmm_unseen_logits(ord_t[:, None], ug_t[:, None], cu_t, has_seen_t[:, None])
+        else:
+            uns_joint = combine_esmm_logits(ord_t[:, None], cu_t)
+        uns_eff = torch.where(has_seen_t[:, None], uns_joint, cu_t)
+        oof_comb = torch.where(uns_t, uns_eff, seen_joint)
+    else:
+        oof_comb = torch.where(has_seen_t[:, None], seen_joint, cm_t)
+    oof_comb = oof_comb.masked_fill(~alw_t, -torch.inf)
+
+    meta = {
+        "calibration_mode": "esmm_gate_oof",
+        "n_folds": int(n_folds),
+        "customer_grouped_oof": True,
+        "folds": fold_records,
+        "oof_order_gate_metrics": evaluate_esmm_order_gate(oof_ord, neg, has_seen=has_seen),
+        "deployment_full_fit": {
+            "a_order": float(a_ord_f),
+            "b_order": float(b_ord_f),
+            "nll_order": float(nll_ord_f),
+            "a_unseen_gate": float(a_ug_f),
+            "b_unseen_gate": float(b_ug_f),
+            "nll_unseen_gate": float(nll_ug_f),
+        },
+    }
+    return oof_comb, meta

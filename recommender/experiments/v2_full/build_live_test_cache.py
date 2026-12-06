@@ -252,8 +252,11 @@ def build_live_test_caches(
     representatives = representatives.loc[representatives["product_id"].isin(allowed_train_pids)]
 
     print(f"[live-cache] Building causal sequences for {n_test:,} Test baskets...", flush=True)
+    from .replenishment_timing import convert_purchases_to_canonical_volume
+
+    canon_all_purchases = convert_purchases_to_canonical_volume(all_purchases, catalogue, universe)
     sequences = build_base_name_sequences(
-        all_purchases,
+        canon_all_purchases,
         cids,
         days,
         universe,
@@ -269,7 +272,7 @@ def build_live_test_caches(
 
     print(f"[live-cache] Building causal cand_38 & CUST_11 for {n_test:,} Test baskets...", flush=True)
     engine = NativeBaseNameFeatureEngine(
-        all_purchases,
+        canon_all_purchases,
         full_commercial,
         catalogue,
         companies,

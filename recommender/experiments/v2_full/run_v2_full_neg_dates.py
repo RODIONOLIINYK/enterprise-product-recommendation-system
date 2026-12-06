@@ -36,6 +36,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 import time
@@ -51,8 +53,11 @@ from recommender.shared_data import atomic_torch_save
 
 from .confident_metrics import (
     DEFAULT_CONFIDENCE_THRESHOLDS,
+    apply_esmm_bayes_shift_logits,
     evaluate_combined_pos_neg_predictions,
     evaluate_confident_predictions,
+    evaluate_esmm_order_gate,
+    fit_oof_esmm_gate_calibration,
     fit_oof_probability_blend,
 )
 from .config import (
@@ -90,7 +95,7 @@ from .multi_horizon import (
     materialize_mixed_multi_horizon_batch,
     move_multi_horizon_batch_to_device,
 )
-from .muon import MUON_HEAD_PREFIXES, HybridMuonAdamW
+from .muon import MUON_HEAD_PREFIXES, MUON_TOWER_PREFIXES, HybridMuonAdamW
 from .negative_dates import (
     NUM_CAND_43_FEATURES,
     NUM_CUST_8_FEATURES,
@@ -127,6 +132,13 @@ from .replenishment_timing import (
     run_train_only_replenishment_correlation_audit,
 )
 from .prepare_v2_full import load_prepared_metadata, prepare_v2_full_dataset
+from .span_replenishment import (
+    NUM_CUST_SPAN_FEATURES,
+    build_or_load_span_replenishment_cache,
+    load_span_replenishment_cache,
+    materialize_mixed_span_batch,
+    materialize_single_split_span_slice,
+)
 from .run_v2_full_experiments import _to_dev_prod_inputs
 from .run_v2_full_wave2 import (
     _pad_batch_for_static_tpu,
@@ -145,6 +157,9 @@ from .wave2_utils import (
     wave2_autocast_context,
 )
 from .wave2b_models import (
+    NUM_HIST_SPAN_STATUS_FEATURES,
+    NUM_MAIN_SPAN_REL_FEATURES,
+    NUM_MAIN_STATIC_REL_FEATURES,
     Wave2BE2ERanker,
     evaluate_pure_unseen_predictions,
     fit_oof_affine_unseen_blend,
@@ -193,6 +208,7 @@ def build_optimizer(
     muon_momentum: float = 0.95,
     muon_ns_steps: int = 5,
     muon_heads_adamw: bool = False,
+    muon_towers_adamw: bool = False,
 ) -> Tuple[torch.optim.Optimizer, Dict[str, Any]]:
     """Construct AdamW, SGDM, or Hybrid Muon+AdamW with clean per-optimizer defaults."""
     name = str(optimizer_name).strip().lower()
@@ -205,7 +221,9 @@ def build_optimizer(
         eff_muon_lr = eff_lr if muon_lr is None else float(muon_lr)
         eff_wd = float(STAGE2_WEIGHT_DECAY) if weight_decay is None else float(weight_decay)
         eff_muon_wd = eff_wd if muon_weight_decay is None else float(muon_weight_decay)
-        excl_prefixes = MUON_HEAD_PREFIXES if bool(muon_heads_adamw) else ()
+        excl_prefixes = (MUON_HEAD_PREFIXES if bool(muon_heads_adamw) else ()) + (
+            MUON_TOWER_PREFIXES if bool(muon_towers_adamw) else ()
+        )
         param_list = [p for p in model.parameters() if p.requires_grad]
         all_cuda = bool(param_list) and all(
             isinstance(p, torch.Tensor) and p.device.type == "cuda" for p in param_list
@@ -232,6 +250,7 @@ def build_optimizer(
             "muon_momentum": float(muon_momentum),
             "muon_ns_steps": int(muon_ns_steps),
             "muon_heads_adamw": bool(muon_heads_adamw),
+            "muon_towers_adamw": bool(muon_towers_adamw),
             "fused_adamw": all_cuda,
             "muon_params": int(ps.get("muon_params", 0)),
             "adamw_params": int(ps.get("adamw_params", 0)),
@@ -507,6 +526,8 @@ def _make_wave2_model(
         num_cust_cycle_horizons=(int(model_cfg.get("num_cust_cycle_horizons", 0)) if training_aux else 0),
         cust_mlp_feature_indices=cust_mlp_idx,
         esmm_order_gate=bool(model_cfg.get("esmm_order_gate", False)),
+        span_replenishment_enabled=bool(model_cfg.get("span_replenishment_enabled", False)),
+        top32_prm_reranker=bool(model_cfg.get("top32_prm_reranker", False)),
         seed=seed,
     ).to(dev)
 
@@ -536,6 +557,8 @@ def _score_split_with_due_delta(
     amp: bool = False,
     split_mh: Optional[Mapping[str, Any]] = None,
     mh_accumulator: Optional[MultiHorizonItemAccumulator] = None,
+    split_span: Optional[Mapping[str, Any]] = None,
+    esmm_out: Optional[Dict[str, Optional[torch.Tensor]]] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
     """Score one split using `cand_44 + CUST_14`, `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or `cand_42 + CUST_7`."""
     model.eval()
@@ -544,8 +567,8 @@ def _score_split_with_due_delta(
     use_bf16 = bool(amp and supports_native_bf16(dev))
     if eval_batch_size is not None:
         eval_bs = max(1, int(eval_batch_size))
-    elif on_cuda and not on_tpu and int(batch_size) >= STAGE2_BATCH_SIZE:
-        eval_bs = max(int(batch_size), 256)
+    elif (on_cuda or on_tpu) and int(batch_size) >= STAGE2_BATCH_SIZE:
+        eval_bs = max(int(batch_size), 512)
     else:
         eval_bs = max(1, int(batch_size))
     with wave2_autocast_context(dev, use_bf16):
@@ -560,51 +583,85 @@ def _score_split_with_due_delta(
     eff_ce3_all = cust_extra3 if cust_extra3 is not None else split_meta.get("cust_extra_3")
     main_chunks: List[torch.Tensor] = []
     unseen_chunks: List[torch.Tensor] = []
+    collect_esmm = bool(esmm_out is not None and getattr(model, "esmm_order_gate", False))
+    esmm_ord_chunks: List[torch.Tensor] = []
+    esmm_ug_chunks: List[torch.Tensor] = []
+    esmm_cm_chunks: List[torch.Tensor] = []
+    esmm_cu_chunks: List[torch.Tensor] = []
     item_dd_all = np.empty((n_rows, n_bn), dtype=np.float16)
     has_unseen = False
+    cpu_dev = torch.device("cpu")
+    fast_eval_dtype = np.float16 if (on_cuda or on_tpu) else np.float32
+    use_fast_inplace_chunk = bool(
+        include_due_delta_features
+        and (use_replenishment_timing_43 or use_repeat_rich_44)
+        and item_timing2_mm is not None
+        and (not use_repeat_rich_44 or item_last10_mm is not None)
+    )
     for s0 in range(0, n_rows, 2048):
         s1 = min(n_rows, s0 + 2048)
-        buf_cand42 = assemble_cand_42(cand38_mm[s0:s1], extra5_mm[s0:s1])
-        mg_np = med_gap_all[s0:s1].cpu().numpy() if med_gap_all is not None else None
-        if item_timing2_mm is not None:
-            buf_it2 = np.asarray(item_timing2_mm[s0:s1], dtype=np.float32)
-        else:
-            buf_it2 = fallback_item_timing_2_from_cand42(
-                buf_cand42,
-                product_prior_median_gap_days=product_prior_median_gap_days,
-                product_prior_std_gap_days=product_prior_std_gap_days,
-                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                fallback_cust_std_gap_days=fallback_cust_std_gap_days,
-            )
-        item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
-        if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
-            buf_c43 = assemble_cand_43_timing(buf_cand42, buf_it2)
+        n_chunk = s1 - s0
+        if use_fast_inplace_chunk:
+            assert item_timing2_mm is not None
+            cand_dim = NUM_CAND_44_FEATURES if use_repeat_rich_44 else NUM_CAND_43_TIMING_FEATURES
+            buf_cand = np.empty((n_chunk, n_bn, cand_dim), dtype=fast_eval_dtype)
+            c38_s = cand38_mm[s0:s1]
+            e5_s = extra5_mm[s0:s1]
+            it2_s = item_timing2_mm[s0:s1]
+            buf_cand[..., :22] = c38_s[..., :22]
+            buf_cand[..., 22:37] = c38_s[..., 23:]
+            buf_cand[..., 37:42] = e5_s
+            buf_cand[..., 4] = it2_s[..., 0]
+            buf_cand[..., 42] = it2_s[..., 1]
+            item_dd_all[s0:s1] = it2_s[..., 0].astype(np.float16, copy=False)
             if use_repeat_rich_44:
-                if item_last10_mm is not None:
-                    buf_l10 = np.asarray(item_last10_mm[s0:s1], dtype=np.float32)
-                else:
-                    chunk_rows = torch.arange(s0, s1, dtype=torch.long)
-                    buf_l10 = fallback_item_last10_from_sequence(
-                        split_meta["seq_product_ids"][chunk_rows],
-                        split_meta["seq_purchase_dates"][chunk_rows],
-                        split_meta["attention_mask"][chunk_rows],
-                        n_bn=n_bn,
-                    )
-                buf_cand = assemble_cand_44_repeat_rich(buf_c43, buf_l10)
-            else:
-                buf_cand = buf_c43
-        elif include_due_delta_features:
-            buf_cand = append_item_due_delta_feature(
-                buf_cand42,
-                mg_np,
-                product_prior_median_gap_days=product_prior_median_gap_days,
-                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-            )
+                assert item_last10_mm is not None
+                l10_s = item_last10_mm[s0:s1]
+                if l10_s.ndim == 3 and l10_s.shape[-1] == 1:
+                    l10_s = l10_s[..., 0]
+                buf_cand[..., 43] = np.clip(l10_s, 0.0, 1.0)
+            del c38_s, e5_s, it2_s
         else:
-            buf_cand = buf_cand42
-        dev_main_buf: List[Tuple[torch.Tensor, int]] = []
-        dev_unseen_buf: List[Tuple[torch.Tensor, int]] = []
-        for off in range(0, s1 - s0, eval_bs):
+            buf_cand42 = assemble_cand_42(cand38_mm[s0:s1], extra5_mm[s0:s1])
+            mg_np = med_gap_all[s0:s1].cpu().numpy() if med_gap_all is not None else None
+            if item_timing2_mm is not None:
+                buf_it2 = np.asarray(item_timing2_mm[s0:s1], dtype=np.float32)
+            else:
+                buf_it2 = fallback_item_timing_2_from_cand42(
+                    buf_cand42,
+                    product_prior_median_gap_days=product_prior_median_gap_days,
+                    product_prior_std_gap_days=product_prior_std_gap_days,
+                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                    fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                )
+            item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
+            if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
+                buf_c43 = assemble_cand_43_timing(buf_cand42, buf_it2)
+                if use_repeat_rich_44:
+                    if item_last10_mm is not None:
+                        buf_l10 = np.asarray(item_last10_mm[s0:s1], dtype=np.float32)
+                    else:
+                        chunk_rows = torch.arange(s0, s1, dtype=torch.long)
+                        buf_l10 = fallback_item_last10_from_sequence(
+                            split_meta["seq_product_ids"][chunk_rows],
+                            split_meta["seq_purchase_dates"][chunk_rows],
+                            split_meta["attention_mask"][chunk_rows],
+                            n_bn=n_bn,
+                        )
+                    buf_cand = assemble_cand_44_repeat_rich(buf_c43, buf_l10)
+                else:
+                    buf_cand = buf_c43
+            elif include_due_delta_features:
+                buf_cand = append_item_due_delta_feature(
+                    buf_cand42,
+                    mg_np,
+                    product_prior_median_gap_days=product_prior_median_gap_days,
+                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                )
+            else:
+                buf_cand = buf_cand42
+            del buf_cand42, buf_it2
+        for off in range(0, n_chunk, eval_bs):
             rows = torch.arange(s0 + off, min(s1, s0 + off + eval_bs), dtype=torch.long)
             cand_slice = buf_cand[off : off + len(rows)]
             real_b = int(len(rows))
@@ -653,7 +710,7 @@ def _score_split_with_due_delta(
                 raw_cu = split_meta["tabular_features"][rows]
                 cust_f = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
             nb = on_cuda
-            cand_t = torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=np.float16 if on_cuda else np.float32))
+            cand_t = torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=fast_eval_dtype))
             cand_dev = cand_t.to(dev, non_blocking=nb)
             if cand_dev.dtype != torch.float32:
                 cand_dev = cand_dev.float()
@@ -671,8 +728,25 @@ def _score_split_with_due_delta(
                 "candidate_features": cand_dev,
                 "candidate_mask": split_meta["allowed_bn"][rows].to(dev, non_blocking=nb),
             }
+            if split_span is not None and getattr(model, "span_replenishment_enabled", False):
+                span_b = materialize_single_split_span_slice(
+                    split_span, int(rows[0]), int(rows[0]) + real_b, n_bn, dev
+                )
+                if len(rows) > real_b:
+                    pad_n = len(rows) - real_b
+                    span_b["cust_span_feats"] = torch.cat(
+                        [span_b["cust_span_feats"], span_b["cust_span_feats"][-1:].expand(pad_n, -1, -1)], dim=0
+                    )
+                    span_b["item_repl_params"] = torch.cat(
+                        [span_b["item_repl_params"], span_b["item_repl_params"][-1:].expand(pad_n, -1, -1)], dim=0
+                    )
+                inp["cust_span_feats"] = span_b["cust_span_feats"]
+                inp["item_repl_params"] = span_b["item_repl_params"]
             with wave2_autocast_context(dev, use_bf16):
                 res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+            if on_tpu:
+                # Flush each single fixed-shape eval step so XLA compiles ONE graph and never fuses 16 steps.
+                tpu_mark_step(dev)
             if mh_accumulator is not None and split_mh is not None and res.get("item_horizon_logits") is not None:
                 rows_real = rows[:real_b]
                 mh_b = materialize_mixed_multi_horizon_batch(
@@ -681,39 +755,45 @@ def _score_split_with_due_delta(
                     pos_mh=split_mh,
                     neg_mh=split_mh,
                     n_bn=n_bn,
-                    dev=dev,
-                    pin_memory=on_cuda,
+                    dev=cpu_dev,
+                    pin_memory=False,
                 )
-                mh_main_r = res["item_horizon_logits"][:real_b]
-                mh_uns_r = res["unseen_item_horizon_logits"][:real_b] if res.get("unseen_item_horizon_logits") is not None else None
+                mh_main_r = res["item_horizon_logits"][:real_b].float().cpu()
+                mh_uns_r = (
+                    res["unseen_item_horizon_logits"][:real_b].float().cpu()
+                    if res.get("unseen_item_horizon_logits") is not None
+                    else None
+                )
                 mh_accumulator.update(
                     mh_main=mh_main_r,
                     mh_unseen=mh_uns_r,
-                    allowed_bn=inp["candidate_mask"][:real_b],
-                    unseen_bn=split_meta["unseen_bn"][rows_real].to(dev, non_blocking=nb),
+                    allowed_bn=split_meta["allowed_bn"][rows_real],
+                    unseen_bn=split_meta["unseen_bn"][rows_real],
                     mh_item_targets=mh_b["mh_item_targets"],
                     mh_item_valid=mh_b["mh_item_valid"],
                 )
-            if on_tpu:
-                dev_main_buf.append((res["output"].logits, real_b))
-                if res["unseen_logits"] is not None:
-                    has_unseen = True
-                    dev_unseen_buf.append((res["unseen_logits"], real_b))
-            else:
-                main_chunks.append(res["output"].logits[:real_b].float().cpu())
-                if res["unseen_logits"] is not None:
-                    has_unseen = True
-                    unseen_chunks.append(res["unseen_logits"][:real_b].float().cpu())
-        if on_tpu:
-            tpu_mark_step(dev)
-            for lg, rb in dev_main_buf:
-                main_chunks.append(lg[:rb].cpu())
-            for lg, rb in dev_unseen_buf:
-                unseen_chunks.append(lg[:rb].cpu())
-        del buf_cand42, buf_it2, buf_cand
+            main_chunks.append(res["output"].logits[:real_b].float().cpu())
+            if res["unseen_logits"] is not None:
+                has_unseen = True
+                unseen_chunks.append(res["unseen_logits"][:real_b].float().cpu())
+            if collect_esmm:
+                if res.get("esmm_order_logits") is not None:
+                    esmm_ord_chunks.append(res["esmm_order_logits"][:real_b, 0].float().cpu())
+                if res.get("esmm_any_unseen_logits") is not None:
+                    esmm_ug_chunks.append(res["esmm_any_unseen_logits"][:real_b, 0].float().cpu())
+                if res.get("esmm_cond_main_logits") is not None:
+                    esmm_cm_chunks.append(res["esmm_cond_main_logits"][:real_b].float().cpu())
+                if res.get("esmm_cond_unseen_logits") is not None:
+                    esmm_cu_chunks.append(res["esmm_cond_unseen_logits"][:real_b].float().cpu())
+        del buf_cand
     main_all = torch.cat(main_chunks, dim=0)
     unseen_all = torch.cat(unseen_chunks, dim=0) if has_unseen else None
-    return main_all, unseen_all, v_bn.cpu(), item_dd_all
+    if collect_esmm and esmm_out is not None:
+        esmm_out["esmm_order_logits_1d"] = torch.cat(esmm_ord_chunks, dim=0) if esmm_ord_chunks else None
+        esmm_out["esmm_any_unseen_logits_1d"] = torch.cat(esmm_ug_chunks, dim=0) if esmm_ug_chunks else None
+        esmm_out["esmm_cond_main_logits"] = torch.cat(esmm_cm_chunks, dim=0) if esmm_cm_chunks else None
+        esmm_out["esmm_cond_unseen_logits"] = torch.cat(esmm_cu_chunks, dim=0) if esmm_cu_chunks else None
+    return main_all, unseen_all, v_bn.float().cpu(), item_dd_all
 
 
 @torch.no_grad()
@@ -748,6 +828,8 @@ def score_combined_pos_neg_validation(
     amp: bool = False,
     va_pos_mh: Optional[Mapping[str, Any]] = None,
     va_neg_mh: Optional[Mapping[str, Any]] = None,
+    va_pos_span: Optional[Mapping[str, Any]] = None,
+    va_neg_span: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
     use_rr44 = (
@@ -773,9 +855,15 @@ def score_combined_pos_neg_validation(
     )
     mh_acc = (
         MultiHorizonItemAccumulator()
-        if (va_pos_mh is not None and va_neg_mh is not None and getattr(model, "item_horizon_head", None) is not None)
+        if (
+            va_pos_mh is not None
+            and va_neg_mh is not None
+            and int(getattr(model, "num_item_future_horizons", 0)) > 0
+        )
         else None
     )
+    pos_esmm: Optional[Dict[str, Optional[torch.Tensor]]] = {} if getattr(model, "esmm_order_gate", False) else None
+    neg_esmm: Optional[Dict[str, Optional[torch.Tensor]]] = {} if getattr(model, "esmm_order_gate", False) else None
     pos_main, pos_unseen, v_bn, pos_item_dd = _score_split_with_due_delta(
         model,
         split_meta=va_pos_meta,
@@ -799,6 +887,8 @@ def score_combined_pos_neg_validation(
         amp=amp,
         split_mh=va_pos_mh,
         mh_accumulator=mh_acc,
+        split_span=va_pos_span,
+        esmm_out=pos_esmm,
     )
     neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
         model,
@@ -823,6 +913,8 @@ def score_combined_pos_neg_validation(
         amp=amp,
         split_mh=va_neg_mh,
         mh_accumulator=mh_acc,
+        split_span=va_neg_span,
+        esmm_out=neg_esmm,
     )
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
@@ -853,6 +945,15 @@ def score_combined_pos_neg_validation(
             fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         )
     )
+    def _cat_esmm(key: str) -> Optional[torch.Tensor]:
+        if pos_esmm is None or neg_esmm is None:
+            return None
+        p_t = pos_esmm.get(key)
+        n_t = neg_esmm.get(key)
+        if p_t is None or n_t is None:
+            return None
+        return torch.cat([p_t, n_t], dim=0)
+
     return {
         "main_logits": torch.cat([pos_main, neg_main], dim=0),
         "unseen_logits": (
@@ -862,6 +963,14 @@ def score_combined_pos_neg_validation(
         ),
         "pos_main_logits": pos_main,
         "pos_unseen_logits": pos_unseen,
+        "esmm_order_logits_1d": _cat_esmm("esmm_order_logits_1d"),
+        "esmm_any_unseen_logits_1d": _cat_esmm("esmm_any_unseen_logits_1d"),
+        "esmm_cond_main_logits": _cat_esmm("esmm_cond_main_logits"),
+        "esmm_cond_unseen_logits": _cat_esmm("esmm_cond_unseen_logits"),
+        "pos_esmm_order_logits_1d": pos_esmm.get("esmm_order_logits_1d") if pos_esmm is not None else None,
+        "pos_esmm_any_unseen_logits_1d": pos_esmm.get("esmm_any_unseen_logits_1d") if pos_esmm is not None else None,
+        "pos_esmm_cond_main_logits": pos_esmm.get("esmm_cond_main_logits") if pos_esmm is not None else None,
+        "pos_esmm_cond_unseen_logits": pos_esmm.get("esmm_cond_unseen_logits") if pos_esmm is not None else None,
         "target_bn": torch.cat([va_pos_meta["target_bn"].bool(), va_neg_meta["target_bn"].bool()], dim=0),
         "new_target_bn": torch.cat([va_pos_meta["new_target_bn"].bool(), va_neg_meta["new_target_bn"].bool()], dim=0),
         "allowed_bn": torch.cat([va_pos_meta["allowed_bn"].bool(), va_neg_meta["allowed_bn"].bool()], dim=0),
@@ -885,6 +994,8 @@ def evaluate_pos_neg_scored(
     compute_item_auc: bool = True,
     save_prefix: Optional[Path] = None,
     include_extra_variants: bool = True,
+    include_extra_prob_metrics: bool = True,
+    bayes_logit_shift_1d: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Evaluate raw logits, OOF NLL-calibrated probability blend, and OOF ranking affine blend."""
     main_lg = scored["main_logits"]
@@ -922,24 +1033,60 @@ def evaluate_pos_neg_scored(
     out: Dict[str, Any] = {
         "raw_combined": raw_eval,
     }
-    if include_extra_variants:
-        raw_main_only = evaluate_confident_predictions(
-            main_lg,
-            target_bn,
-            allowed_bn,
-            is_negative_date=is_neg,
-            cust_due_delta_norm=cust_dd,
-            item_due_delta_norm=item_dd,
+    esmm_ord_1d = scored.get("esmm_order_logits_1d")
+    esmm_ug_1d = scored.get("esmm_any_unseen_logits_1d")
+    esmm_cm = scored.get("esmm_cond_main_logits")
+    esmm_cu = scored.get("esmm_cond_unseen_logits")
+    if esmm_ord_1d is not None:
+        has_seen = (allowed_bn.bool() & (~unseen_bn.bool())).any(dim=-1)
+        out["esmm_order_gate_metrics"] = evaluate_esmm_order_gate(
+            esmm_ord_1d,
+            is_neg,
+            has_seen=has_seen,
+            bayes_logit_shift_1d=bayes_logit_shift_1d,
             thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
-            compute_item_auc=compute_item_auc,
         )
+        if bayes_logit_shift_1d is not None and esmm_cm is not None:
+            bayes_logits = apply_esmm_bayes_shift_logits(
+                esmm_ord_1d,
+                esmm_ug_1d,
+                esmm_cm,
+                esmm_cu,
+                allowed_bn=allowed_bn,
+                unseen_bn=unseen_bn,
+                bayes_logit_shift_1d=float(bayes_logit_shift_1d),
+            )
+            out["esmm_bayes_shifted_combined"] = evaluate_combined_pos_neg_predictions(
+                bayes_logits,
+                target_bn=target_bn,
+                new_target_bn=new_target_bn,
+                allowed_bn=allowed_bn,
+                customer_ids=customer_ids,
+                is_negative_date=is_neg,
+                cust_due_delta_norm=cust_dd,
+                item_due_delta_norm=item_dd,
+                thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+                compute_item_auc=compute_item_auc,
+                prediction_days=pred_days,
+            )
+    if include_extra_variants:
         out["positive_only_benchmark"] = evaluate_positive_only_benchmark(
             scored["pos_main_logits"],
             scored["pos_unseen_logits"],
             va_pos_meta=va_pos_meta,
             compute_item_auc=compute_item_auc,
         )
-        out["raw_main_confident_metrics"] = raw_main_only
+        if include_extra_prob_metrics:
+            out["raw_main_confident_metrics"] = evaluate_confident_predictions(
+                main_lg,
+                target_bn,
+                allowed_bn,
+                is_negative_date=is_neg,
+                cust_due_delta_norm=cust_dd,
+                item_due_delta_norm=item_dd,
+                thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+                compute_item_auc=compute_item_auc,
+            )
         out["pure_unseen_positive_dates"] = evaluate_pure_unseen_predictions(
             scored["pos_unseen_logits"] if scored["pos_unseen_logits"] is not None else scored["pos_main_logits"],
             allowed_bn=va_pos_meta["allowed_bn"],
@@ -948,7 +1095,38 @@ def evaluate_pos_neg_scored(
             first_observed=va_pos_meta["first_observed"],
         )
 
-    if unseen_lg is not None:
+    if esmm_ord_1d is not None and esmm_cm is not None:
+        cal_logits, cal_meta = fit_oof_esmm_gate_calibration(
+            esmm_ord_1d,
+            esmm_ug_1d,
+            esmm_cm,
+            esmm_cu,
+            allowed_bn=allowed_bn,
+            unseen_bn=unseen_bn,
+            target_bn=target_bn,
+            is_negative_date=is_neg,
+            customer_ids=customer_ids,
+            n_folds=2,
+        )
+        cal_eval = evaluate_combined_pos_neg_predictions(
+            cal_logits,
+            target_bn=target_bn,
+            new_target_bn=new_target_bn,
+            allowed_bn=allowed_bn,
+            customer_ids=customer_ids,
+            is_negative_date=is_neg,
+            cust_due_delta_norm=cust_dd,
+            item_due_delta_norm=item_dd,
+            thresholds=DEFAULT_CONFIDENCE_THRESHOLDS,
+            compute_item_auc=compute_item_auc,
+            save_pos_ranking_npz=(
+                save_prefix.with_name(save_prefix.name + "_prob_cal_pos.npz") if save_prefix else None
+            ),
+            prediction_days=pred_days,
+        )
+        cal_eval["platt_oof_calibration"] = cal_meta
+        out["oof_prob_calibrated"] = cal_eval
+    elif unseen_lg is not None:
         cal_logits, cal_meta = fit_oof_probability_blend(
             main_lg,
             unseen_lg,
@@ -977,7 +1155,7 @@ def evaluate_pos_neg_scored(
         cal_eval["platt_oof_calibration"] = cal_meta
         out["oof_prob_calibrated"] = cal_eval
 
-        if include_extra_variants:
+    if unseen_lg is not None and include_extra_variants and include_extra_prob_metrics:
             pos_oof_meta = out["positive_only_benchmark"]["oof_ranking_affine"]["affine_oof_calibration"]
             pos_ids = va_pos_meta["customer_ids"]
             assignments = _customer_fold_assignment(pos_ids, n_folds=2)
@@ -1029,6 +1207,7 @@ def evaluate_on_returning_calendar(
     fallback_cust_median_gap_days: float = 30.0,
     fallback_cust_std_gap_days: float = 15.0,
     amp: bool = False,
+    bayes_logit_shift_1d: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Evaluate deployment probability calibration on a representative returning customer-by-trading-day sample."""
     cal_neg_meta = calendar_bundle["neg_va_meta"]
@@ -1036,6 +1215,7 @@ def evaluate_on_returning_calendar(
     cal_manifest = calendar_bundle.get("manifest") or {}
     validate_dated_split(cal_neg_meta, "val", train_cutoff=TRAIN_CUTOFF_V2, test_start=TEST_START_V2)
 
+    neg_esmm: Optional[Dict[str, Optional[torch.Tensor]]] = {} if getattr(model, "esmm_order_gate", False) else None
     neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
         model,
         split_meta=cal_neg_meta,
@@ -1056,6 +1236,8 @@ def evaluate_on_returning_calendar(
         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
         fallback_cust_std_gap_days=fallback_cust_std_gap_days,
         amp=amp,
+        split_span=calendar_bundle.get("neg_va_span"),
+        esmm_out=neg_esmm,
     )
     pos_sub_meta = slice_split_meta(va_pos_meta, cal_pos_rows)
     idx_t = torch.tensor(cal_pos_rows, dtype=torch.long)
@@ -1064,6 +1246,15 @@ def evaluate_on_returning_calendar(
     n_pos_full = len(va_pos_meta["customer_ids"])
     pos_cust_dd = pos_scored["cust_due_delta_norm"][:n_pos_full][idx_t]
     pos_item_dd = pos_scored["item_due_delta_norm"][:n_pos_full][cal_pos_rows]
+
+    def _cat_cal_esmm(pos_key: str, neg_key: str) -> Optional[torch.Tensor]:
+        if neg_esmm is None:
+            return None
+        p_t = pos_scored.get(pos_key)
+        n_t = neg_esmm.get(neg_key)
+        if p_t is None or n_t is None:
+            return None
+        return torch.cat([p_t[idx_t], n_t], dim=0)
 
     neg_cu4 = cal_neg_meta.get("cust_timing_4")
     neg_cust_dd = (
@@ -1088,6 +1279,10 @@ def evaluate_on_returning_calendar(
         ),
         "pos_main_logits": pos_main,
         "pos_unseen_logits": pos_unseen,
+        "esmm_order_logits_1d": _cat_cal_esmm("pos_esmm_order_logits_1d", "esmm_order_logits_1d"),
+        "esmm_any_unseen_logits_1d": _cat_cal_esmm("pos_esmm_any_unseen_logits_1d", "esmm_any_unseen_logits_1d"),
+        "esmm_cond_main_logits": _cat_cal_esmm("pos_esmm_cond_main_logits", "esmm_cond_main_logits"),
+        "esmm_cond_unseen_logits": _cat_cal_esmm("pos_esmm_cond_unseen_logits", "esmm_cond_unseen_logits"),
         "target_bn": torch.cat([pos_sub_meta["target_bn"].bool(), cal_neg_meta["target_bn"].bool()], dim=0),
         "new_target_bn": torch.cat([pos_sub_meta["new_target_bn"].bool(), cal_neg_meta["new_target_bn"].bool()], dim=0),
         "allowed_bn": torch.cat([pos_sub_meta["allowed_bn"].bool(), cal_neg_meta["allowed_bn"].bool()], dim=0),
@@ -1105,11 +1300,12 @@ def evaluate_on_returning_calendar(
         va_pos_meta=pos_sub_meta,
         compute_item_auc=True,
         include_extra_variants=False,
+        bayes_logit_shift_1d=bayes_logit_shift_1d,
     )
     val_stats = (cal_manifest.get("sampling_stats") or {}).get("val") or {}
     n_unmod_pos = int(val_stats.get("unmodeled_positive_days", 0))
     n_total_sampled = int(n_pos_sub + n_neg_sub + n_unmod_pos)
-    return {
+    out = {
         "calendar_cache_identity": cal_manifest.get("identity"),
         "population_pairs": val_stats.get("population_pairs"),
         "sample_pairs": n_total_sampled,
@@ -1122,6 +1318,11 @@ def evaluate_on_returning_calendar(
         "raw_combined": cal_ev["raw_combined"],
         "oof_prob_calibrated": cal_ev.get("oof_prob_calibrated"),
     }
+    if cal_ev.get("esmm_order_gate_metrics") is not None:
+        out["esmm_order_gate_metrics"] = cal_ev["esmm_order_gate_metrics"]
+    if cal_ev.get("esmm_bayes_shifted_combined") is not None:
+        out["esmm_bayes_shifted_combined"] = cal_ev["esmm_bayes_shifted_combined"]
+    return out
 
 
 def _pad_global_indices_for_tpu(
@@ -1172,19 +1373,35 @@ def _iter_prefetched_batches(
 
 
 def _apply_output_bias_init(model: Wave2BE2ERanker, init_output_bias: Optional[float]) -> None:
-    """Initialize next-day & future-interval output head biases to empirical prior log-odds."""
+    """Initialize next-day & future-interval output head biases to empirical prior log-odds.
+
+    In ESMM mode (`esmm_order_gate=True`), `Main` trains strictly on seen items during real purchase
+    days (~14% conditional repeat probability -> logit -1.8), while `Option A` trains over ~1,100
+    unseen items (~0.25% -> `init_output_bias = -6.0`).
+    """
     if init_output_bias is None:
         return
     val = float(init_output_bias)
+    main_val = -1.8 if bool(getattr(model, "esmm_order_gate", False)) else val
     fut_offsets = (0.8, 1.0, 1.4, 1.8)
     with torch.no_grad():
+        if getattr(model, "main_span_out", None) is not None and model.main_span_out.bias is not None:
+            b = model.main_span_out.bias
+            b[0] = main_val
+            for i in range(1, b.numel()):
+                b[i] = main_val + (fut_offsets[i - 1] if (i - 1) < len(fut_offsets) else fut_offsets[-1])
         if getattr(model, "main_head", None) is not None and model.main_head.bias is not None:
-            model.main_head.bias.fill_(val)
+            model.main_head.bias.fill_(main_val)
         if getattr(model, "item_horizon_head", None) is not None and model.item_horizon_head.bias is not None:
             b = model.item_horizon_head.bias
             for i in range(b.numel()):
-                b[i] = val + (fut_offsets[i] if i < len(fut_offsets) else fut_offsets[-1])
+                b[i] = main_val + (fut_offsets[i] if i < len(fut_offsets) else fut_offsets[-1])
         opt_a = getattr(model, "option_a_head", None)
+        if opt_a is not None and getattr(opt_a, "span_out", None) is not None and opt_a.span_out.bias is not None:
+            b = opt_a.span_out.bias
+            b[0] = val
+            for i in range(1, b.numel()):
+                b[i] = val + (fut_offsets[i - 1] if (i - 1) < len(fut_offsets) else fut_offsets[-1])
         if opt_a is not None and getattr(opt_a, "main_head", None) is not None and opt_a.main_head.bias is not None:
             opt_a.main_head.bias.fill_(val)
         if opt_a is not None and getattr(opt_a, "item_horizon_head", None) is not None and opt_a.item_horizon_head.bias is not None:
@@ -1225,16 +1442,23 @@ def train_and_eval_negative_dates(
     neg_va_cust_extra3: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
+    span_replenishment_data: Optional[Mapping[str, Any]] = None,
     item_horizon_bce_weight: float = 0.15,
     item_horizon_listwise_weight: float = 0.15,
+    item_horizon_bce_weights: Optional[Sequence[float]] = None,
+    item_horizon_listwise_weights: Optional[Sequence[float]] = None,
     cust_cycle_bce_weight: float = 0.0,
     cust_cycle_pair_weight: float = 0.0,
     esmm_order_bce_weight: float = 0.5,
     esmm_unseen_gate_bce_weight: float = 0.25,
-    esmm_joint_bce_weight: float = 0.35,
+    esmm_joint_bce_weight: float = 0.0,
     esmm_horizon_order_bce_weight: float = 0.15,
     esmm_horizon_unseen_gate_bce_weight: float = 0.075,
-    esmm_horizon_joint_bce_weight: float = 0.075,
+    esmm_horizon_joint_bce_weight: float = 0.0,
+    esmm_horizon_order_bce_weights: Optional[Sequence[float]] = None,
+    esmm_horizon_unseen_gate_bce_weights: Optional[Sequence[float]] = None,
+    esmm_horizon_joint_bce_weights: Optional[Sequence[float]] = None,
+    train_neg_keep_rate: Optional[float] = None,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     out_dir: Path,
@@ -1249,6 +1473,7 @@ def train_and_eval_negative_dates(
     muon_momentum: float = 0.95,
     muon_ns_steps: int = 5,
     muon_heads_adamw: bool = False,
+    muon_towers_adamw: bool = False,
     momentum: float = 0.9,
     weight_decay: Optional[float] = None,
     nesterov: bool = False,
@@ -1269,7 +1494,7 @@ def train_and_eval_negative_dates(
     amp: bool = False,
     compile_model: Optional[bool] = None,
     num_workers: Optional[int] = None,
-    prefetch_batches: int = 4,
+    prefetch_batches: int = 6,
     sync_dir: Optional[Path] = None,
     compute_item_auc_per_epoch: bool = False,
 ) -> Dict[str, Any]:
@@ -1330,6 +1555,34 @@ def train_and_eval_negative_dates(
     model = _make_wave2_model(shared_meta, model_cfg, training_aux=True, seed=seed, dev=dev)
     _apply_output_bias_init(model, init_output_bias)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    esmm_order_gate_params = (
+        [
+            p
+            for n, p in model.named_parameters()
+            if p.requires_grad and (n.startswith("esmm_order_gate_head.") or n.startswith("esmm_order_head."))
+        ]
+        if bool(getattr(model, "esmm_order_gate", False))
+        else []
+    )
+    esmm_unseen_gate_params = (
+        [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("esmm_unseen_gate_head.")]
+        if bool(getattr(model, "esmm_order_gate", False))
+        else []
+    )
+    esmm_gate_param_ids = {id(p) for p in esmm_order_gate_params} | {id(p) for p in esmm_unseen_gate_params}
+    backbone_clip_params = (
+        [p for p in trainable_params if id(p) not in esmm_gate_param_ids]
+        if esmm_gate_param_ids
+        else trainable_params
+    )
+    eff_train_neg_keep_rate: Optional[float] = (
+        float(train_neg_keep_rate)
+        if (train_neg_keep_rate is not None and 0.0 < float(train_neg_keep_rate) < 1.0)
+        else None
+    )
+    bayes_logit_shift_1d: Optional[float] = (
+        math.log(eff_train_neg_keep_rate) if eff_train_neg_keep_rate is not None else None
+    )
     opt, optimizer_cfg = build_optimizer(
         trainable_params,
         optimizer_name=optimizer_name,
@@ -1343,13 +1596,14 @@ def train_and_eval_negative_dates(
         muon_momentum=muon_momentum,
         muon_ns_steps=muon_ns_steps,
         muon_heads_adamw=muon_heads_adamw,
+        muon_towers_adamw=muon_towers_adamw,
     )
     use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
     train_model: Any = model
     compiled_active = False
     if use_compile and hasattr(torch, "compile"):
         try:
-            train_model = torch.compile(model, mode="default", dynamic=True)
+            train_model = torch.compile(model, mode="default", dynamic=False)
             compiled_active = True
         except Exception as exc:
             print(f"[v2-neg-train] torch.compile unavailable ({type(exc).__name__}: {exc}); using eager mode.", flush=True)
@@ -1358,6 +1612,7 @@ def train_and_eval_negative_dates(
     sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, int(epochs), eta_min=eff_eta_min)
 
     use_esmm = bool(getattr(model, "esmm_order_gate", False))
+    use_span_repl = bool(getattr(model, "span_replenishment_enabled", False))
     main_loss_fn = WeightedRankerLoss(
         pos_weight=pos_weight,
         listwise_weight=listwise_weight,
@@ -1391,51 +1646,101 @@ def train_and_eval_negative_dates(
     ).to(dev)
     esmm_joint_loss_fn = (
         WeightedRankerLoss(
-            pos_weight=pos_weight,
+            pos_weight=1.0,
             listwise_weight=0.0,
             bce_weight=float(esmm_joint_bce_weight),
             bce_reduction=bce_reduction,
             listwise_mode=listwise_mode,
-            neg_date_bce_multiplier=neg_date_bce_multiplier,
+            neg_date_bce_multiplier=1.0,
         ).to(dev)
         if (use_esmm and float(esmm_joint_bce_weight) > 0.0)
         else None
     )
-    esmm_horizon_joint_loss_fn = (
-        WeightedRankerLoss(
-            pos_weight=pos_weight,
-            listwise_weight=0.0,
-            bce_weight=float(esmm_horizon_joint_bce_weight),
-            bce_reduction=bce_reduction,
-            listwise_mode=listwise_mode,
-        ).to(dev)
-        if (use_esmm and multi_horizon_data is not None and float(esmm_horizon_joint_bce_weight) > 0.0)
+    n_h_cfg = int(getattr(model, "num_item_future_horizons", NUM_ITEM_FUTURE_HORIZONS) or NUM_ITEM_FUTURE_HORIZONS)
+    eff_mh_bce_ws: Tuple[float, ...] = (
+        tuple(float(x) for x in item_horizon_bce_weights)
+        if item_horizon_bce_weights is not None
+        else tuple(float(item_horizon_bce_weight) for _ in range(n_h_cfg))
+    )
+    eff_mh_lw_ws: Tuple[float, ...] = (
+        tuple(float(x) for x in item_horizon_listwise_weights)
+        if item_horizon_listwise_weights is not None
+        else tuple(float(item_horizon_listwise_weight) for _ in range(n_h_cfg))
+    )
+    eff_esmm_h_ord_ws: Tuple[float, ...] = (
+        tuple(float(x) for x in esmm_horizon_order_bce_weights)
+        if esmm_horizon_order_bce_weights is not None
+        else tuple(float(esmm_horizon_order_bce_weight) for _ in range(n_h_cfg))
+    )
+    eff_esmm_h_un_ws: Tuple[float, ...] = (
+        tuple(float(x) for x in esmm_horizon_unseen_gate_bce_weights)
+        if esmm_horizon_unseen_gate_bce_weights is not None
+        else tuple(float(esmm_horizon_unseen_gate_bce_weight) for _ in range(n_h_cfg))
+    )
+    eff_esmm_h_jnt_ws: Tuple[float, ...] = (
+        tuple(float(x) for x in esmm_horizon_joint_bce_weights)
+        if esmm_horizon_joint_bce_weights is not None
+        else tuple(float(esmm_horizon_joint_bce_weight) for _ in range(n_h_cfg))
+    )
+    for w_name, w_seq in (
+        ("item_horizon_bce_weights", eff_mh_bce_ws),
+        ("item_horizon_listwise_weights", eff_mh_lw_ws),
+        ("esmm_horizon_order_bce_weights", eff_esmm_h_ord_ws),
+        ("esmm_horizon_unseen_gate_bce_weights", eff_esmm_h_un_ws),
+        ("esmm_horizon_joint_bce_weights", eff_esmm_h_jnt_ws),
+    ):
+        if len(w_seq) != n_h_cfg:
+            raise ValueError(f"{w_name} must have length {n_h_cfg}, got {len(w_seq)}: {w_seq}")
+
+    esmm_horizon_joint_loss_fn: Optional[List[Optional[WeightedRankerLoss]]] = (
+        [
+            (
+                WeightedRankerLoss(
+                    pos_weight=1.0,
+                    listwise_weight=0.0,
+                    bce_weight=float(w_j),
+                    bce_reduction=bce_reduction,
+                    listwise_mode=listwise_mode,
+                    neg_date_bce_multiplier=1.0,
+                ).to(dev)
+                if float(w_j) > 0.0
+                else None
+            )
+            for w_j in eff_esmm_h_jnt_ws
+        ]
+        if (use_esmm and multi_horizon_data is not None and any(w_j > 0.0 for w_j in eff_esmm_h_jnt_ws))
         else None
     )
     unseen_60d_loss_fn = WeightedRankerLoss(
         pos_weight=max(1.0, min(5.0, pos_weight)),
         listwise_weight=listwise_weight,
     ).to(dev)
-    item_horizon_loss_fn = (
-        WeightedRankerLoss(
-            pos_weight=pos_weight,
-            bce_weight=item_horizon_bce_weight,
-            bce_reduction=bce_reduction,
-            listwise_weight=item_horizon_listwise_weight,
-            listwise_mode=listwise_mode,
-        ).to(dev)
+    item_horizon_loss_fn: Optional[List[WeightedRankerLoss]] = (
+        [
+            WeightedRankerLoss(
+                pos_weight=pos_weight,
+                bce_weight=float(wb),
+                bce_reduction=bce_reduction,
+                listwise_weight=float(wl),
+                listwise_mode=listwise_mode,
+            ).to(dev)
+            for wb, wl in zip(eff_mh_bce_ws, eff_mh_lw_ws, strict=True)
+        ]
         if multi_horizon_data is not None
         else None
     )
-    unseen_item_horizon_loss_fn = (
-        WeightedRankerLoss(
-            pos_weight=pos_weight,
-            bce_weight=item_horizon_bce_weight,
-            bce_reduction=bce_reduction,
-            listwise_weight=item_horizon_listwise_weight,
-            listwise_mode=listwise_mode,
-            neg_date_bce_multiplier=opt_a_zero_unseen_w,
-        ).to(dev)
+    unseen_item_horizon_loss_fn: Optional[List[WeightedRankerLoss]] = (
+        [
+            WeightedRankerLoss(
+                pos_weight=pos_weight,
+                bce_weight=float(wb),
+                bce_reduction=bce_reduction,
+                listwise_weight=float(wl),
+                listwise_mode=listwise_mode,
+                neg_date_bce_multiplier=opt_a_zero_unseen_w,
+            ).to(dev)
+            for wb, wl in zip(eff_mh_bce_ws, eff_mh_lw_ws, strict=True)
+        ]
         if (multi_horizon_data is not None and use_opt_a_zero_mask)
         else item_horizon_loss_fn
     )
@@ -1469,7 +1774,11 @@ def train_and_eval_negative_dates(
     n_neg = len(neg_tr_meta["customer_ids"])
     n_bn_total = int(tr_pos_meta["allowed_bn"].shape[1])
     eff_workers = (
-        (2 if (on_cuda and (n_pos + n_neg) >= 1024) else 0)
+        (
+            min(4, max(2, (os.cpu_count() or 4) // 3))
+            if ((on_cuda or on_tpu) and (n_pos + n_neg) >= 1024)
+            else 0
+        )
         if num_workers is None
         else max(0, int(num_workers))
     )
@@ -1486,10 +1795,11 @@ def train_and_eval_negative_dates(
         f"pw={pos_weight}, bce_w={bce_weight}({bce_reduction}), lw={listwise_weight}({listwise_mode}), "
         f"optA_lw={eff_opt_a_lw}, aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
-        f"mh_bce={item_horizon_bce_weight}, mh_lw={item_horizon_listwise_weight}, esmm={use_esmm}"
+        f"mh_bce={list(eff_mh_bce_ws)}, mh_lw={list(eff_mh_lw_ws)}, esmm={use_esmm}, "
+        f"span_repl={use_span_repl}, top32_prm={bool(getattr(model, 'top32_prm_reranker', False))}"
         + (
-            f"(ord={esmm_order_bce_weight},un_gate={esmm_unseen_gate_bce_weight},jnt={esmm_joint_bce_weight},"
-            f"h_ord={esmm_horizon_order_bce_weight},h_un={esmm_horizon_unseen_gate_bce_weight},h_jnt={esmm_horizon_joint_bce_weight})"
+            f" | esmm_ws(ord={esmm_order_bce_weight},un_gate={esmm_unseen_gate_bce_weight},jnt={esmm_joint_bce_weight},"
+            f"h_ord={list(eff_esmm_h_ord_ws)},h_un={list(eff_esmm_h_un_ws)},h_jnt={list(eff_esmm_h_jnt_ws)})"
             if use_esmm
             else ""
         )
@@ -1509,20 +1819,25 @@ def train_and_eval_negative_dates(
     has_mh_train = multi_horizon_data is not None and item_horizon_loss_fn is not None
     use_device_accum = on_tpu or on_cuda
     use_static_loss = on_tpu or on_cuda
-    cand_transfer_dtype = np.float16 if on_cuda else None
+    pad_tail_batch = on_tpu or (on_cuda and compiled_active)
+    cand_transfer_dtype = np.float16 if (on_cuda or on_tpu) else None
 
     def _build_cpu_batch(raw_global_idx: np.ndarray):
         g_idx = raw_global_idx
         real_b = len(g_idx)
         vbm_cpu: Optional[torch.Tensor] = None
-        if on_tpu and len(g_idx) < int(batch_size):
-            g_idx, real_b = _pad_global_indices_for_tpu(g_idx, int(batch_size))
-            vbm_cpu = torch.cat(
-                [
-                    torch.ones(real_b, dtype=torch.bool),
-                    torch.zeros(int(batch_size) - real_b, dtype=torch.bool),
-                ]
-            )
+        if pad_tail_batch:
+            if len(g_idx) < int(batch_size):
+                g_idx, real_b = _pad_global_indices_for_tpu(g_idx, int(batch_size))
+                vbm_cpu = torch.cat(
+                    [
+                        torch.ones(real_b, dtype=torch.bool),
+                        torch.zeros(int(batch_size) - real_b, dtype=torch.bool),
+                    ]
+                )
+            else:
+                # Always pass a static (batch_size,) mask tensor on TPU & compiled CUDA to avoid 2nd graph compile on tail batch.
+                vbm_cpu = torch.ones(len(g_idx), dtype=torch.bool)
         inp_cpu, meta_cpu = build_mixed_wave2_batch(
             global_indices=g_idx,
             pos_meta=tr_pos_meta,
@@ -1566,7 +1881,21 @@ def train_and_eval_negative_dates(
             if has_mh_train
             else None
         )
-        return g_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu
+        span_cpu = (
+            materialize_mixed_span_batch(
+                global_indices=g_idx,
+                n_pos=n_pos,
+                pos_span=span_replenishment_data["pos_train"],
+                neg_span=span_replenishment_data["neg_train"],
+                n_bn=n_bn_total,
+                dev=dev,
+                pin_memory=on_cuda,
+                transfer_to_device=False,
+            )
+            if (use_span_repl and span_replenishment_data is not None)
+            else None
+        )
+        return g_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu, span_cpu
 
     for ep in range(1, int(epochs) + 1):
         ep_t0 = time.perf_counter()
@@ -1585,7 +1914,7 @@ def train_and_eval_negative_dates(
             if use_cust_cycle
             else iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
         )
-        for _raw_idx, (global_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu) in _iter_prefetched_batches(
+        for _raw_idx, (global_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu, span_cpu) in _iter_prefetched_batches(
             batch_iter,
             _build_cpu_batch,
             num_workers=eff_workers,
@@ -1594,6 +1923,9 @@ def train_and_eval_negative_dates(
             opt.zero_grad(set_to_none=True)
             valid_batch_mask = vbm_cpu.to(dev, non_blocking=on_cuda) if vbm_cpu is not None else None
             inp, meta_b = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=on_cuda)
+            if span_cpu is not None:
+                inp["cust_span_feats"] = span_cpu["cust_span_feats"].to(dev, non_blocking=on_cuda)
+                inp["item_repl_params"] = span_cpu["item_repl_params"].to(dev, non_blocking=on_cuda)
             mh_b = (
                 move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=on_cuda)
                 if mh_cpu is not None
@@ -1607,12 +1939,13 @@ def train_and_eval_negative_dates(
                 neg_mask_1d = meta_b["is_negative_date"].bool()
                 pos_mask_1d = ~neg_mask_1d
                 pos_valid_mask = pos_mask_1d if valid_batch_mask is None else (pos_mask_1d & valid_batch_mask.bool())
-                ret_valid_mask = (~meta_b["first_observed"].bool())
+                ret_valid_mask = ~meta_b["first_observed"].bool()
                 if valid_batch_mask is not None:
                     ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
 
-                # 1. Pure conditional 1d ranking (0.7*BCE + 1.0*RCR):
-                #    Main on all returning buy days; Option A strictly on unseen-positive buy days (0% empty dilution)
+                # 1. Pure conditional 1d ranking (BCE + RCR) with ZERO negative-date distortion:
+                #    - Main (`esmm_cond_main_logits`) trains on ALL returning real purchases (`pos_valid_mask`).
+                #    - Option A (`esmm_cond_unseen_logits`) trains strictly on purchases with >= 1 unseen item.
                 loss_dict = compute_wave2_weighted_separated_losses(
                     main_logits=res["esmm_cond_main_logits"],
                     main_aux_60d_logits=(
@@ -1652,11 +1985,13 @@ def train_and_eval_negative_dates(
                     is_negative_date=None,
                     include_all_negative_in_unseen=False,
                     unseen_zero_target_bce_mask=False,
+                    main_seen_only_mask=(separated_main and option_a),
                 )
                 loss = loss_dict["loss"]
                 assert loss is not None
 
-                # 2. Exact discrete 1d gate BCE: p_order (all returning dates) + p_any_unseen (returning buy dates)
+                # 2. Exact discrete 1d gate BCE (updates ONLY esmm_order_head):
+                #    p_order on all returning dates + p_any_unseen on returning real purchase dates
                 if float(esmm_order_bce_weight) > 0.0 and res.get("esmm_order_logits") is not None:
                     loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
                         res["esmm_order_logits"][:, 0].float(),
@@ -1668,41 +2003,49 @@ def train_and_eval_negative_dates(
                     has_unseen_1d = (
                         meta_b["target_bn"].bool() & meta_b["unseen_bn"].bool() & meta_b["allowed_bn"].bool()
                     ).any(dim=-1)
+                    has_seen_1d = ((~meta_b["unseen_bn"].bool()) & meta_b["allowed_bn"].bool()).any(dim=-1)
                     loss = loss + float(esmm_unseen_gate_bce_weight) * esmm_order_bce_loss(
                         res["esmm_any_unseen_logits"][:, 0].float(),
                         has_unseen_1d.float(),
-                        ret_valid_mask & pos_mask_1d,
+                        ret_valid_mask & pos_mask_1d & has_seen_1d,
                         meta_b["sample_weight"],
                     )
 
-                # 3. End-to-end joint calibration BCE on p_order * p(item|order) across ALL dates (pos + neg)
+                # 3. End-to-end joint calibration BCE across returning dates (pos + neg; excludes 100%-pos cold-start 1d rows).
+                #    Because `Wave2BE2ERanker.forward()` detaches conditional logits inside `output.logits`
+                #    and `unseen_logits`, gradients flow ONLY into `esmm_order_head`.
+                #    Under separated targets, restrict Main joint loss strictly to seen eligible items (C1 & H1 fixes).
                 if esmm_joint_loss_fn is not None:
-                    joint_ld = compute_wave2_weighted_separated_losses(
-                        main_logits=res["output"].logits,
-                        main_aux_60d_logits=None,
-                        gen_unseen_logits=res["unseen_logits"] if option_a else None,
-                        gen_unseen_aux_60d_logits=None,
-                        allowed_bn=meta_b["allowed_bn"],
-                        unseen_bn=meta_b["unseen_bn"],
-                        target_bn=meta_b["target_bn"],
-                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
-                        full_window=torch.zeros_like(meta_b["first_observed"]),
-                        first_observed=meta_b["first_observed"],
-                        main_loss_fn=esmm_joint_loss_fn,
-                        main_aux_loss_fn=aux_loss_fn,
-                        unseen_next_loss_fn=esmm_joint_loss_fn,
-                        unseen_60d_loss_fn=unseen_60d_loss_fn,
-                        unseen_head_weight=unseen_head_weight,
-                        separated_main_targets=separated_main,
-                        sample_weight=meta_b["sample_weight"],
-                        static_shapes=True,
-                        valid_batch_mask=valid_batch_mask,
-                        is_negative_date=meta_b["is_negative_date"],
-                        include_all_negative_in_unseen=True,
-                        unseen_zero_target_bce_mask=False,
+                    allowed_1d = meta_b["allowed_bn"].bool()
+                    unseen_1d = meta_b["unseen_bn"].bool()
+                    target_1d = meta_b["target_bn"].bool()
+                    w_1d = (
+                        torch.ones((allowed_1d.size(0),), dtype=torch.float32, device=dev)
+                        if meta_b["sample_weight"] is None
+                        else meta_b["sample_weight"].to(device=dev, dtype=torch.float32)
                     )
-                    if joint_ld["loss"] is not None:
-                        loss = loss + joint_ld["loss"]
+                    w_ret_1d = torch.where(ret_valid_mask, w_1d, torch.zeros_like(w_1d))
+                    if separated_main:
+                        mask_jm_1d = allowed_1d & (~unseen_1d) & ret_valid_mask[:, None]
+                        y_jm_1d = (target_1d & (~unseen_1d)).float() * mask_jm_1d.float()
+                    else:
+                        mask_jm_1d = allowed_1d & ret_valid_mask[:, None]
+                        y_jm_1d = target_1d.float() * mask_jm_1d.float()
+                    loss = loss + esmm_joint_loss_fn(
+                        res["output"].logits.float(),
+                        y_jm_1d,
+                        candidate_mask=mask_jm_1d,
+                        sample_weight=w_ret_1d,
+                    )["loss"]
+                    if option_a and res.get("unseen_logits") is not None:
+                        mask_ju_1d = allowed_1d & unseen_1d & ret_valid_mask[:, None]
+                        y_ju_1d = (target_1d & unseen_1d).float() * mask_ju_1d.float()
+                        loss = loss + float(unseen_head_weight) * esmm_joint_loss_fn(
+                            res["unseen_logits"].float(),
+                            y_ju_1d,
+                            candidate_mask=mask_ju_1d,
+                            sample_weight=w_ret_1d,
+                        )["loss"]
             else:
                 loss_dict = compute_wave2_weighted_separated_losses(
                     main_logits=res["output"].logits,
@@ -1748,6 +2091,20 @@ def train_and_eval_negative_dates(
                 assert loss is not None
 
             if mh_b is not None and item_horizon_loss_fn is not None:
+                esmm_h_gate_sw: Optional[torch.Tensor] = None
+                if use_esmm and eff_train_neg_keep_rate is not None:
+                    w_base_mh = (
+                        meta_b["sample_weight"].to(device=dev, dtype=torch.float32)
+                        if meta_b["sample_weight"] is not None
+                        else torch.ones((meta_b["allowed_bn"].size(0),), dtype=torch.float32, device=dev)
+                    )
+                    # Exact bounded Horvitz-Thompson IPW for h=1..4 future-span gates under 1d case-control sampling:
+                    # downweights Y_0=1 rows by q_- so P_real(Y_h=1 | x) is estimated unbiasedly with weight in [q_-, 1.0].
+                    esmm_h_gate_sw = w_base_mh * torch.where(
+                        ~meta_b["is_negative_date"].bool(),
+                        eff_train_neg_keep_rate,
+                        1.0,
+                    )
                 mh_item_loss = compute_multi_horizon_item_losses(
                     main_horizon_logits=res.get("item_horizon_logits"),
                     unseen_horizon_logits=res.get("unseen_item_horizon_logits") if option_a else None,
@@ -1777,10 +2134,9 @@ def train_and_eval_negative_dates(
                         res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
                     ),
                     esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
-                    esmm_horizon_order_bce_weight=float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
-                    esmm_horizon_unseen_gate_bce_weight=(
-                        float(esmm_horizon_unseen_gate_bce_weight) if use_esmm else 0.0
-                    ),
+                    esmm_horizon_order_bce_weight=(eff_esmm_h_ord_ws if use_esmm else 0.0),
+                    esmm_horizon_unseen_gate_bce_weight=(eff_esmm_h_un_ws if use_esmm else 0.0),
+                    esmm_horizon_gate_sample_weight=esmm_h_gate_sw,
                 )
                 loss = loss + mh_item_loss
                 if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
@@ -1804,14 +2160,23 @@ def train_and_eval_negative_dates(
 
             if use_device_accum:
                 loss.backward()
-                grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
-                if on_tpu:
-                    tpu_optimizer_step(opt, dev)
+                if esmm_gate_param_ids:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(backbone_clip_params, STAGE2_GRAD_CLIP_NORM)
+                    ord_gn = (
+                        torch.nn.utils.clip_grad_norm_(esmm_order_gate_params, STAGE2_GRAD_CLIP_NORM)
+                        if esmm_order_gate_params
+                        else None
+                    )
+                    un_gn = (
+                        torch.nn.utils.clip_grad_norm_(esmm_unseen_gate_params, STAGE2_GRAD_CLIP_NORM)
+                        if esmm_unseen_gate_params
+                        else None
+                    )
                 else:
-                    opt.step()
-                    assert dev_nonfinite is not None
-                    dev_nonfinite = dev_nonfinite | (~torch.isfinite(loss.detach())) | (~torch.isfinite(grad_norm.detach()))
+                    grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
+                    ord_gn = un_gn = None
                 assert dev_loss_sum is not None
+                # Accumulate scalar metrics BEFORE `tpu_optimizer_step` so they fuse into the same XLA step graph.
                 dev_loss_sum = dev_loss_sum + loss.detach()
                 dev_steps += 1
                 if loss_dict["main_loss"] is not None:
@@ -1822,6 +2187,17 @@ def train_and_eval_negative_dates(
                     assert dev_opt_a_loss_sum is not None
                     dev_opt_a_loss_sum = dev_opt_a_loss_sum + loss_dict["option_a_loss"].detach()
                     dev_opt_a_steps += 1
+                if on_tpu:
+                    tpu_optimizer_step(opt, dev)
+                else:
+                    opt.step()
+                    assert dev_nonfinite is not None
+                    nf_step = (~torch.isfinite(loss.detach())) | (~torch.isfinite(grad_norm.detach()))
+                    if ord_gn is not None:
+                        nf_step = nf_step | (~torch.isfinite(ord_gn.detach()))
+                    if un_gn is not None:
+                        nf_step = nf_step | (~torch.isfinite(un_gn.detach()))
+                    dev_nonfinite = dev_nonfinite | nf_step
                 # Periodic non-finite guard on CUDA (every 500 steps -> ~4 syncs/epoch instead of ~10,000+)
                 if on_cuda and dev_nonfinite is not None and (dev_steps % 500 == 0):
                     if bool(dev_nonfinite.item()):
@@ -1830,9 +2206,23 @@ def train_and_eval_negative_dates(
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
                 loss.backward()
-                grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
-                if not bool(torch.isfinite(grad_norm)):
-                    raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}: {grad_norm}")
+                if esmm_gate_param_ids:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(backbone_clip_params, STAGE2_GRAD_CLIP_NORM)
+                    ok_gn = bool(torch.isfinite(grad_norm))
+                    if esmm_order_gate_params:
+                        ok_gn = ok_gn and bool(
+                            torch.isfinite(torch.nn.utils.clip_grad_norm_(esmm_order_gate_params, STAGE2_GRAD_CLIP_NORM))
+                        )
+                    if esmm_unseen_gate_params:
+                        ok_gn = ok_gn and bool(
+                            torch.isfinite(torch.nn.utils.clip_grad_norm_(esmm_unseen_gate_params, STAGE2_GRAD_CLIP_NORM))
+                        )
+                    if not ok_gn:
+                        raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}")
+                else:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
+                    if not bool(torch.isfinite(grad_norm)):
+                        raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}: {grad_norm}")
                 opt.step()
                 losses.append(float(loss.detach().cpu()))
                 if loss_dict["main_loss"] is not None:
@@ -1882,11 +2272,14 @@ def train_and_eval_negative_dates(
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
             amp=amp,
+            va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+            va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
         )
         ev = evaluate_pos_neg_scored(
             scored,
             va_pos_meta=va_pos_meta,
             compute_item_auc=compute_item_auc_per_epoch,
+            include_extra_prob_metrics=False,
         )
 
         raw_cm = ev["raw_combined"]["confident_prediction_metrics"]
@@ -1910,6 +2303,8 @@ def train_and_eval_negative_dates(
                 if prod_gap_prior is not None
                 else None
             ),
+            "train_neg_keep_rate": eff_train_neg_keep_rate,
+            "bayes_logit_shift_1d": bayes_logit_shift_1d,
             "metrics": ev,
             "model_state_dict": inf_state,
         }
@@ -1943,6 +2338,11 @@ def train_and_eval_negative_dates(
         platt_fit = ((sel_block.get("platt_oof_calibration") or {}).get("deployment_full_fit")) or {}
         platt_b_rep = platt_fit.get("b_repeat")
         platt_b_un = platt_fit.get("b_unseen")
+        platt_b_ord = platt_fit.get("b_order")
+        platt_b_ug = platt_fit.get("b_unseen_gate")
+        gate_m = ev.get("esmm_order_gate_metrics") or {}
+        gate_roc = gate_m.get("date_roc_auc")
+        gate_bce = gate_m.get("date_bce")
 
         ep_rec = {
             "epoch": ep,
@@ -1972,15 +2372,22 @@ def train_and_eval_negative_dates(
             "cal_oce_15": float(sel_cm["overconfidence_error_15"]),
             "cal_date_roc_auc_any_buy": sel_cm["date_buy_roc_auc_any_buy"],
             "cal_date_roc_auc_max_prob": sel_cm["date_buy_roc_auc_max_prob"],
+            "esmm_gate_roc_auc": None if gate_roc is None else float(gate_roc),
+            "esmm_gate_bce": None if gate_bce is None else float(gate_bce),
             "platt_b_repeat": None if platt_b_rep is None else float(platt_b_rep),
             "platt_b_unseen": None if platt_b_un is None else float(platt_b_un),
+            "platt_b_order": None if platt_b_ord is None else float(platt_b_ord),
+            "platt_b_unseen_gate": None if platt_b_ug is None else float(platt_b_ug),
         }
         epoch_history.append(ep_rec)
-        platt_str = (
-            f"Platt(b_rep={platt_b_rep:+.2f} b_un={platt_b_un:+.2f})"
-            if (platt_b_rep is not None and platt_b_un is not None)
-            else "Platt=n/a"
-        )
+        if platt_b_ord is not None:
+            platt_str = f"GatePlatt(b_ord={platt_b_ord:+.2f}" + (
+                f" b_ug={platt_b_ug:+.2f})" if platt_b_ug is not None else ")"
+            )
+        elif platt_b_rep is not None and platt_b_un is not None:
+            platt_str = f"Platt(b_rep={platt_b_rep:+.2f} b_un={platt_b_un:+.2f})"
+        else:
+            platt_str = "Platt=n/a"
         opt_a_loss_str = f"{ep_rec['option_a_loss']:.3f}" if opt_a_losses else "n/a"
         date_roc_str = (
             f"{ep_rec['cal_date_roc_auc_any_buy']:.4f}"
@@ -1992,6 +2399,11 @@ def train_and_eval_negative_dates(
             if ep_rec["cal_date_roc_auc_max_prob"] is not None
             else "n/a"
         )
+        gate_str = (
+            f" GateROC={gate_roc:.4f} GateBCE={gate_bce:.4f}"
+            if (gate_roc is not None and gate_bce is not None)
+            else ""
+        )
         print(
             f"[v2-neg:{run_name}] ep={ep:02d}/{epochs} "
             f"loss={ep_rec['loss']:.4f} (main={ep_rec['main_loss']:.3f} optA={opt_a_loss_str}) | "
@@ -2002,7 +2414,7 @@ def train_and_eval_negative_dates(
             f"RawNoisyOR_Neg={ep_rec['raw_noisy_or_neg_dates']:.3f} "
             f"RawFAR@0.5/0.8={ep_rec['raw_far@0.5']:.3f}/{ep_rec['raw_far@0.8']:.3f} | "
             f"CalBCE={ep_rec['cal_bce_all']:.5f} "
-            f"DateROC={date_roc_str} MaxP_ROC={maxp_roc_str} | {platt_str}",
+            f"DateROC={date_roc_str} MaxP_ROC={maxp_roc_str}{gate_str} | {platt_str}",
             flush=True,
         )
 
@@ -2032,7 +2444,7 @@ def train_and_eval_negative_dates(
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         eval_m = _make_wave2_model(shared_meta, model_cfg, training_aux=False, seed=seed, dev=dev)
         eval_m.load_state_dict(ck["model_state_dict"], strict=True)
-        want_mh_eval = multi_horizon_data is not None and getattr(eval_m, "item_horizon_head", None) is not None
+        want_mh_eval = multi_horizon_data is not None and int(getattr(eval_m, "num_item_future_horizons", 0)) > 0
         scored = score_combined_pos_neg_validation(
             eval_m,
             va_pos_meta=va_pos_meta,
@@ -2062,6 +2474,8 @@ def train_and_eval_negative_dates(
             amp=amp,
             va_pos_mh=(multi_horizon_data["pos_val"] if want_mh_eval else None),
             va_neg_mh=(multi_horizon_data["neg_val"] if want_mh_eval else None),
+            va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+            va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
         )
         ev_full = evaluate_pos_neg_scored(
             scored,
@@ -2087,6 +2501,7 @@ def train_and_eval_negative_dates(
                 fallback_cust_median_gap_days=fallback_cust_gap,
                 fallback_cust_std_gap_days=fallback_cust_std,
                 amp=amp,
+                bayes_logit_shift_1d=bayes_logit_shift_1d,
             )
         if want_mh_eval and scored.get("item_horizon_metrics") is not None:
             ev_full["item_horizon_metrics"] = scored["item_horizon_metrics"]
@@ -2136,8 +2551,12 @@ def train_and_eval_negative_dates(
             "recency_half_life_days": recency_half_life_days,
             "recency_min_weight": float(recency_min_weight),
             "multi_horizon_cycles": multi_horizon_data is not None,
+            "span_replenishment_enabled": bool(use_span_repl),
+            "top32_prm_reranker": bool(getattr(model, "top32_prm_reranker", False)),
             "item_horizon_bce_weight": float(item_horizon_bce_weight),
             "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
+            "item_horizon_bce_weights": list(eff_mh_bce_ws),
+            "item_horizon_listwise_weights": list(eff_mh_lw_ws),
             "esmm_order_gate": bool(use_esmm),
             "esmm_order_bce_weight": float(esmm_order_bce_weight) if use_esmm else 0.0,
             "esmm_unseen_gate_bce_weight": float(esmm_unseen_gate_bce_weight) if use_esmm else 0.0,
@@ -2145,6 +2564,11 @@ def train_and_eval_negative_dates(
             "esmm_horizon_order_bce_weight": float(esmm_horizon_order_bce_weight) if use_esmm else 0.0,
             "esmm_horizon_unseen_gate_bce_weight": float(esmm_horizon_unseen_gate_bce_weight) if use_esmm else 0.0,
             "esmm_horizon_joint_bce_weight": float(esmm_horizon_joint_bce_weight) if use_esmm else 0.0,
+            "esmm_horizon_order_bce_weights": (list(eff_esmm_h_ord_ws) if use_esmm else []),
+            "esmm_horizon_unseen_gate_bce_weights": (list(eff_esmm_h_un_ws) if use_esmm else []),
+            "esmm_horizon_joint_bce_weights": (list(eff_esmm_h_jnt_ws) if use_esmm else []),
+            "train_neg_keep_rate": eff_train_neg_keep_rate,
+            "bayes_logit_shift_1d": bayes_logit_shift_1d,
             "cust_cycle_bce_weight": float(cust_cycle_bce_weight),
             "cust_cycle_pair_weight": float(cust_cycle_pair_weight),
         },
@@ -2180,11 +2604,30 @@ def _infer_wave2_cfg_from_state(
 ) -> Dict[str, Any]:
     """Auto-detect legacy 42D/7D, 43D/8D, or 43D/11D feature dims, heads, memory depth, seq_len, & unseen head."""
     eff_cfg = dict(base_cfg)
+    eff_cfg["esmm_order_gate"] = any(
+        k.startswith("esmm_order_gate_head.") or k.startswith("esmm_order_head.") for k in state
+    )
+    eff_cfg["span_replenishment_enabled"] = ("main_span_out.weight" in state) or ("_span_one_hot_5d" in state)
+    eff_cfg["top32_prm_reranker"] = any(
+        k.startswith("main_prm_reranker.") or k.startswith("unseen_prm_reranker.") for k in state
+    )
     if "statistics_attention_weights" in state:
         w_shape = state["statistics_attention_weights"].shape
         inferred_heads = int(w_shape[0])
         inferred_cand = int(w_shape[1]) - 1
-        inferred_cust = int(w_shape[2]) - len(SEQ_5_ACTIVE_INDICES)
+        hist_stats_dim = len(SEQ_5_ACTIVE_INDICES) + (
+            NUM_HIST_SPAN_STATUS_FEATURES if eff_cfg["span_replenishment_enabled"] else 0
+        )
+        inferred_token0_cust = int(w_shape[2]) - hist_stats_dim
+        if eff_cfg["esmm_order_gate"] and eff_cfg["span_replenishment_enabled"]:
+            if inferred_token0_cust == 9 and inferred_cand == NUM_CAND_44_FEATURES:
+                inferred_cust = NUM_CUST_14_TIMING_FEATURES
+            elif inferred_token0_cust == 8 and inferred_cand == NUM_CAND_43_TIMING_FEATURES:
+                inferred_cust = NUM_CUST_11_TIMING_FEATURES
+            else:
+                inferred_cust = inferred_token0_cust
+        else:
+            inferred_cust = inferred_token0_cust
         eff_cfg["num_heads"] = inferred_heads
         eff_cfg["num_candidate_features"] = inferred_cand
         eff_cfg["num_pairwise_bias_features"] = inferred_cand
@@ -2215,9 +2658,10 @@ def _infer_wave2_cfg_from_state(
     )
     if "item_horizon_head.weight" in state:
         eff_cfg["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
+    elif eff_cfg["span_replenishment_enabled"]:
+        eff_cfg["num_item_future_horizons"] = int(state["_span_one_hot_5d"].numel()) - 1
     else:
         eff_cfg["num_item_future_horizons"] = 0
-    eff_cfg["esmm_order_gate"] = any(k.startswith("esmm_order_head.") for k in state)
     eff_cfg["num_cust_cycle_horizons"] = 0
     mlp_layer_ids = sorted(
         int(k.split(".")[1])
@@ -2230,7 +2674,19 @@ def _infer_wave2_cfg_from_state(
         mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
         d_m = int(eff_cfg.get("d_model", 128))
         n_c = int(eff_cfg.get("num_candidate_features", NUM_CAND_42_FEATURES))
-        extra_mlp = mlp_in - (3 * d_m + n_c)
+        has_legacy_one_hot = eff_cfg["span_replenishment_enabled"] and ("main_span_out.weight" not in state)
+        span_extra = (
+            (
+                NUM_MAIN_STATIC_REL_FEATURES
+                + 1
+                + NUM_MAIN_SPAN_REL_FEATURES
+                + (0 if eff_cfg["esmm_order_gate"] else NUM_CUST_SPAN_FEATURES)
+                + (int(state["_span_one_hot_5d"].numel()) if has_legacy_one_hot else 0)
+            )
+            if eff_cfg["span_replenishment_enabled"]
+            else 0
+        )
+        extra_mlp = mlp_in - (3 * d_m + n_c + span_extra)
         if extra_mlp <= 0:
             eff_cfg["cust_mlp_feature_indices"] = ()
         else:
@@ -2270,6 +2726,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     neg_va_cust_extra3: Optional[torch.Tensor] = None,
     calendar_bundle: Optional[Mapping[str, Any]] = None,
     multi_horizon_data: Optional[Mapping[str, Any]] = None,
+    span_replenishment_data: Optional[Mapping[str, Any]] = None,
     model_cfg: Mapping[str, Any] = DEFAULT_NEG_DATES_MODEL_CFG,
     gap_priors: Optional[Mapping[str, Any]] = None,
     neg_manifest: Optional[Mapping[str, Any]] = None,
@@ -2312,7 +2769,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
     model.load_state_dict(strip_wave2b_training_aux(state), strict=True)
     prod_inputs_dev = _to_dev_prod_inputs(shared_meta["prod_inputs"], dev)
 
-    want_mh_eval = multi_horizon_data is not None and getattr(model, "item_horizon_head", None) is not None
+    want_mh_eval = multi_horizon_data is not None and int(getattr(model, "num_item_future_horizons", 0)) > 0
     use_bf16 = bool(amp and supports_native_bf16(dev))
     scored = score_combined_pos_neg_validation(
         model,
@@ -2343,7 +2800,22 @@ def evaluate_existing_checkpoint_on_neg_dates(
         amp=amp,
         va_pos_mh=(multi_horizon_data["pos_val"] if want_mh_eval else None),
         va_neg_mh=(multi_horizon_data["neg_val"] if want_mh_eval else None),
+        va_pos_span=(
+            span_replenishment_data["pos_val"]
+            if (span_replenishment_data is not None and getattr(model, "span_replenishment_enabled", False))
+            else None
+        ),
+        va_neg_span=(
+            span_replenishment_data["neg_val"]
+            if (span_replenishment_data is not None and getattr(model, "span_replenishment_enabled", False))
+            else None
+        ),
     )
+    ck_bayes_shift = ck.get("bayes_logit_shift_1d") if isinstance(ck, Mapping) else None
+    if ck_bayes_shift is None and neg_manifest is not None:
+        tr_stats = (neg_manifest.get("sampling_stats") or {}).get("train") or {}
+        if tr_stats.get("sampling_mode") == "uniform_calendar":
+            ck_bayes_shift = tr_stats.get("bayes_logit_shift_1d")
     ev = evaluate_pos_neg_scored(scored, va_pos_meta=va_pos_meta, compute_item_auc=True)
     if calendar_bundle is not None:
         ev["returning_calendar_eval"] = evaluate_on_returning_calendar(
@@ -2363,6 +2835,7 @@ def evaluate_existing_checkpoint_on_neg_dates(
             fallback_cust_median_gap_days=fallback_cust_gap,
             fallback_cust_std_gap_days=fallback_cust_std,
             amp=amp,
+            bayes_logit_shift_1d=(None if ck_bayes_shift is None else float(ck_bayes_shift)),
         )
     if want_mh_eval and scored.get("item_horizon_metrics") is not None:
         ev["item_horizon_metrics"] = scored["item_horizon_metrics"]
@@ -2389,6 +2862,9 @@ def evaluate_existing_checkpoint_on_neg_dates(
             "seq_len": int(eff_cfg.get("seq_len", 32)),
             "option_a_unseen_head": bool(eff_cfg.get("option_a_unseen_head", True)),
             "num_item_future_horizons": int(eff_cfg.get("num_item_future_horizons", 0)),
+            "esmm_order_gate": bool(eff_cfg.get("esmm_order_gate", False)),
+            "span_replenishment_enabled": bool(eff_cfg.get("span_replenishment_enabled", False)),
+            "top32_prm_reranker": bool(eff_cfg.get("top32_prm_reranker", False)),
         },
         "evaluation": ev,
     }
@@ -2443,6 +2919,15 @@ def main() -> None:
             "scoring MLP heads to AdamW instead of Muon (keeping towers, memory Transformer, and cross-attention in Muon)."
         ),
     )
+    parser.add_argument(
+        "--muon-towers-adamw",
+        action="store_true",
+        help=(
+            "When --optimizer muon is active, route the product tower and customer tower hidden matrices "
+            "(`product_tower`, `cust_text_proj`, `cust_tab_proj`, `token0_fusion`) to AdamW. Combinable with "
+            "--muon-heads-adamw, leaving only the memory Transformer and cross-attention in Muon."
+        ),
+    )
     parser.add_argument("--momentum", type=float, default=0.9, help="Momentum for SGDM.")
     parser.add_argument("--weight-decay", type=float, default=None, help="Weight decay (default: 1e-2 adamw, 1e-4 sgdm).")
     parser.add_argument("--nesterov", action="store_true", help="Enable Nesterov momentum for SGDM.")
@@ -2459,6 +2944,15 @@ def main() -> None:
         help="Optional explicit N_neg/N_pos override (overrides --neg-share).",
     )
     parser.add_argument("--pre-due-negative-fraction", type=float, default=0.5)
+    parser.add_argument(
+        "--uniform-calendar-neg",
+        action="store_true",
+        help=(
+            "Sample negative dates uniformly without replacement across all eligible returning trading days "
+            "(zero future-interval peeking or next_buf conditioning). Enables exact Bayes log-odds shift "
+            "`+log(q_-)` on `esmm_order_logits[:, 0]` and bounded Horvitz-Thompson IPW on future-span gates."
+        ),
+    )
     parser.add_argument("--min-days-after-prev-purchase", type=int, default=1)
     parser.add_argument("--min-days-before-next-purchase", type=int, default=3)
     parser.add_argument("--min-gap-fraction-before-next", type=float, default=0.2)
@@ -2530,20 +3024,67 @@ def main() -> None:
     parser.add_argument("--item-horizon-bce-weight", type=float, default=0.15)
     parser.add_argument("--item-horizon-listwise-weight", type=float, default=0.15)
     parser.add_argument(
+        "--item-horizon-bce-weights",
+        type=str,
+        default=None,
+        help="Optional 4 comma-separated per-horizon BCE weights for (1_7d, 8_16d, 17_30d, 31_60d), e.g. '0.34,0.23,0.18,0.13'.",
+    )
+    parser.add_argument(
+        "--item-horizon-listwise-weights",
+        type=str,
+        default=None,
+        help="Optional 4 comma-separated per-horizon listwise/RCR weights for (1_7d, 8_16d, 17_30d, 31_60d), e.g. '0.42,0.29,0.22,0.15'.",
+    )
+    parser.add_argument(
+        "--span-replenishment-features",
+        action="store_true",
+        help=(
+            "Enable smooth continuous 5-span customer & item replenishment features (`span_replenishment_v1`: "
+            "lapse-weighted expected purchases, today due-z, sum item expected, and gap-std survival across "
+            "1d, 1-7d, 8-16d, 17-30d, 31-60d) aligned per span in Main, Option A, and ESMM gate."
+        ),
+    )
+    parser.add_argument(
+        "--top32-prm-reranker",
+        action="store_true",
+        help=(
+            "Enable separate 2-step sequential Top-32 Contender PRM reranker (Step 1: Clone Suppression -> "
+            "Step 2: Co-Purchase with zero-value `none` sink tokens and zero-init bounded tanh residuals) on Main & Option A."
+        ),
+    )
+    parser.add_argument(
         "--esmm-order-gate",
         action="store_true",
         help=(
-            "Enable Zero-Inflated / ESMM factorization P(item in span h) = p_order(h) * p(item | order in span h). "
-            "Supervises p_order across all dates, conditional Main/Option A BCE+RCR strictly on positive dates, "
-            "and joint end-to-end calibration BCE across all dates."
+            "Enable stop-gradient-isolated Dual-Gate Per-Span ESMM: Main trains on all returning real orders, "
+            "Option A strictly on unseen-containing orders, and esmm_order_head trains on all days with zero "
+            "negative-date gradient traveling into Main or Option A."
         ),
     )
     parser.add_argument("--esmm-order-bce-weight", type=float, default=0.5)
     parser.add_argument("--esmm-unseen-gate-bce-weight", type=float, default=0.25)
-    parser.add_argument("--esmm-joint-bce-weight", type=float, default=0.35)
+    parser.add_argument("--esmm-joint-bce-weight", type=float, default=0.0)
     parser.add_argument("--esmm-horizon-order-bce-weight", type=float, default=0.15)
     parser.add_argument("--esmm-horizon-unseen-gate-bce-weight", type=float, default=0.075)
-    parser.add_argument("--esmm-horizon-joint-bce-weight", type=float, default=0.075)
+    parser.add_argument("--esmm-horizon-joint-bce-weight", type=float, default=0.0)
+    parser.add_argument(
+        "--esmm-horizon-order-bce-weights",
+        type=str,
+        default=None,
+        help="Optional 4 comma-separated per-horizon p_order gate BCE weights, e.g. '0.29,0.20,0.15,0.11'.",
+    )
+    parser.add_argument(
+        "--esmm-horizon-unseen-gate-bce-weights",
+        type=str,
+        default=None,
+        help="Optional 4 comma-separated per-horizon p_any_unseen gate BCE weights, e.g. '0.14,0.10,0.08,0.05'.",
+    )
+    parser.add_argument(
+        "--esmm-horizon-joint-bce-weights",
+        type=str,
+        default=None,
+        help="Optional 4 comma-separated per-horizon joint calibration BCE weights, e.g. '0.17,0.12,0.09,0.06'.",
+    )
     parser.add_argument("--cust-cycle-bce-weight", type=float, default=0.0)
     parser.add_argument("--cust-cycle-pair-weight", type=float, default=0.0)
     parser.add_argument("--recency-half-life", type=float, default=365.0)
@@ -2556,13 +3097,13 @@ def main() -> None:
         "--num-workers",
         type=int,
         default=None,
-        help="Background CPU batch-prefetch worker threads (default: 2 on CUDA, 0 on CPU/MPS/TPU).",
+        help="Background CPU batch-prefetch worker threads (default: 2-4 on CUDA/TPU, 0 on CPU/MPS).",
     )
     parser.add_argument(
         "--prefetch-batches",
         type=int,
-        default=4,
-        help="Number of prefetched batches queued ahead in pinned host memory (default: 4).",
+        default=6,
+        help="Number of prefetched batches queued ahead in host memory (default: 6).",
     )
     parser.add_argument("--in-memory", action="store_true")
     parser.add_argument("--sync-dir", type=Path, default=None)
@@ -2591,6 +3132,7 @@ def main() -> None:
     shared_companies = load_enriched_companies(
         RAW_CUSTOMERS_PATH, purchases=shared_dev_purchases, minimum_purchases=0
     )
+    neg_sampling_mode = "uniform_calendar" if args.uniform_calendar_neg else "stratified"
     neg_cache_dir, neg_manifest = build_or_load_negative_date_cache(
         dev_purchases=shared_dev_purchases,
         companies=shared_companies,
@@ -2603,6 +3145,7 @@ def main() -> None:
         max_gap_fraction_after_prev=args.max_gap_fraction_after_prev,
         max_buffer_days=args.max_buffer_days,
         seed=args.seed,
+        sampling_mode=neg_sampling_mode,
     )
     cal_cache_dir: Optional[Path] = None
     cal_manifest: Optional[Dict[str, Any]] = None
@@ -2661,9 +3204,22 @@ def main() -> None:
         flush=True,
     )
 
+    def _parse_h_weights(raw: Optional[str]) -> Optional[Tuple[float, ...]]:
+        if raw is None or not str(raw).strip():
+            return None
+        vals = tuple(float(x.strip()) for x in str(raw).split(",") if x.strip())
+        if len(vals) != NUM_ITEM_FUTURE_HORIZONS:
+            raise ValueError(f"Expected {NUM_ITEM_FUTURE_HORIZONS} comma-separated horizon weights, got {raw!r}")
+        return vals
+
     use_due = not bool(args.no_due_delta_features)
     use_rr44 = bool(args.repeat_rich_features) and use_due
     use_mh = bool(args.multi_horizon_cycles)
+    if bool(args.span_replenishment_features) and not use_mh:
+        raise ValueError("--span-replenishment-features requires --multi-horizon-cycles (5 spans: 1d..31-60d).")
+    if bool(args.span_replenishment_features) and not use_due:
+        raise ValueError("--span-replenishment-features cannot be combined with --no-due-delta-features.")
+    use_span_repl = bool(args.span_replenishment_features) and use_mh and use_due
     enable_cust_cycle = use_mh and (float(args.cust_cycle_bce_weight) > 0.0 or float(args.cust_cycle_pair_weight) > 0.0)
     model_cfg = {
         **DEFAULT_NEG_DATES_MODEL_CFG,
@@ -2681,8 +3237,8 @@ def main() -> None:
             NUM_CAND_44_FEATURES if use_rr44 else (NUM_CAND_43_TIMING_FEATURES if use_due else NUM_CAND_42_FEATURES)
         ),
         "cust_mlp_feature_indices": (
-            (0, 1, 2)
-            if (bool(args.esmm_order_gate) and use_due)
+            ()
+            if bool(args.esmm_order_gate)
             else (
                 CUST_14_REPLENISHMENT_MLP_INDICES
                 if use_rr44
@@ -2693,20 +3249,25 @@ def main() -> None:
         "num_item_future_horizons": NUM_ITEM_FUTURE_HORIZONS if use_mh else 0,
         "num_cust_cycle_horizons": NUM_CUST_CYCLE_HORIZONS if enable_cust_cycle else 0,
         "esmm_order_gate": bool(args.esmm_order_gate),
+        "span_replenishment_enabled": bool(use_span_repl),
+        "top32_prm_reranker": bool(args.top32_prm_reranker),
     }
 
     mh_data: Optional[Dict[str, Any]] = None
     mh_manifest: Optional[Dict[str, Any]] = None
     need_mh_cache = use_mh
     need_rr44_cache = use_rr44
+    need_span_cache = use_span_repl
     if args.eval_checkpoint is not None and args.eval_checkpoint.is_file():
         _ck_peek = torch.load(args.eval_checkpoint, map_location="cpu", weights_only=False)
         _st_peek = _ck_peek["model_state_dict"] if isinstance(_ck_peek, Mapping) and "model_state_dict" in _ck_peek else _ck_peek
         if isinstance(_st_peek, Mapping):
-            if "item_horizon_head.weight" in _st_peek:
+            if "item_horizon_head.weight" in _st_peek or "_span_one_hot_5d" in _st_peek:
                 need_mh_cache = True
             if "statistics_attention_weights" in _st_peek and int(_st_peek["statistics_attention_weights"].shape[1]) - 1 == NUM_CAND_44_FEATURES:
                 need_rr44_cache = True
+            if "_span_one_hot_5d" in _st_peek:
+                need_span_cache = True
     if need_mh_cache:
         mh_dir, mh_manifest = build_or_load_multi_horizon_cache(
             shared_meta=shared_meta,
@@ -2743,6 +3304,27 @@ def main() -> None:
             calendar_bundle["neg_va_cust_extra3"] = rr_cust["cal_neg_val"]
             calendar_bundle["neg_va_item_last10_mm"] = rr_item["cal_neg_val"]
 
+    span_manifest: Optional[Dict[str, Any]] = None
+    span_data: Optional[Dict[str, Any]] = None
+    if need_span_cache:
+        span_splits: Dict[str, Mapping[str, Any]] = {
+            "pos_train": tr_meta,
+            "pos_val": va_meta,
+            "neg_train": neg_tr_meta,
+            "neg_val": neg_va_meta,
+        }
+        if calendar_bundle is not None:
+            span_splits["cal_neg_val"] = calendar_bundle["neg_va_meta"]
+        span_dir, span_manifest = build_or_load_span_replenishment_cache(
+            shared_meta=shared_meta,
+            priors=gap_priors,
+            splits=span_splits,
+        )
+        span_loaded = load_span_replenishment_cache(span_dir, list(span_splits.keys()))
+        span_data = {k: span_loaded[k] for k in ("pos_train", "pos_val", "neg_train", "neg_val")}
+        if calendar_bundle is not None:
+            calendar_bundle["neg_va_span"] = span_loaded["cal_neg_val"]
+
     if args.eval_checkpoint is not None:
         out_p = args.eval_out or (EVIDENCE_ROOT / f"eval_neg_dates_{args.eval_checkpoint.stem}.json")
         report = evaluate_existing_checkpoint_on_neg_dates(
@@ -2763,6 +3345,7 @@ def main() -> None:
             neg_va_cust_extra3=neg_va_ce3,
             calendar_bundle=calendar_bundle,
             multi_horizon_data=mh_data,
+            span_replenishment_data=span_data,
             model_cfg=model_cfg,
             gap_priors=gap_priors,
             neg_manifest=neg_manifest,
@@ -2809,8 +3392,11 @@ def main() -> None:
         neg_va_cust_extra3=neg_va_ce3,
         calendar_bundle=calendar_bundle,
         multi_horizon_data=mh_data,
+        span_replenishment_data=span_data,
         item_horizon_bce_weight=args.item_horizon_bce_weight,
         item_horizon_listwise_weight=args.item_horizon_listwise_weight,
+        item_horizon_bce_weights=_parse_h_weights(args.item_horizon_bce_weights),
+        item_horizon_listwise_weights=_parse_h_weights(args.item_horizon_listwise_weights),
         cust_cycle_bce_weight=args.cust_cycle_bce_weight,
         cust_cycle_pair_weight=args.cust_cycle_pair_weight,
         esmm_order_bce_weight=args.esmm_order_bce_weight,
@@ -2819,6 +3405,14 @@ def main() -> None:
         esmm_horizon_order_bce_weight=args.esmm_horizon_order_bce_weight,
         esmm_horizon_unseen_gate_bce_weight=args.esmm_horizon_unseen_gate_bce_weight,
         esmm_horizon_joint_bce_weight=args.esmm_horizon_joint_bce_weight,
+        esmm_horizon_order_bce_weights=_parse_h_weights(args.esmm_horizon_order_bce_weights),
+        esmm_horizon_unseen_gate_bce_weights=_parse_h_weights(args.esmm_horizon_unseen_gate_bce_weights),
+        esmm_horizon_joint_bce_weights=_parse_h_weights(args.esmm_horizon_joint_bce_weights),
+        train_neg_keep_rate=(
+            (neg_manifest.get("sampling_stats") or {}).get("train", {}).get("neg_keep_rate")
+            if args.uniform_calendar_neg
+            else None
+        ),
         model_cfg=model_cfg,
         gap_priors=gap_priors,
         out_dir=out_dir,
@@ -2833,6 +3427,7 @@ def main() -> None:
         muon_momentum=args.muon_momentum,
         muon_ns_steps=args.muon_ns_steps,
         muon_heads_adamw=args.muon_heads_adamw,
+        muon_towers_adamw=args.muon_towers_adamw,
         momentum=args.momentum,
         weight_decay=args.weight_decay,
         nesterov=args.nesterov,
@@ -2862,6 +3457,8 @@ def main() -> None:
         summary["multi_horizon_cache_manifest"] = mh_manifest
     if rr44_manifest is not None:
         summary["repeat_rich_cache_manifest"] = rr44_manifest
+    if span_manifest is not None:
+        summary["span_replenishment_cache_manifest"] = span_manifest
     evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
     atomic_json(summary, evidence_path, overwrite=True)
     sync_outputs_to_dir(args.sync_dir, (evidence_path,))

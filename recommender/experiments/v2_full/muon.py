@@ -37,28 +37,32 @@ def zeropower_via_newtonschulz5(
     eps: float = 1e-7,
     use_bf16_on_cuda: bool = True,
 ) -> torch.Tensor:
-    """Compute approximate orthogonal polar factor U V^T of a 2D matrix via 5-step Newton-Schulz.
+    """Compute approximate orthogonal polar factor U V^T of 2D `(R, C)` or batched 3D `(K, R, C)` via NS-5.
 
-    Uses `bfloat16` on bf16-capable CUDA GPUs (Tensor Cores) and `float32` on CPU/MPS.
+    Uses native `bfloat16` on bf16-capable CUDA GPUs (Tensor Cores) AND Google TPUs (`xla`/`tpu` MXU),
+    and `float32` on CPU/MPS.
     """
-    if grad.ndim != 2:
-        raise ValueError(f"Newton-Schulz expects a 2D matrix, got shape {tuple(grad.shape)}")
+    if grad.ndim not in (2, 3):
+        raise ValueError(f"Newton-Schulz expects a 2D or batched 3D matrix, got shape {tuple(grad.shape)}")
     if steps < 1:
         raise ValueError(f"steps must be >= 1, got {steps}")
 
-    use_bf16 = (
-        use_bf16_on_cuda
-        and grad.device.type == "cuda"
-        and torch.cuda.is_bf16_supported(including_emulation=False)
+    dev_type = grad.device.type
+    use_bf16 = use_bf16_on_cuda and (
+        dev_type in ("xla", "tpu")
+        or (dev_type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False))
     )
     work_dtype = torch.bfloat16 if use_bf16 else torch.float32
     x = grad.to(dtype=work_dtype)
-    transposed = x.size(0) > x.size(1)
+    transposed = x.size(-2) > x.size(-1)
     if transposed:
         x = x.mT
 
-    # Normalize spectral norm <= 1 via Frobenius upper bound (zero-grad safe).
-    norm = x.norm().clamp_min(eps)
+    # Normalize spectral norm <= 1 via Frobenius upper bound (zero-grad safe, exact per matrix in 3D).
+    if x.ndim == 3:
+        norm = x.flatten(-2).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(eps)
+    else:
+        norm = x.norm().clamp_min(eps)
     x = x / norm
 
     for _ in range(int(steps)):
@@ -73,13 +77,29 @@ def zeropower_via_newtonschulz5(
 
 MUON_HEAD_PREFIXES: Tuple[str, ...] = (
     "mlp_blocks.",
+    "main_span_films.",
+    "main_span_out.",
     "option_a_head.",
     "unseen_head.",
     "main_head.",
     "item_horizon_head.",
     "aux_60d_head.",
     "esmm_order_head.",
+    "esmm_order_gate_head.",
+    "esmm_unseen_gate_head.",
     "customer_cycle_head.",
+    "main_prm_reranker.",
+    "unseen_prm_reranker.",
+)
+
+# Product + customer tower hidden matrices (embedding tables are always AdamW regardless).
+# `candidate_mlp.` only exists when `pure_v_query=False`; listing it is harmless otherwise.
+MUON_TOWER_PREFIXES: Tuple[str, ...] = (
+    "product_tower.",
+    "cust_text_proj.",
+    "cust_tab_proj.",
+    "token0_fusion.",
+    "candidate_mlp.",
 )
 
 
@@ -268,6 +288,9 @@ class HybridMuonAdamW(Optimizer):
                 rms_scale = float(group["rms_scale"])
                 qkv_chunks = int(group.get("qkv_chunks", 1))
 
+                muon_params: List[torch.Tensor] = []
+                muon_grads: List[torch.Tensor] = []
+                muon_bufs: List[torch.Tensor] = []
                 for p in group["params"]:
                     grad = p.grad
                     if grad is None:
@@ -279,25 +302,96 @@ class HybridMuonAdamW(Optimizer):
                     if buf is None:
                         buf = torch.zeros_like(grad)
                         state["momentum_buffer"] = buf
+                    muon_params.append(p)
+                    muon_grads.append(grad)
+                    muon_bufs.append(buf)
 
-                    buf.lerp_(grad, 1.0 - beta)
-                    g_eff = grad.lerp(buf, beta) if nesterov else buf
+                if not muon_params:
+                    continue
 
+                dev0 = muon_params[0].device
+                is_cuda = dev0.type == "cuda"
+                is_tpu = dev0.type in ("xla", "tpu")
+
+                # Update momentum buffers (vectorized via _foreach on CUDA)
+                if is_cuda and len(muon_bufs) > 1:
+                    torch._foreach_lerp_(muon_bufs, muon_grads, 1.0 - beta)
+                    g_effs = torch._foreach_lerp(muon_grads, muon_bufs, beta) if nesterov else muon_bufs
+                else:
+                    g_effs = []
+                    for buf, grad in zip(muon_bufs, muon_grads):
+                        buf.lerp_(grad, 1.0 - beta)
+                        g_effs.append(grad.lerp(buf, beta) if nesterov else buf)
+
+                # Group same-shape matrices (splitting Q/K/V chunks & normalizing tall->wide) for batched 3D NS-5
+                buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[int, torch.Tensor, bool, int, int]]] = {}
+                for idx, (p, g_eff) in enumerate(zip(muon_params, g_effs)):
                     if qkv_chunks > 1:
-                        chunks = g_eff.chunk(qkv_chunks, dim=0)
-                        orth_chunks = [zeropower_via_newtonschulz5(c, steps=ns_steps) for c in chunks]
-                        upd = torch.cat(orth_chunks, dim=0)
-                        rows = chunks[0].size(0)
-                        cols = chunks[0].size(1)
+                        r_c = g_eff.size(0) // qkv_chunks
+                        c_c = g_eff.size(1)
+                        mats = g_eff.view(qkv_chunks, r_c, c_c)
+                        trans = r_c > c_c
+                        norm_mats = mats.mT if trans else mats
+                        bkey = (norm_mats.size(-2), norm_mats.size(-1), norm_mats.dtype, norm_mats.device)
+                        buckets.setdefault(bkey, []).append((idx, norm_mats, trans, r_c, c_c))
                     else:
-                        upd = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
-                        rows, cols = p.size(0), p.size(1)
+                        r_c, c_c = p.size(0), p.size(1)
+                        trans = r_c > c_c
+                        norm_mat = (g_eff.mT if trans else g_eff).unsqueeze(0)
+                        bkey = (norm_mat.size(-2), norm_mat.size(-1), norm_mat.dtype, norm_mat.device)
+                        buckets.setdefault(bkey, []).append((idx, norm_mat, trans, r_c, c_c))
 
-                    # Moonlight RMS scaling: matches AdamW's empirical ~0.2 update RMS so shared LR works cleanly.
-                    scale = rms_scale * math.sqrt(float(max(rows, cols)))
+                updates: List[Optional[torch.Tensor]] = [None] * len(muon_params)
+                scales: List[float] = [0.0] * len(muon_params)
+                for items in buckets.values():
+                    if len(items) == 1 and items[0][1].size(0) == 1:
+                        idx, mat_1, trans, r_c, c_c = items[0]
+                        orth = zeropower_via_newtonschulz5(mat_1.squeeze(0), steps=ns_steps)
+                        updates[idx] = (orth.mT if trans else orth).to(dtype=muon_params[idx].dtype)
+                        scales[idx] = rms_scale * math.sqrt(float(max(r_c, c_c)))
+                    else:
+                        stacked = torch.cat([it[1] for it in items], dim=0)  # (K_tot, R_min, C_max)
+                        orth_all = zeropower_via_newtonschulz5(stacked, steps=ns_steps)
+                        off = 0
+                        for idx, mat_k, trans, r_c, c_c in items:
+                            k_n = mat_k.size(0)
+                            orth_k = orth_all[off : off + k_n]
+                            off += k_n
+                            if trans:
+                                orth_k = orth_k.mT
+                            if qkv_chunks > 1:
+                                upd = orth_k.reshape(qkv_chunks * r_c, c_c)
+                            else:
+                                upd = orth_k.squeeze(0)
+                            updates[idx] = upd.to(dtype=muon_params[idx].dtype)
+                            scales[idx] = rms_scale * math.sqrt(float(max(r_c, c_c)))
+
+                if is_tpu:
+                    # Keep lr as a 0D device tensor on TPU so epoch LR changes cause ZERO XLA recompiles
+                    lr_t = group.get("_lr_t")
+                    if lr_t is None or lr_t.device != dev0:
+                        lr_t = torch.tensor(lr, dtype=torch.float32, device=dev0)
+                        group["_lr_t"] = lr_t
+                    elif group.get("_lr_val") != lr:
+                        lr_t.fill_(lr)
+                    group["_lr_val"] = lr
+                    decay_t = (1.0 - lr_t * wd) if wd != 0.0 else None
+                    for p, upd, sc in zip(muon_params, updates, scales):
+                        assert upd is not None
+                        if decay_t is not None:
+                            p.mul_(decay_t.to(dtype=p.dtype))
+                        p.add_(upd * (-sc * lr_t).to(dtype=p.dtype))
+                elif is_cuda and len(muon_params) > 1:
                     if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(upd.to(dtype=p.dtype), alpha=-lr * scale)
+                        torch._foreach_mul_(muon_params, 1.0 - lr * wd)
+                    scaled_upds = [u for u in updates if u is not None]
+                    torch._foreach_add_(muon_params, scaled_upds, scalars=[-lr * sc for sc in scales])
+                else:
+                    for p, upd, sc in zip(muon_params, updates, scales):
+                        assert upd is not None
+                        if wd != 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(upd, alpha=-lr * sc)
             else:
                 params_with_grad: List[torch.Tensor] = []
                 grads: List[torch.Tensor] = []
@@ -317,7 +411,7 @@ class HybridMuonAdamW(Optimizer):
                     if len(state) == 0:
                         state["step"] = (
                             torch.zeros((), dtype=torch.float32, device=p.device)
-                            if use_fused
+                            if (use_fused or p.device.type in ("xla", "tpu"))
                             else torch.zeros((), dtype=torch.float32)
                         )
                         state["exp_avg"] = torch.zeros_like(p)
@@ -327,6 +421,35 @@ class HybridMuonAdamW(Optimizer):
                     state_steps.append(state["step"])
 
                 if not params_with_grad:
+                    continue
+
+                dev0 = params_with_grad[0].device
+                if dev0.type in ("xla", "tpu"):
+                    # Device-resident step/lr AdamW on TPU: computes bias corrections ONCE per group,
+                    # zero CPU scalar syncs and zero epoch-boundary XLA recompilations!
+                    step_t = group.get("_step_t")
+                    if step_t is None or step_t.device != dev0:
+                        step_t = torch.zeros((), dtype=torch.float32, device=dev0)
+                        group["_step_t"] = step_t
+                    step_t.add_(1.0)
+                    lr_t = group.get("_lr_t")
+                    if lr_t is None or lr_t.device != dev0:
+                        lr_t = torch.tensor(lr, dtype=torch.float32, device=dev0)
+                        group["_lr_t"] = lr_t
+                    elif group.get("_lr_val") != lr:
+                        lr_t.fill_(lr)
+                    group["_lr_val"] = lr
+                    bc1 = 1.0 - (beta1 ** step_t)
+                    bc2_sqrt = torch.sqrt(1.0 - (beta2 ** step_t))
+                    step_size = lr_t / bc1
+                    decay_t = (1.0 - lr_t * wd) if wd != 0.0 else None
+                    for p, g, m, v in zip(params_with_grad, grads, exp_avgs, exp_avg_sqs):
+                        if decay_t is not None:
+                            p.mul_(decay_t.to(dtype=p.dtype))
+                        m.lerp_(g, 1.0 - beta1)
+                        v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                        denom = (v.sqrt() / bc2_sqrt.to(dtype=v.dtype)).add_(eps)
+                        p.add_(m / denom * (-step_size).to(dtype=p.dtype))
                     continue
 
                 # Only enable fused kernel when all tensors in this group live on CUDA with floating dtype.
