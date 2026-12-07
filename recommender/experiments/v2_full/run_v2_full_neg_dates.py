@@ -161,7 +161,9 @@ from .wave2b_models import (
     NUM_HIST_SPAN_STATUS_FEATURES,
     NUM_MAIN_SPAN_REL_FEATURES,
     NUM_MAIN_STATIC_REL_FEATURES,
+    NUM_PRODUCT_PAIRWISE_EDGES,
     Wave2BE2ERanker,
+    build_product_pairwise_edges,
     evaluate_pure_unseen_predictions,
     fit_oof_affine_unseen_blend,
     strip_wave2b_training_aux,
@@ -483,10 +485,12 @@ def _make_wave2_model(
     training_aux: bool,
     seed: int,
     dev: torch.device,
+    product_pairwise_edges: Optional[torch.Tensor] = None,
 ) -> Wave2BE2ERanker:
     vocabs = shared_meta["vocabs"]
     enrichment = shared_meta["enrichment"]
     n_demand = int(shared_meta["prod_inputs"]["demand_features"].shape[1])
+    n_bn_total = int(shared_meta["prod_inputs"]["demand_features"].shape[0])
     use_due = bool(model_cfg.get("include_due_delta_features", True))
     n_cand = int(
         model_cfg.get("num_candidate_features", NUM_CAND_43_FEATURES if use_due else NUM_CAND_42_FEATURES)
@@ -500,6 +504,14 @@ def _make_wave2_model(
         if (use_due and n_cust in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES))
         else ()
     )
+    use_hist_bias = bool(model_cfg.get("self_attn_hist_bias", False))
+    use_prm = bool(model_cfg.get("top32_prm_reranker", False))
+    use_prm_dec = bool(model_cfg.get("prm_decoupled", False)) and use_prm
+    use_prm_tg = bool(model_cfg.get("prm_tower_grad", False)) and use_prm_dec
+    eff_edges = product_pairwise_edges
+    if eff_edges is None and (use_hist_bias or use_prm_dec):
+        # Allocate matching-shape buffer so `load_state_dict(..., strict=True)` always binds sealed edges cleanly.
+        eff_edges = torch.zeros((n_bn_total, n_bn_total, NUM_PRODUCT_PAIRWISE_EDGES), dtype=torch.float16)
     return Wave2BE2ERanker(
         product_attr_vocab_sizes={k: len(v) for k, v in enrichment["product_vocabs"].items()},
         num_cities=len(vocabs["city_vocab"]) + 1,
@@ -528,7 +540,11 @@ def _make_wave2_model(
         cust_mlp_feature_indices=cust_mlp_idx,
         esmm_order_gate=bool(model_cfg.get("esmm_order_gate", False)),
         span_replenishment_enabled=bool(model_cfg.get("span_replenishment_enabled", False)),
-        top32_prm_reranker=bool(model_cfg.get("top32_prm_reranker", False)),
+        top32_prm_reranker=use_prm,
+        self_attn_hist_bias=use_hist_bias,
+        prm_decoupled=use_prm_dec,
+        prm_tower_grad=use_prm_tg,
+        product_pairwise_edges=eff_edges,
         seed=seed,
     ).to(dev)
 
@@ -1557,8 +1573,24 @@ def train_and_eval_negative_dates(
 
     torch.manual_seed(int(seed))
     np.random.seed(int(seed))
-    model = _make_wave2_model(shared_meta, model_cfg, training_aux=True, seed=seed, dev=dev)
+    want_pairwise_edges = bool(model_cfg.get("self_attn_hist_bias", False)) or (
+        bool(model_cfg.get("top32_prm_reranker", False)) and bool(model_cfg.get("prm_decoupled", False))
+    )
+    pairwise_edges = (
+        build_product_pairwise_edges(shared_meta["prod_inputs"], tr_pos_meta["target_bn"])
+        if want_pairwise_edges
+        else None
+    )
+    model = _make_wave2_model(
+        shared_meta,
+        model_cfg,
+        training_aux=True,
+        seed=seed,
+        dev=dev,
+        product_pairwise_edges=pairwise_edges,
+    )
     _apply_output_bias_init(model, init_output_bias)
+    use_prm_decoupled = bool(getattr(model, "prm_decoupled", False))
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     esmm_order_gate_params = (
         [
@@ -1574,10 +1606,23 @@ def train_and_eval_negative_dates(
         if bool(getattr(model, "esmm_order_gate", False))
         else []
     )
-    esmm_gate_param_ids = {id(p) for p in esmm_order_gate_params} | {id(p) for p in esmm_unseen_gate_params}
+    prm_clip_params = (
+        [
+            p
+            for n, p in model.named_parameters()
+            if p.requires_grad and (n.startswith("main_prm_reranker.") or n.startswith("unseen_prm_reranker."))
+        ]
+        if use_prm_decoupled
+        else []
+    )
+    isolated_clip_param_ids = (
+        {id(p) for p in esmm_order_gate_params}
+        | {id(p) for p in esmm_unseen_gate_params}
+        | {id(p) for p in prm_clip_params}
+    )
     backbone_clip_params = (
-        [p for p in trainable_params if id(p) not in esmm_gate_param_ids]
-        if esmm_gate_param_ids
+        [p for p in trainable_params if id(p) not in isolated_clip_param_ids]
+        if isolated_clip_param_ids
         else trainable_params
     )
     eff_train_neg_keep_rate: Optional[float] = (
@@ -1855,7 +1900,9 @@ def train_and_eval_negative_dates(
         f"optA_lw={eff_opt_a_lw}, aux60={model.aux_60d_enabled}, cust_cycle={use_cust_cycle}, "
         f"cfp_w={confident_fp_weight}(g={confident_fp_gamma}), "
         f"mh_bce={list(eff_mh_bce_ws)}, mh_lw={list(eff_mh_lw_ws)}, esmm={use_esmm}, "
-        f"span_repl={use_span_repl}, top32_prm={bool(getattr(model, 'top32_prm_reranker', False))}"
+        f"span_repl={use_span_repl}, top32_prm={bool(getattr(model, 'top32_prm_reranker', False))}, "
+        f"hist_bias={bool(getattr(model, 'self_attn_hist_bias', False))}, "
+        f"prm_dec={use_prm_decoupled}, prm_tgrad={bool(getattr(model, 'prm_tower_grad', False))}"
         + (
             f" | esmm_ws(ord={esmm_order_bce_weight},un_gate={esmm_unseen_gate_bce_weight},jnt={esmm_joint_bce_weight},"
             f"h_ord={list(eff_esmm_h_ord_ws)},h_un={list(eff_esmm_h_un_ws)},h_jnt={list(eff_esmm_h_jnt_ws)})"
@@ -2009,16 +2056,26 @@ def train_and_eval_negative_dates(
                     ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
 
                 # 1. Pure conditional 1d ranking (BCE + RCR) with ZERO negative-date distortion:
-                #    - Main (`esmm_cond_main_logits`) trains on ALL returning real purchases (`pos_valid_mask`).
-                #    - Option A (`esmm_cond_unseen_logits`) trains strictly on purchases with >= 1 unseen item.
+                #    - Main trains on ALL returning real purchases (`pos_valid_mask`).
+                #    - Option A trains strictly on purchases with >= 1 unseen item.
+                #    - Under `--prm-decoupled`, the base loss L(z0) supervises pre-PRM logits so Main,
+                #      Option A, Cross-Attention, and memory_encoder keep an exact T2-1 anchor, and a
+                #      separate L(z_final) supervises `z0.detach() + delta` (updating ONLY PRM, plus
+                #      ProductTower when `--prm-tower-grad` is enabled).
+                base_main_1d = res["prm_base_main_logits"] if use_prm_decoupled else res["esmm_cond_main_logits"]
+                base_unseen_1d = (
+                    (res["prm_base_unseen_logits"] if use_prm_decoupled else res["esmm_cond_unseen_logits"])
+                    if option_a
+                    else None
+                )
                 loss_dict = compute_wave2_weighted_separated_losses(
-                    main_logits=res["esmm_cond_main_logits"],
+                    main_logits=base_main_1d,
                     main_aux_60d_logits=(
                         res["aux_60d_logits"]
                         if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
                         else None
                     ),
-                    gen_unseen_logits=res["esmm_cond_unseen_logits"] if option_a else None,
+                    gen_unseen_logits=base_unseen_1d,
                     gen_unseen_aux_60d_logits=(
                         res["unseen_aux_60d_logits"]
                         if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
@@ -2054,6 +2111,35 @@ def train_and_eval_negative_dates(
                 )
                 loss = loss_dict["loss"]
                 assert loss is not None
+
+                if use_prm_decoupled:
+                    prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
+                        main_logits=res["esmm_cond_main_logits"],
+                        main_aux_60d_logits=None,
+                        gen_unseen_logits=res["esmm_cond_unseen_logits"] if option_a else None,
+                        gen_unseen_aux_60d_logits=None,
+                        allowed_bn=meta_b["allowed_bn"],
+                        unseen_bn=meta_b["unseen_bn"],
+                        target_bn=meta_b["target_bn"],
+                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
+                        full_window=torch.zeros_like(meta_b["first_observed"]),
+                        first_observed=meta_b["first_observed"],
+                        main_loss_fn=main_loss_fn,
+                        main_aux_loss_fn=None,
+                        unseen_next_loss_fn=unseen_next_loss_fn,
+                        unseen_60d_loss_fn=None,
+                        unseen_head_weight=unseen_head_weight,
+                        separated_main_targets=separated_main,
+                        sample_weight=meta_b["sample_weight"],
+                        static_shapes=True,
+                        valid_batch_mask=pos_valid_mask,
+                        is_negative_date=None,
+                        include_all_negative_in_unseen=False,
+                        unseen_zero_target_bce_mask=False,
+                        main_seen_only_mask=(separated_main and option_a),
+                    )
+                    assert prm_loss_1d_dict["loss"] is not None
+                    loss = loss + prm_loss_1d_dict["loss"]
 
                 # 2. Exact discrete 1d gate BCE (updates ONLY esmm_order_gate_head / esmm_unseen_gate_head):
                 #    p_order on returning dates with >= 1 eligible seen item (matches `has_seen` inference/eval bypass)
@@ -2113,14 +2199,20 @@ def train_and_eval_negative_dates(
                             sample_weight=w_ret_1d,
                         )["loss"]
             else:
+                base_main_1d = res["prm_base_main_logits"] if use_prm_decoupled else res["output"].logits
+                base_unseen_1d = (
+                    (res["prm_base_unseen_logits"] if use_prm_decoupled else res["unseen_logits"])
+                    if option_a
+                    else None
+                )
                 loss_dict = compute_wave2_weighted_separated_losses(
-                    main_logits=res["output"].logits,
+                    main_logits=base_main_1d,
                     main_aux_60d_logits=(
                         res["aux_60d_logits"]
                         if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
                         else None
                     ),
-                    gen_unseen_logits=res["unseen_logits"] if option_a else None,
+                    gen_unseen_logits=base_unseen_1d,
                     gen_unseen_aux_60d_logits=(
                         res["unseen_aux_60d_logits"]
                         if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
@@ -2155,6 +2247,33 @@ def train_and_eval_negative_dates(
                 )
                 loss = loss_dict["loss"]
                 assert loss is not None
+                if use_prm_decoupled:
+                    prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
+                        main_logits=res["output"].logits,
+                        main_aux_60d_logits=None,
+                        gen_unseen_logits=res["unseen_logits"] if option_a else None,
+                        gen_unseen_aux_60d_logits=None,
+                        allowed_bn=meta_b["allowed_bn"],
+                        unseen_bn=meta_b["unseen_bn"],
+                        target_bn=meta_b["target_bn"],
+                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
+                        full_window=torch.zeros_like(meta_b["first_observed"]),
+                        first_observed=meta_b["first_observed"],
+                        main_loss_fn=main_loss_fn,
+                        main_aux_loss_fn=None,
+                        unseen_next_loss_fn=unseen_next_loss_fn,
+                        unseen_60d_loss_fn=None,
+                        unseen_head_weight=unseen_head_weight,
+                        separated_main_targets=separated_main,
+                        sample_weight=meta_b["sample_weight"],
+                        static_shapes=use_static_loss,
+                        valid_batch_mask=valid_batch_mask,
+                        is_negative_date=meta_b["is_negative_date"],
+                        include_all_negative_in_unseen=True,
+                        unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+                    )
+                    assert prm_loss_1d_dict["loss"] is not None
+                    loss = loss + prm_loss_1d_dict["loss"]
 
             if mh_b is not None and item_horizon_loss_fn is not None:
                 esmm_h_gate_sw: Optional[torch.Tensor] = None
@@ -2173,9 +2292,41 @@ def train_and_eval_negative_dates(
                         eff_train_neg_keep_rate,
                         1.0,
                     )
+                base_mh_main = (
+                    res.get("prm_base_main_horizon_logits")
+                    if (use_prm_decoupled and not use_esmm)
+                    else res.get("item_horizon_logits")
+                )
+                base_mh_unseen = (
+                    (
+                        res.get("prm_base_unseen_horizon_logits")
+                        if (use_prm_decoupled and not use_esmm)
+                        else res.get("unseen_item_horizon_logits")
+                    )
+                    if option_a
+                    else None
+                )
+                base_esmm_cond_mh_main = (
+                    (
+                        res.get("prm_base_main_horizon_logits")
+                        if use_prm_decoupled
+                        else res.get("esmm_cond_item_horizon_logits")
+                    )
+                    if use_esmm
+                    else None
+                )
+                base_esmm_cond_mh_unseen = (
+                    (
+                        res.get("prm_base_unseen_horizon_logits")
+                        if use_prm_decoupled
+                        else res.get("esmm_cond_unseen_item_horizon_logits")
+                    )
+                    if (use_esmm and option_a)
+                    else None
+                )
                 mh_item_loss = compute_multi_horizon_item_losses(
-                    main_horizon_logits=res.get("item_horizon_logits"),
-                    unseen_horizon_logits=res.get("unseen_item_horizon_logits") if option_a else None,
+                    main_horizon_logits=base_mh_main,
+                    unseen_horizon_logits=base_mh_unseen,
                     item_targets=mh_b["mh_item_targets"],
                     item_valid=mh_b["mh_item_valid"],
                     allowed_bn=meta_b["allowed_bn"],
@@ -2197,10 +2348,8 @@ def train_and_eval_negative_dates(
                         if (use_esmm and res.get("esmm_any_unseen_logits") is not None)
                         else None
                     ),
-                    esmm_cond_main_horizon_logits=res.get("esmm_cond_item_horizon_logits") if use_esmm else None,
-                    esmm_cond_unseen_horizon_logits=(
-                        res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
-                    ),
+                    esmm_cond_main_horizon_logits=base_esmm_cond_mh_main,
+                    esmm_cond_unseen_horizon_logits=base_esmm_cond_mh_unseen,
                     esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
                     esmm_horizon_order_bce_weight=(eff_esmm_h_ord_ws if use_esmm else 0.0),
                     esmm_horizon_unseen_gate_bce_weight=(eff_esmm_h_un_ws if use_esmm else 0.0),
@@ -2209,6 +2358,42 @@ def train_and_eval_negative_dates(
                     esmm_horizon_unseen_gate_mean_weights=esmm_h_unseen_gate_mean_ws,
                 )
                 loss = loss + mh_item_loss
+                if use_prm_decoupled:
+                    prm_mh_item_loss = compute_multi_horizon_item_losses(
+                        main_horizon_logits=(None if use_esmm else res.get("item_horizon_logits")),
+                        unseen_horizon_logits=(
+                            None if use_esmm else (res.get("unseen_item_horizon_logits") if option_a else None)
+                        ),
+                        item_targets=mh_b["mh_item_targets"],
+                        item_valid=mh_b["mh_item_valid"],
+                        allowed_bn=meta_b["allowed_bn"],
+                        unseen_bn=meta_b["unseen_bn"],
+                        first_observed=meta_b["first_observed"],
+                        horizon_loss_fn=item_horizon_loss_fn,
+                        unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
+                        sample_weight=meta_b["sample_weight"],
+                        valid_batch_mask=valid_batch_mask,
+                        separated_main_targets=separated_main,
+                        unseen_head_weight=unseen_head_weight,
+                        # Pass detached `esmm_order_future_logits` with 0.0 gate weights so the ESMM conditional
+                        # ranking branch runs strictly on `z_final` without duplicating any gate BCE or joint loss.
+                        esmm_order_future_logits=(
+                            res["esmm_order_logits"][:, 1:].detach()
+                            if (use_esmm and res.get("esmm_order_logits") is not None)
+                            else None
+                        ),
+                        esmm_any_unseen_future_logits=None,
+                        esmm_cond_main_horizon_logits=(
+                            res.get("esmm_cond_item_horizon_logits") if use_esmm else None
+                        ),
+                        esmm_cond_unseen_horizon_logits=(
+                            res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
+                        ),
+                        esmm_horizon_joint_loss_fn=None,
+                        esmm_horizon_order_bce_weight=0.0,
+                        esmm_horizon_unseen_gate_bce_weight=0.0,
+                    )
+                    loss = loss + prm_mh_item_loss
                 if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
                     gids_np = all_tr_cust_group_ids[global_idx].copy()
                     if valid_batch_mask is not None:
@@ -2230,7 +2415,7 @@ def train_and_eval_negative_dates(
 
             if use_device_accum:
                 loss.backward()
-                if esmm_gate_param_ids:
+                if isolated_clip_param_ids:
                     grad_norm = torch.nn.utils.clip_grad_norm_(backbone_clip_params, STAGE2_GRAD_CLIP_NORM)
                     ord_gn = (
                         torch.nn.utils.clip_grad_norm_(esmm_order_gate_params, STAGE2_GRAD_CLIP_NORM)
@@ -2242,9 +2427,14 @@ def train_and_eval_negative_dates(
                         if esmm_unseen_gate_params
                         else None
                     )
+                    prm_gn = (
+                        torch.nn.utils.clip_grad_norm_(prm_clip_params, STAGE2_GRAD_CLIP_NORM)
+                        if prm_clip_params
+                        else None
+                    )
                 else:
                     grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, STAGE2_GRAD_CLIP_NORM)
-                    ord_gn = un_gn = None
+                    ord_gn = un_gn = prm_gn = None
                 assert dev_loss_sum is not None
                 # Accumulate scalar metrics BEFORE `tpu_optimizer_step` so they fuse into the same XLA step graph.
                 dev_loss_sum = dev_loss_sum + loss.detach()
@@ -2267,6 +2457,8 @@ def train_and_eval_negative_dates(
                         nf_step = nf_step | (~torch.isfinite(ord_gn.detach()))
                     if un_gn is not None:
                         nf_step = nf_step | (~torch.isfinite(un_gn.detach()))
+                    if prm_gn is not None:
+                        nf_step = nf_step | (~torch.isfinite(prm_gn.detach()))
                     dev_nonfinite = dev_nonfinite | nf_step
                 # Periodic non-finite guard on CUDA (every 500 steps -> ~4 syncs/epoch instead of ~10,000+)
                 if on_cuda and dev_nonfinite is not None and (dev_steps % 500 == 0):
@@ -2276,7 +2468,7 @@ def train_and_eval_negative_dates(
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
                 loss.backward()
-                if esmm_gate_param_ids:
+                if isolated_clip_param_ids:
                     grad_norm = torch.nn.utils.clip_grad_norm_(backbone_clip_params, STAGE2_GRAD_CLIP_NORM)
                     ok_gn = bool(torch.isfinite(grad_norm))
                     if esmm_order_gate_params:
@@ -2286,6 +2478,10 @@ def train_and_eval_negative_dates(
                     if esmm_unseen_gate_params:
                         ok_gn = ok_gn and bool(
                             torch.isfinite(torch.nn.utils.clip_grad_norm_(esmm_unseen_gate_params, STAGE2_GRAD_CLIP_NORM))
+                        )
+                    if prm_clip_params:
+                        ok_gn = ok_gn and bool(
+                            torch.isfinite(torch.nn.utils.clip_grad_norm_(prm_clip_params, STAGE2_GRAD_CLIP_NORM))
                         )
                     if not ok_gn:
                         raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}")
@@ -2656,6 +2852,9 @@ def train_and_eval_negative_dates(
             "multi_horizon_cycles": multi_horizon_data is not None,
             "span_replenishment_enabled": bool(use_span_repl),
             "top32_prm_reranker": bool(getattr(model, "top32_prm_reranker", False)),
+            "self_attn_hist_bias": bool(getattr(model, "self_attn_hist_bias", False)),
+            "prm_decoupled": bool(getattr(model, "prm_decoupled", False)),
+            "prm_tower_grad": bool(getattr(model, "prm_tower_grad", False)),
             "item_horizon_bce_weight": float(item_horizon_bce_weight),
             "item_horizon_listwise_weight": float(item_horizon_listwise_weight),
             "item_horizon_bce_weights": list(eff_mh_bce_ws),
@@ -2722,6 +2921,17 @@ def _infer_wave2_cfg_from_state(
     eff_cfg["span_replenishment_enabled"] = "main_span_out.weight" in state
     eff_cfg["top32_prm_reranker"] = any(
         k.startswith("main_prm_reranker.") or k.startswith("unseen_prm_reranker.") for k in state
+    )
+    eff_cfg["self_attn_hist_bias"] = "self_attn_pair_weights" in state
+    eff_cfg["prm_decoupled"] = bool(eff_cfg["top32_prm_reranker"]) and (
+        any(k.endswith(".cop_edge_weights") for k in state)
+        or (
+            "main_prm_reranker.clone_beta_cos" in state
+            and int(state["main_prm_reranker.clone_beta_cos"].ndim) == 2
+        )
+    )
+    eff_cfg["prm_tower_grad"] = bool(eff_cfg["prm_decoupled"]) and (
+        "main_prm_reranker.clone_edge_weights" not in state
     )
     if "statistics_attention_weights" in state:
         w_shape = state["statistics_attention_weights"].shape
@@ -2975,6 +3185,9 @@ def evaluate_existing_checkpoint_on_neg_dates(
             "esmm_order_gate": bool(eff_cfg.get("esmm_order_gate", False)),
             "span_replenishment_enabled": bool(eff_cfg.get("span_replenishment_enabled", False)),
             "top32_prm_reranker": bool(eff_cfg.get("top32_prm_reranker", False)),
+            "self_attn_hist_bias": bool(eff_cfg.get("self_attn_hist_bias", False)),
+            "prm_decoupled": bool(eff_cfg.get("prm_decoupled", False)),
+            "prm_tower_grad": bool(eff_cfg.get("prm_tower_grad", False)),
         },
         "evaluation": ev,
     }
@@ -3220,6 +3433,31 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--self-attn-hist-bias",
+        action="store_true",
+        help=(
+            "Add a 33x33 per-head self-attention bias inside `memory_encoder` using strictly dynamic/relational "
+            "signals static `v_bn` cannot compute: same-basket indicator, relative inter-event gap, train-only "
+            "same-basket PMI, and 4 current-as-of-today item replenishment/share scalars."
+        ),
+    )
+    parser.add_argument(
+        "--prm-decoupled",
+        action="store_true",
+        help=(
+            "Decouple Top-32 PRM training: base heads/backbone train strictly on pre-PRM L(z0), while PRM trains "
+            "independently on separate L(z0.detach() + delta) with per-span attention weights and pairwise edge biases."
+        ),
+    )
+    parser.add_argument(
+        "--prm-tower-grad",
+        action="store_true",
+        help=(
+            "With --prm-decoupled: keep `v_bn` un-detached so PRM gradients flow into ProductTower while keeping "
+            "`z0` and `hidden_s` detached (omits static clone shortcut biases; Step 2 uses PMI-only edge bias)."
+        ),
+    )
+    parser.add_argument(
         "--esmm-order-gate",
         action="store_true",
         help=(
@@ -3290,6 +3528,10 @@ def main() -> None:
         raise ValueError("--span-replenishment-features requires --multi-horizon-cycles (5 spans: 1d..31-60d).")
     if bool(args.span_replenishment_features) and not use_due:
         raise ValueError("--span-replenishment-features cannot be combined with --no-due-delta-features.")
+    if bool(args.prm_decoupled) and not bool(args.top32_prm_reranker):
+        raise ValueError("--prm-decoupled requires --top32-prm-reranker.")
+    if bool(args.prm_tower_grad) and not bool(args.prm_decoupled):
+        raise ValueError("--prm-tower-grad requires --prm-decoupled.")
     if args.eval_checkpoint is not None and not args.eval_checkpoint.is_file():
         raise FileNotFoundError(f"Evaluation checkpoint not found: {args.eval_checkpoint}")
     use_span_repl = bool(args.span_replenishment_features) and use_mh and use_due
@@ -3424,6 +3666,9 @@ def main() -> None:
         "esmm_order_gate": bool(args.esmm_order_gate),
         "span_replenishment_enabled": bool(use_span_repl),
         "top32_prm_reranker": bool(args.top32_prm_reranker),
+        "self_attn_hist_bias": bool(args.self_attn_hist_bias),
+        "prm_decoupled": bool(args.prm_decoupled),
+        "prm_tower_grad": bool(args.prm_tower_grad),
     }
 
     mh_data: Optional[Dict[str, Any]] = None

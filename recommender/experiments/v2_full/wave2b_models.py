@@ -775,6 +775,87 @@ ESMM_SEEN_COUNT_LOG_CAP: float = float(np.log(101.0))
 TOP32_PRM_K: int = 32
 TOP32_PRM_PARTNER_K: int = 16
 
+NUM_PRODUCT_PAIRWISE_EDGES: int = 7
+# Channel layout of `(C, C, 7)` float16 pairwise product edge table:
+#   0: same_basket_pmi         (strictly train-only < TRAIN_CUTOFF_V2 positive PMI, tanh(pmi_pos/3) in [0, 1])
+#   1: same_category           ((cat[i] == cat[j]) & (cat[i] > 0))
+#   2: same_subcategory        ((sub[i] == sub[j]) & (sub[i] > 0))
+#   3: same_viscosity          (cosine overlap of active 33D viscosity grades [31:64], excluding NONE col 64)
+#   4: same_business_line      ((line[i] == line[j]) & (line[i] > 0))
+#   5: same_application_domain (cosine overlap of active 10D app domains [20:30], excluding OTHER col 30)
+#   6: same_tier               ((tier[i] == tier[j]) & (tier[i] > 0))
+PRM_CLONE_STATIC_EDGE_INDICES: Tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+PRM_COP_FULL_EDGE_INDICES: Tuple[int, ...] = (0, 1, 2, 4, 5)
+PRM_COP_PMI_ONLY_EDGE_INDICES: Tuple[int, ...] = (0,)
+_LOG1P_365: float = math.log1p(365.0)
+
+
+@torch.no_grad()
+def build_product_pairwise_edges(
+    prod_inputs: Mapping[str, Any],
+    train_target_bn: Optional[torch.Tensor] = None,
+    *,
+    pmi_shrink_k: float = 5.0,
+) -> torch.Tensor:
+    """Build `(C, C, 7)` float16 pairwise product edge table strictly from static specs + train baskets.
+
+    Zero validation/test data is ever touched (`train_target_bn` must be strictly `< TRAIN_CUTOFF_V2`).
+    Diagonal `(i == j)` is always `0.0`.
+    """
+    demand = torch.as_tensor(prod_inputs["demand_features"], dtype=torch.float32)
+    c_num = int(demand.size(0))
+    attr_ids = prod_inputs.get("attr_ids") or {}
+    eye = torch.eye(c_num, dtype=torch.bool)
+
+    # Channel 0: Train-only empirical positive same-basket PMI shrunk by c_ij / (c_ij + k)
+    pmi_norm = torch.zeros((c_num, c_num), dtype=torch.float32)
+    if train_target_bn is not None and int(train_target_bn.size(0)) > 0:
+        y_tr = torch.as_tensor(train_target_bn, dtype=torch.float32)
+        if int(y_tr.size(1)) == c_num:
+            n_tr = float(y_tr.size(0))
+            co = y_tr.t() @ y_tr
+            co.fill_diagonal_(0.0)
+            cnt = y_tr.sum(dim=0)
+            p_i = (cnt + 1.0) / (n_tr + 2.0)
+            p_ij = co / max(n_tr, 1.0)
+            denom = (p_i[:, None] * p_i[None, :]).clamp_min(1e-12)
+            raw_pmi = torch.log((p_ij / denom).clamp_min(1e-12)).clamp_min(0.0)
+            shrink = co / (co + float(pmi_shrink_k))
+            pmi_norm = torch.tanh((shrink * raw_pmi) / 3.0)
+            pmi_norm.masked_fill_(eye, 0.0)
+
+    def _same_attr(key: str) -> torch.Tensor:
+        if key not in attr_ids:
+            return torch.zeros((c_num, c_num), dtype=torch.float32)
+        a = torch.as_tensor(attr_ids[key], dtype=torch.long)
+        # Exclude both `<NONE>` (id 0) and `<OOV>` (id 1) so distinct post-cutoff OOV values never collide.
+        same = (a[:, None] == a[None, :]) & (a[:, None] > 1) & (~eye)
+        return same.float()
+
+    def _slice_cos(s0: int, s1: int) -> torch.Tensor:
+        if int(demand.size(1)) < s1:
+            return torch.zeros((c_num, c_num), dtype=torch.float32)
+        sub = demand[:, s0:s1].clamp_min(0.0)
+        norm = sub.norm(p=2, dim=-1, keepdim=True)
+        has = norm.squeeze(-1) > 1e-6
+        unit = torch.where(has[:, None], sub / norm.clamp_min(1e-6), torch.zeros_like(sub))
+        sim = (unit @ unit.t()).clamp(0.0, 1.0)
+        sim.masked_fill_(eye, 0.0)
+        return sim
+
+    same_cat = _same_attr("category")
+    same_subcat = _same_attr("subcategory")
+    same_visc = _slice_cos(31, 64)   # active 33D SAE/ISO/NLGI grades (excludes NONE at col 64)
+    same_line = _same_attr("business_line")
+    same_app = _slice_cos(20, 30)    # active 10D application domains (excludes OTHER at col 30)
+    same_tier = _same_attr("tier")
+
+    edges = torch.stack(
+        [pmi_norm, same_cat, same_subcat, same_visc, same_line, same_app, same_tier],
+        dim=-1,
+    )
+    return edges.to(dtype=torch.float16)
+
 
 class TopKCloneCopurchaseReranker(nn.Module):
     """2-Step Sequential Top-K Contender Reranker (Step 1: Clone Suppression -> Step 2: Co-Purchase).
@@ -783,12 +864,12 @@ class TopKCloneCopurchaseReranker(nn.Module):
     to the ~1,100 low-scoring negatives, and uses a zero-value `none` attention sink in both steps so
     unique items without clones or co-purchase partners receive exact zero interference:
       1. Clone Suppression (j != i + `none` sink):
-         `ell_ij = Q_cl(v_i) . K_cl(v_j) / sqrt(dh) + beta_cos * cos(v_i, v_j) + gamma_z * z0_j`
+         `ell_ij = Q_cl(v_i) . K_cl(v_j) / sqrt(dh) + beta_cos * cos(v_i, v_j) + gamma_z * sigmoid(z0_j) + W_cl . E_cl(i,j)`
          Extracts clone vector `r_cl`, attention-weighted gap `sum_j A_ij (z0_j - z0_i)`, and clone mass
          `1 - A_{i,none}`; adds zero-initialized bounded residual `max_delta * tanh(FFN_cl(...))` -> `z1`.
       2. Co-Purchase Boost (j != i over Top-K resolved `z1` + optional detached Top-16 seen anchors + `none` sink):
-         `ell_ij = Q_cop(v_i) . K_cop(v_j) / sqrt(dh) + gamma_cop * z1_j`
-         Extracts partner vector `r_cop`, weighted partner strength `sum_j A_ij z1_j`, and partner mass;
+         `ell_ij = Q_cop(v_i) . K_cop(v_j) / sqrt(dh) + gamma_cop * sigmoid(z1_j) + W_cop . E_cop(i,j)`
+         Extracts partner vector `r_cop`, weighted partner strength `sum_j A_ij sigmoid(z1_j)`, and partner mass;
          adds zero-initialized bounded residual `max_delta * tanh(FFN_cop(...))` -> `z_final`.
     """
 
@@ -803,6 +884,9 @@ class TopKCloneCopurchaseReranker(nn.Module):
         max_delta: float = 1.5,
         accept_partner_anchors: bool = False,
         dropout: float = 0.1,
+        num_spans: int = 1,
+        num_clone_edge_features: int = 0,
+        num_cop_edge_features: int = 0,
     ):
         super().__init__()
         if int(d_prm) % int(num_heads) != 0:
@@ -815,6 +899,9 @@ class TopKCloneCopurchaseReranker(nn.Module):
         self.k_top = int(k_top)
         self.max_delta = float(max_delta)
         self.accept_partner_anchors = bool(accept_partner_anchors)
+        self.num_spans = int(num_spans)
+        self.num_clone_edge_features = int(num_clone_edge_features)
+        self.num_cop_edge_features = int(num_cop_edge_features)
 
         self.in_proj = nn.Sequential(
             nn.Linear(self.d_model + self.d_hidden + 1, self.d_prm),
@@ -831,13 +918,19 @@ class TopKCloneCopurchaseReranker(nn.Module):
             else None
         )
 
-        # Step 1: Clone Suppression Attention (product-space Q/K + cos + z0_j bias + `none` sink)
+        # Step 1: Clone Suppression Attention (product-space Q/K + cos + z0_j bias + optional E_cl + `none` sink)
         self.clone_q = nn.Linear(self.d_model, self.d_prm, bias=False)
         self.clone_k = nn.Linear(self.d_model, self.d_prm, bias=False)
         self.clone_v = nn.Linear(self.d_prm, self.d_prm, bias=False)
-        self.clone_beta_cos = nn.Parameter(torch.full((self.num_heads,), 2.0))
-        self.clone_gamma_z = nn.Parameter(torch.full((self.num_heads,), 0.5))
-        self.clone_none_bias = nn.Parameter(torch.full((self.num_heads,), 1.5))
+        p_shape = (self.num_heads,) if self.num_spans == 1 else (self.num_spans, self.num_heads)
+        self.clone_beta_cos = nn.Parameter(torch.full(p_shape, 2.0))
+        self.clone_gamma_z = nn.Parameter(torch.full(p_shape, 0.5))
+        self.clone_none_bias = nn.Parameter(torch.full(p_shape, 1.5))
+        self.clone_edge_weights: Optional[nn.Parameter] = (
+            nn.Parameter(torch.zeros((self.num_spans, self.num_heads, self.num_clone_edge_features)))
+            if self.num_clone_edge_features > 0
+            else None
+        )
 
         cl_ffn_in = self.d_prm * 2 + self.num_heads * 2
         self.clone_norm = nn.LayerNorm(cl_ffn_in)
@@ -851,13 +944,18 @@ class TopKCloneCopurchaseReranker(nn.Module):
             clone_out,
         )
 
-        # Step 2: Co-Purchase Attention (runs AFTER Step 1 on resolved z1 + optional partner anchors + `none` sink)
+        # Step 2: Co-Purchase Attention (runs AFTER Step 1 on resolved z1 + optional partner anchors + E_cop + `none` sink)
         self.z1_delta_proj = nn.Linear(1, self.d_prm)
         self.cop_q = nn.Linear(self.d_model, self.d_prm, bias=False)
         self.cop_k = nn.Linear(self.d_model, self.d_prm, bias=False)
         self.cop_v = nn.Linear(self.d_prm, self.d_prm, bias=False)
-        self.cop_gamma_z = nn.Parameter(torch.full((self.num_heads,), 0.5))
-        self.cop_none_bias = nn.Parameter(torch.full((self.num_heads,), 1.0))
+        self.cop_gamma_z = nn.Parameter(torch.full(p_shape, 0.5))
+        self.cop_none_bias = nn.Parameter(torch.full(p_shape, 1.0))
+        self.cop_edge_weights: Optional[nn.Parameter] = (
+            nn.Parameter(torch.zeros((self.num_spans, self.num_heads, self.num_cop_edge_features)))
+            if self.num_cop_edge_features > 0
+            else None
+        )
 
         cop_ffn_in = self.d_prm * 2 + self.num_heads * 2
         self.cop_norm = nn.LayerNorm(cop_ffn_in)
@@ -876,6 +974,12 @@ class TopKCloneCopurchaseReranker(nn.Module):
             persistent=False,
         )
 
+    def _expand_head_param(self, param: torch.Tensor, b_size: int, n_spans: int) -> torch.Tensor:
+        pf = param.float()
+        if pf.ndim == 1:
+            return pf.view(1, self.num_heads, 1, 1)
+        return pf[:n_spans].unsqueeze(0).expand(b_size, -1, -1).reshape(b_size * n_spans, self.num_heads, 1, 1)
+
     def forward(
         self,
         *,
@@ -887,6 +991,8 @@ class TopKCloneCopurchaseReranker(nn.Module):
         return_anchor_ctx: bool = False,
         anchor_k: int = TOP32_PRM_PARTNER_K,
         v_shared: Optional[torch.Tensor] = None,
+        clone_edge_table: Optional[torch.Tensor] = None,  # (C, C, E_cl)
+        cop_edge_table: Optional[torch.Tensor] = None,    # (C, C, E_cop)
     ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
         b_size, c_slate, n_spans = z0.shape
         k_eff = min(self.k_top, c_slate)
@@ -932,14 +1038,28 @@ class TopKCloneCopurchaseReranker(nn.Module):
         # Bound partner priority via sigmoid(top_z0) in [0, 1] (matching Step 2) so Option A's -6.0 bias init
         # does not starve Step 1 clone attention and high-logit Main items cannot overpower cosine similarity.
         top_p0 = torch.sigmoid(top_z0)
+        beta_cos_cl = self._expand_head_param(self.clone_beta_cos, b_size, n_spans)
+        gamma_z_cl = self._expand_head_param(self.clone_gamma_z, b_size, n_spans)
         logits_cl = (
             torch.matmul(q_cl, k_cl.transpose(-1, -2)).float() * inv_sqrt_dh
-            + self.clone_beta_cos.float().view(1, self.num_heads, 1, 1) * cos_mat.unsqueeze(1)
-            + self.clone_gamma_z.float().view(1, self.num_heads, 1, 1) * top_p0[:, None, None, :]
+            + beta_cos_cl * cos_mat.unsqueeze(1)
+            + gamma_z_cl * top_p0[:, None, None, :]
         )
+        if self.clone_edge_weights is not None and clone_edge_table is not None:
+            e_cl = clone_edge_table[idx_bsk[:, :, None], idx_bsk[:, None, :]].float()  # (BS, K, K, E_cl)
+            w_cl = self.clone_edge_weights.float()
+            if self.num_spans == 1:
+                cl_edge_bias = torch.einsum("bije,he->bhij", e_cl, w_cl[0])
+            else:
+                cl_edge_bias = torch.einsum(
+                    "bsije,she->bshij",
+                    e_cl.view(b_size, n_spans, k_eff, k_eff, self.num_clone_edge_features),
+                    w_cl[:n_spans],
+                ).reshape(bs, self.num_heads, k_eff, k_eff)
+            logits_cl = logits_cl + cl_edge_bias
         invalid_cl = (~top_valid[:, None, None, :]) | eye_k
         logits_cl = logits_cl.masked_fill(invalid_cl, neg_inf)
-        sink_cl = self.clone_none_bias.float().view(1, self.num_heads, 1, 1).expand(bs, self.num_heads, k_eff, 1)
+        sink_cl = self._expand_head_param(self.clone_none_bias, b_size, n_spans).expand(bs, self.num_heads, k_eff, 1)
         attn_cl_all = torch.softmax(torch.cat([logits_cl, sink_cl], dim=-1), dim=-1)
         attn_cl = attn_cl_all[..., :k_eff]              # (BS, H, K, K) float32
         clone_mass = (1.0 - attn_cl_all[..., k_eff]).transpose(1, 2)  # (BS, K, H) float32
@@ -979,6 +1099,7 @@ class TopKCloneCopurchaseReranker(nn.Module):
             kv_x_in = torch.cat([x1, p_x], dim=1)                       # (BS, K + Kp, d_prm)
             kv_z = torch.cat([z1, p_z], dim=1)                          # (BS, K + Kp)
             kv_valid = torch.cat([top_valid, p_val], dim=1)             # (BS, K + Kp)
+            kv_idx = torch.cat([idx_bsk, partner_ctx["idx"].detach()], dim=1) if "idx" in partner_ctx else None
             m_kv = kv_v_in.size(1)
             self_mask = F.pad(eye_k, (0, m_kv - k_eff), value=False)
         else:
@@ -986,6 +1107,7 @@ class TopKCloneCopurchaseReranker(nn.Module):
             kv_x_in = x1
             kv_z = z1
             kv_valid = top_valid
+            kv_idx = idx_bsk
             m_kv = k_eff
             self_mask = eye_k
 
@@ -996,13 +1118,26 @@ class TopKCloneCopurchaseReranker(nn.Module):
         # Map partner logits to bounded probabilities [0, 1] so high-logit seen anchors (p_z)
         # cannot hijack Option A Step 2 attention over unseen contenders (z1).
         kv_p = torch.sigmoid(kv_z)
+        gamma_z_cop = self._expand_head_param(self.cop_gamma_z, b_size, n_spans)
         logits_cop = (
             torch.matmul(q_cop, k_cop.transpose(-1, -2)).float() * inv_sqrt_dh
-            + self.cop_gamma_z.float().view(1, self.num_heads, 1, 1) * kv_p[:, None, None, :]
+            + gamma_z_cop * kv_p[:, None, None, :]
         )
+        if self.cop_edge_weights is not None and cop_edge_table is not None and kv_idx is not None:
+            e_cop = cop_edge_table[idx_bsk[:, :, None], kv_idx[:, None, :]].float()  # (BS, K, M_kv, E_cop)
+            w_cop = self.cop_edge_weights.float()
+            if self.num_spans == 1:
+                cop_edge_bias = torch.einsum("bije,he->bhij", e_cop, w_cop[0])
+            else:
+                cop_edge_bias = torch.einsum(
+                    "bsije,she->bshij",
+                    e_cop.view(b_size, n_spans, k_eff, m_kv, self.num_cop_edge_features),
+                    w_cop[:n_spans],
+                ).reshape(bs, self.num_heads, k_eff, m_kv)
+            logits_cop = logits_cop + cop_edge_bias
         invalid_cop = (~kv_valid[:, None, None, :]) | self_mask
         logits_cop = logits_cop.masked_fill(invalid_cop, neg_inf)
-        sink_cop = self.cop_none_bias.float().view(1, self.num_heads, 1, 1).expand(bs, self.num_heads, k_eff, 1)
+        sink_cop = self._expand_head_param(self.cop_none_bias, b_size, n_spans).expand(bs, self.num_heads, k_eff, 1)
         attn_cop_all = torch.softmax(torch.cat([logits_cop, sink_cop], dim=-1), dim=-1)
         attn_cop = attn_cop_all[..., :m_kv]
         cop_mass = (1.0 - attn_cop_all[..., m_kv]).transpose(1, 2)  # (BS, K, H)
@@ -1042,6 +1177,7 @@ class TopKCloneCopurchaseReranker(nn.Module):
                 "h": top_h[:, :kp, :].detach(),
                 "z": z_final_top[:, :kp].detach(),
                 "valid": top_valid[:, :kp].detach(),
+                "idx": idx_bsk[:, :kp].detach(),
             }
         return z_out, anchor_out
 
@@ -1083,6 +1219,10 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         esmm_order_gate: bool = False,
         span_replenishment_enabled: bool = False,
         top32_prm_reranker: bool = False,
+        self_attn_hist_bias: bool = False,
+        prm_decoupled: bool = False,
+        prm_tower_grad: bool = False,
+        product_pairwise_edges: Optional[torch.Tensor] = None,
         seed: int = 42,
     ):
         super().__init__()
@@ -1126,6 +1266,9 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         self.esmm_order_gate = bool(esmm_order_gate)
         self.span_replenishment_enabled = bool(span_replenishment_enabled)
         self.top32_prm_reranker = bool(top32_prm_reranker)
+        self.self_attn_hist_bias = bool(self_attn_hist_bias)
+        self.prm_decoupled = bool(prm_decoupled) and self.top32_prm_reranker
+        self.prm_tower_grad = bool(prm_tower_grad) and self.prm_decoupled
         self.num_hist_extra_status: int = NUM_HIST_SPAN_STATUS_FEATURES if self.span_replenishment_enabled else 0
         self.num_hist_key_stats = len(self.active_seq_stat_indices) + self.num_hist_extra_status
         if self.span_replenishment_enabled and (1 + self.num_item_future_horizons) != NUM_SPANS_5:
@@ -1415,7 +1558,66 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         )
 
         # Optional separate 2-Step Clone -> Co-Purchase Top-32 Contender Reranker (`--top32-prm-reranker`)
+        # - Legacy (`prm_decoupled=False`): 1-span shared params, 0 edge biases (backward compatible).
+        # - Decoupled Detached (`prm_decoupled=True, prm_tower_grad=False`): per-span params + full static/PMI edges;
+        #   `z0`, `hidden_s`, and `v_bn` all detached -> zero grad to base or towers.
+        # - Decoupled Tower-Grad (`prm_decoupled=True, prm_tower_grad=True`): per-span params + PMI-only Step 2 edge;
+        #   `z0` and `hidden_s` detached while `v_bn` stays UN-detached -> relational PRM grads regularize ProductTower.
+        self.self_attn_pair_weights: Optional[nn.Parameter] = (
+            nn.Parameter(torch.zeros((self.num_heads, 3), dtype=torch.float32))
+            if self.self_attn_hist_bias
+            else None
+        )
+        self.self_attn_key_weights: Optional[nn.Parameter] = (
+            nn.Parameter(torch.zeros((self.num_heads, 4), dtype=torch.float32))
+            if self.self_attn_hist_bias
+            else None
+        )
+        if self.self_attn_hist_bias:
+            self.register_buffer(
+                "_seq_eye",
+                torch.eye(self.max_seq_len, dtype=torch.bool).unsqueeze(0),
+                persistent=False,
+            )
+
+        self.prm_clone_edge_indices: Tuple[int, ...] = (
+            ()
+            if (not self.prm_decoupled or self.prm_tower_grad)
+            else PRM_CLONE_STATIC_EDGE_INDICES
+        )
+        self.prm_cop_edge_indices: Tuple[int, ...] = (
+            ()
+            if not self.prm_decoupled
+            else (PRM_COP_PMI_ONLY_EDGE_INDICES if self.prm_tower_grad else PRM_COP_FULL_EDGE_INDICES)
+        )
+        if self.prm_clone_edge_indices:
+            self.register_buffer(
+                "_prm_clone_edge_idx",
+                torch.tensor(self.prm_clone_edge_indices, dtype=torch.long),
+                persistent=False,
+            )
+        if self.prm_cop_edge_indices:
+            self.register_buffer(
+                "_prm_cop_edge_idx",
+                torch.tensor(self.prm_cop_edge_indices, dtype=torch.long),
+                persistent=False,
+            )
+        need_edges = self.self_attn_hist_bias or self.prm_decoupled
+        if need_edges and product_pairwise_edges is not None:
+            self.register_buffer(
+                "_product_pairwise_edges",
+                torch.as_tensor(product_pairwise_edges, dtype=torch.float16).contiguous(),
+                persistent=True,
+            )
+        else:
+            self.register_buffer("_product_pairwise_edges", None, persistent=True)
+
         prm_dim = min(64, max(16, (self.d_model // 2) // 4 * 4))
+        prm_num_spans = (
+            (NUM_SPANS_5 if self.span_replenishment_enabled else (1 + self.num_item_future_horizons))
+            if self.prm_decoupled
+            else 1
+        )
         self.main_prm_reranker: Optional[TopKCloneCopurchaseReranker] = (
             TopKCloneCopurchaseReranker(
                 d_model=self.d_model,
@@ -1426,6 +1628,9 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 max_delta=1.5,
                 accept_partner_anchors=False,
                 dropout=float(dropout),
+                num_spans=prm_num_spans,
+                num_clone_edge_features=len(self.prm_clone_edge_indices),
+                num_cop_edge_features=len(self.prm_cop_edge_indices),
             )
             if self.top32_prm_reranker
             else None
@@ -1440,9 +1645,41 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 max_delta=1.5,
                 accept_partner_anchors=True,
                 dropout=float(dropout),
+                num_spans=prm_num_spans,
+                num_clone_edge_features=len(self.prm_clone_edge_indices),
+                num_cop_edge_features=len(self.prm_cop_edge_indices),
             )
             if (self.top32_prm_reranker and self.option_a_head is not None)
             else None
+        )
+
+    def set_product_pairwise_edges(self, edges: Optional[torch.Tensor]) -> None:
+        """Attach or replace the persistent `(C, C, 7)` float16 pairwise product edge buffer."""
+        if edges is None:
+            self._product_pairwise_edges = None
+            return
+        dev = next(self.parameters()).device
+        self._product_pairwise_edges = torch.as_tensor(edges, dtype=torch.float16, device=dev).contiguous()
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        edge_key = f"{prefix}_product_pairwise_edges"
+        if edge_key in state_dict and self._product_pairwise_edges is None:
+            src_t = state_dict[edge_key]
+            dev = next(self.parameters()).device
+            self._product_pairwise_edges = torch.empty(
+                src_t.shape, dtype=src_t.dtype, device=dev
+            )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
 
     @torch.no_grad()
@@ -1796,23 +2033,10 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         m_raw = torch.cat([t_0, t_hist], dim=1)
         k_mask = F.pad(attention_mask == 0, (1, 0), value=False)
 
-        memory = torch.nan_to_num(self.memory_encoder(m_raw, src_key_padding_mask=k_mask), nan=0.0)
-
-        v_exp = v_bn.unsqueeze(0).expand(b_size, -1, -1)
-        seq_clean = torch.cat(
-            [
-                sequence[..., :HISTORY_AGE_INDEX],
-                age.to(dtype=sequence.dtype).unsqueeze(-1),
-                sequence[..., HISTORY_AGE_INDEX + 1 :],
-            ],
-            dim=-1,
-        )
-        active_hist_stats = seq_clean.index_select(-1, self._active_seq_stat_idx)
-        if self.span_replenishment_enabled and self.num_hist_extra_status > 0:
+        # Precompute current-as-of-today item status per history token when needed by SEQ_10 or self_attn_hist_bias
+        hist_curr_5: Optional[torch.Tensor] = None
+        if self.span_replenishment_enabled and (self.num_hist_extra_status > 0 or self.self_attn_hist_bias):
             assert item_span_feats is not None and item_raw_e is not None
-            # Current-as-of-today status per formulation -> gathered strictly into Cross-Attention keys
-            # (`SEQ_5 -> SEQ_10`) so attention focuses on alive, active 0-60d, due, and core history tokens
-            # while `t_hist` / `V` stays 100% pure semantic product space (`v_bn`).
             item_exp_0_60d = (torch.log1p(item_raw_e.sum(dim=-1)) / _LOG1P_10).clamp(0.0, 1.0)
             item_lapse_now = item_span_feats[..., 0, 2].float()
             item_due_now = item_span_feats[..., 0, 1].float()
@@ -1833,6 +2057,60 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             idx_g = safe_seq_pids.unsqueeze(-1).expand(-1, -1, NUM_HIST_SPAN_STATUS_FEATURES)
             hist_curr_5 = torch.gather(bn_status_pad, 1, idx_g)
             hist_curr_5 = hist_curr_5 * (attention_mask > 0).unsqueeze(-1).float()
+
+        if self.self_attn_hist_bias and self.self_attn_pair_weights is not None and self.self_attn_key_weights is not None:
+            valid_seq = attention_mask > 0
+            pair_valid = valid_seq[:, :, None] & valid_seq[:, None, :]
+            not_self = ~self._seq_eye[:, :seq_len, :seq_len]
+            pair_active = pair_valid & not_self
+            dt = purchase_days[:, None, :] - purchase_days[:, :, None]  # (B, L, L): day_j - day_i
+            same_day = ((dt.abs() < 0.5) & pair_active).float()
+            rel_dt = (
+                (torch.sign(dt) * torch.log1p(dt.abs()) / _LOG1P_365).clamp(-1.0, 1.0) * pair_active.float()
+            )
+            if self._product_pairwise_edges is not None and int(self._product_pairwise_edges.size(0)) >= c_slate:
+                pid0 = (safe_seq_pids - 1).clamp(0, c_slate - 1)
+                pid_pos = safe_seq_pids > 0
+                pmi_mat = self._product_pairwise_edges[..., 0]
+                pmi_ij = (
+                    pmi_mat[pid0[:, :, None], pid0[:, None, :]].float()
+                    * (pair_active & pid_pos[:, :, None] & pid_pos[:, None, :]).float()
+                )
+            else:
+                pmi_ij = torch.zeros_like(same_day)
+            pair_3 = torch.stack([same_day, rel_dt, pmi_ij], dim=-1)  # (B, L, L, 3)
+            if hist_curr_5 is not None:
+                # 4 live signals: expected_0_60d, lapse_survival, today_due_z, cat_share (skipping dead last10 on cand_43)
+                hist_curr_4 = torch.stack(
+                    [hist_curr_5[..., 0], hist_curr_5[..., 1], hist_curr_5[..., 2], hist_curr_5[..., 4]], dim=-1
+                )
+            else:
+                hist_curr_4 = torch.zeros((b_size, seq_len, 4), dtype=torch.float32, device=m_raw.device)
+            bias_hh = (
+                torch.einsum("bijk,hk->bhij", pair_3, self.self_attn_pair_weights.float())
+                + torch.einsum("bjk,hk->bhj", hist_curr_4, self.self_attn_key_weights.float()).unsqueeze(2)
+            )
+            bias_hh = bias_hh * pair_valid[:, None, :, :].float()
+            bias_full = F.pad(bias_hh, (1, 0, 1, 0), value=0.0)  # Token 0 row/col = 0.0
+            # Token 0 is never masked (`k_mask[:, 0] == False`), so `-inf` on padded keys is always NaN-free.
+            bias_full = bias_full.masked_fill(k_mask[:, None, None, :], -torch.inf)
+            attn_mask_3d = bias_full.reshape(b_size * self.num_heads, 1 + seq_len, 1 + seq_len).to(dtype=m_raw.dtype)
+            memory = torch.nan_to_num(self.memory_encoder(m_raw, mask=attn_mask_3d), nan=0.0)
+        else:
+            memory = torch.nan_to_num(self.memory_encoder(m_raw, src_key_padding_mask=k_mask), nan=0.0)
+
+        v_exp = v_bn.unsqueeze(0).expand(b_size, -1, -1)
+        seq_clean = torch.cat(
+            [
+                sequence[..., :HISTORY_AGE_INDEX],
+                age.to(dtype=sequence.dtype).unsqueeze(-1),
+                sequence[..., HISTORY_AGE_INDEX + 1 :],
+            ],
+            dim=-1,
+        )
+        active_hist_stats = seq_clean.index_select(-1, self._active_seq_stat_idx)
+        if self.span_replenishment_enabled and self.num_hist_extra_status > 0:
+            assert hist_curr_5 is not None
             active_hist_stats = torch.cat(
                 [active_hist_stats, hist_curr_5.to(dtype=active_hist_stats.dtype)], dim=-1
             )
@@ -1865,6 +2143,23 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 .unsqueeze(1)
                 .expand(-1, c_slate, -1)
             )
+
+        prm_clone_edge_table: Optional[torch.Tensor] = None
+        prm_cop_edge_table: Optional[torch.Tensor] = None
+        if (
+            self.prm_decoupled
+            and self._product_pairwise_edges is not None
+            and int(self._product_pairwise_edges.size(0)) >= c_slate
+        ):
+            if self.prm_clone_edge_indices:
+                prm_clone_edge_table = self._product_pairwise_edges.index_select(-1, self._prm_clone_edge_idx)
+            if self.prm_cop_edge_indices:
+                prm_cop_edge_table = self._product_pairwise_edges.index_select(-1, self._prm_cop_edge_idx)
+
+        prm_base_main_logits: Optional[torch.Tensor] = None
+        prm_base_main_horizon_logits: Optional[torch.Tensor] = None
+        prm_base_unseen_logits: Optional[torch.Tensor] = None
+        prm_base_unseen_horizon_logits: Optional[torch.Tensor] = None
 
         hidden = None
         logits = None
@@ -1954,14 +2249,36 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                 hidden_s = hidden.unsqueeze(2).expand(-1, -1, all_main_s.size(-1), -1)
 
             if self.main_prm_reranker is not None:
-                all_main_s, seen_partner_ctx = self.main_prm_reranker(
-                    v_exp=v_exp,
-                    hidden_s=hidden_s,
-                    z0=all_main_s,
-                    pool_mask=seen_active,
-                    return_anchor_ctx=(self.unseen_prm_reranker is not None),
-                    v_shared=v_bn,
-                )
+                if self.prm_decoupled:
+                    prm_base_main_logits = all_main_s[..., 0]
+                    prm_base_main_horizon_logits = all_main_s[..., 1:] if all_main_s.size(-1) > 1 else None
+                    if candidate_mask is not None:
+                        prm_base_main_logits = prm_base_main_logits.masked_fill(~candidate_mask, -torch.inf)
+                        if prm_base_main_horizon_logits is not None:
+                            prm_base_main_horizon_logits = prm_base_main_horizon_logits.masked_fill(
+                                ~candidate_mask.unsqueeze(-1), -torch.inf
+                            )
+                    prm_v_exp = v_exp if self.prm_tower_grad else v_exp.detach()
+                    prm_v_bn = v_bn if self.prm_tower_grad else v_bn.detach()
+                    all_main_s, seen_partner_ctx = self.main_prm_reranker(
+                        v_exp=prm_v_exp,
+                        hidden_s=hidden_s.detach(),
+                        z0=all_main_s.detach(),
+                        pool_mask=seen_active,
+                        return_anchor_ctx=(self.unseen_prm_reranker is not None),
+                        v_shared=prm_v_bn,
+                        clone_edge_table=prm_clone_edge_table,
+                        cop_edge_table=prm_cop_edge_table,
+                    )
+                else:
+                    all_main_s, seen_partner_ctx = self.main_prm_reranker(
+                        v_exp=v_exp,
+                        hidden_s=hidden_s,
+                        z0=all_main_s,
+                        pool_mask=seen_active,
+                        return_anchor_ctx=(self.unseen_prm_reranker is not None),
+                        v_shared=v_bn,
+                    )
 
             logits = all_main_s[..., 0]
             item_horizon_logits = all_main_s[..., 1:] if all_main_s.size(-1) > 1 else None
@@ -2005,14 +2322,36 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
                         **eff_partner_ctx,
                         "valid": eff_partner_ctx["valid"] & (~cold_bs),
                     }
-                all_unseen_s, _ = self.unseen_prm_reranker(
-                    v_exp=v_exp,
-                    hidden_s=unseen_hidden_s,
-                    z0=all_unseen_s,
-                    pool_mask=unseen_active,
-                    partner_ctx=eff_partner_ctx,
-                    v_shared=v_bn,
-                )
+                if self.prm_decoupled:
+                    prm_base_unseen_logits = all_unseen_s[..., 0]
+                    prm_base_unseen_horizon_logits = all_unseen_s[..., 1:] if all_unseen_s.size(-1) > 1 else None
+                    if candidate_mask is not None:
+                        prm_base_unseen_logits = prm_base_unseen_logits.masked_fill(~candidate_mask, -torch.inf)
+                        if prm_base_unseen_horizon_logits is not None:
+                            prm_base_unseen_horizon_logits = prm_base_unseen_horizon_logits.masked_fill(
+                                ~candidate_mask.unsqueeze(-1), -torch.inf
+                            )
+                    prm_v_exp_u = v_exp if self.prm_tower_grad else v_exp.detach()
+                    prm_v_bn_u = v_bn if self.prm_tower_grad else v_bn.detach()
+                    all_unseen_s, _ = self.unseen_prm_reranker(
+                        v_exp=prm_v_exp_u,
+                        hidden_s=unseen_hidden_s.detach(),
+                        z0=all_unseen_s.detach(),
+                        pool_mask=unseen_active,
+                        partner_ctx=eff_partner_ctx,
+                        v_shared=prm_v_bn_u,
+                        clone_edge_table=prm_clone_edge_table,
+                        cop_edge_table=prm_cop_edge_table,
+                    )
+                else:
+                    all_unseen_s, _ = self.unseen_prm_reranker(
+                        v_exp=v_exp,
+                        hidden_s=unseen_hidden_s,
+                        z0=all_unseen_s,
+                        pool_mask=unseen_active,
+                        partner_ctx=eff_partner_ctx,
+                        v_shared=v_bn,
+                    )
                 unseen_logits = all_unseen_s[..., 0]
                 unseen_item_horizon_logits = all_unseen_s[..., 1:] if all_unseen_s.size(-1) > 1 else None
             else:
@@ -2130,6 +2469,10 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             "esmm_cond_unseen_logits": esmm_cond_unseen_logits,
             "esmm_cond_item_horizon_logits": esmm_cond_item_horizon_logits if return_aux else None,
             "esmm_cond_unseen_item_horizon_logits": esmm_cond_unseen_item_horizon_logits if return_aux else None,
+            "prm_base_main_logits": prm_base_main_logits,
+            "prm_base_main_horizon_logits": prm_base_main_horizon_logits if return_aux else None,
+            "prm_base_unseen_logits": prm_base_unseen_logits,
+            "prm_base_unseen_horizon_logits": prm_base_unseen_horizon_logits if return_aux else None,
         }
 
 
