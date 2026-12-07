@@ -31,6 +31,8 @@ _NS_C = 2.0315
 
 
 _CUDA_BF16_SUPPORTED_CACHE: Optional[bool] = None
+_COMPILED_NS5_CUDA_FN: Optional[Any] = None
+_COMPILED_NS5_CUDA_TRIED: bool = False
 
 
 def _cuda_bf16_supported() -> bool:
@@ -42,17 +44,73 @@ def _cuda_bf16_supported() -> bool:
     return _CUDA_BF16_SUPPORTED_CACHE
 
 
+def _cuda_ns5_bucket_shape(r: int, c: int) -> Tuple[int, int]:
+    """Map wide matrix shape `(r <= c)` to a Tensor-Core-aligned (mult-of-128) bucket on CUDA.
+
+    Zero-padding `(r, c) -> (R, C)` is algebraically exact for quintic Newton-Schulz:
+    `||[[X,0],[0,0]]||_F == ||X||_F` and every iterate preserves the top-left `(r, c)` block
+    identically while collapsing ~17 tiny shapes into ~4 batched Tensor Core GEMMs on A100/G4.
+    """
+    if r <= 128 and c <= 128:
+        return (128, 128)
+    if r <= 128 and c <= 384:
+        return (128, 384)
+    if r <= 384 and c <= 512:
+        return (384, 512)
+    return (r, c)
+
+
+def _ns5_core(x: torch.Tensor, steps: int, eps: float, use_addmm: bool) -> torch.Tensor:
+    # Normalize spectral norm <= 1 via Frobenius upper bound (zero-grad safe, exact per matrix in 3D).
+    if x.ndim == 3:
+        norm = x.flatten(-2).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(eps)
+    else:
+        norm = x.norm().clamp_min(eps)
+    x = x / norm
+
+    if use_addmm:
+        if x.ndim == 3:
+            for _ in range(steps):
+                a = torch.bmm(x, x.mT)
+                b = torch.baddbmm(a, a, a, beta=_NS_B, alpha=_NS_C)
+                x = torch.baddbmm(x, b, x, beta=_NS_A, alpha=1.0)
+        else:
+            for _ in range(steps):
+                a = torch.mm(x, x.mT)
+                b = torch.addmm(a, a, a, beta=_NS_B, alpha=_NS_C)
+                x = torch.addmm(x, b, x, beta=_NS_A, alpha=1.0)
+    else:
+        for _ in range(steps):
+            a = x @ x.mT
+            b = _NS_B * a + _NS_C * (a @ a)
+            x = _NS_A * x + b @ x
+    return x
+
+
+def _get_compiled_ns5_cuda():
+    global _COMPILED_NS5_CUDA_FN, _COMPILED_NS5_CUDA_TRIED
+    if not _COMPILED_NS5_CUDA_TRIED:
+        _COMPILED_NS5_CUDA_TRIED = True
+        if hasattr(torch, "compile"):
+            try:
+                _COMPILED_NS5_CUDA_FN = torch.compile(_ns5_core, mode="default", dynamic=False)
+            except Exception:
+                _COMPILED_NS5_CUDA_FN = None
+    return _COMPILED_NS5_CUDA_FN
+
+
 def zeropower_via_newtonschulz5(
     grad: torch.Tensor,
     *,
     steps: int = 5,
     eps: float = 1e-7,
     use_bf16_on_cuda: bool = True,
+    use_compiled_cuda: bool = False,
 ) -> torch.Tensor:
     """Compute approximate orthogonal polar factor U V^T of 2D `(R, C)` or batched 3D `(K, R, C)` via NS-5.
 
     Uses native `bfloat16` on bf16-capable CUDA GPUs (Tensor Cores) AND Google TPUs (`xla`/`tpu` MXU),
-    and `float32` on CPU/MPS.
+    and `float32` on CPU/MPS. On CUDA/CPU/MPS, uses fused `addmm`/`baddbmm` cuBLAS epilogues.
     """
     if grad.ndim not in (2, 3):
         raise ValueError(f"Newton-Schulz expects a 2D or batched 3D matrix, got shape {tuple(grad.shape)}")
@@ -70,17 +128,15 @@ def zeropower_via_newtonschulz5(
     if transposed:
         x = x.mT
 
-    # Normalize spectral norm <= 1 via Frobenius upper bound (zero-grad safe, exact per matrix in 3D).
-    if x.ndim == 3:
-        norm = x.flatten(-2).norm(dim=-1, keepdim=True).unsqueeze(-1).clamp_min(eps)
+    use_addmm = dev_type not in ("xla", "tpu")
+    if use_compiled_cuda and dev_type == "cuda":
+        compiled_fn = _get_compiled_ns5_cuda()
+        if compiled_fn is not None:
+            x = compiled_fn(x, int(steps), float(eps), True)
+        else:
+            x = _ns5_core(x, int(steps), float(eps), True)
     else:
-        norm = x.norm().clamp_min(eps)
-    x = x / norm
-
-    for _ in range(int(steps)):
-        a = x @ x.mT
-        b = _NS_B * a + _NS_C * (a @ a)
-        x = _NS_A * x + b @ x
+        x = _ns5_core(x, int(steps), float(eps), use_addmm)
 
     if transposed:
         x = x.mT
@@ -312,6 +368,13 @@ class HybridMuonAdamW(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        # Collect CUDA Muon groups so `muon_2d` and `muon_qkv` share Tensor-Core-aligned padded NS-5 buckets.
+        cuda_muon_entries: List[Tuple[int, Dict[str, Any], List[torch.Tensor], List[torch.Tensor], int]] = []
+        cuda_muon_buckets: Dict[
+            Tuple[int, int, int, torch.dtype, torch.device],
+            List[Tuple[int, int, torch.Tensor, bool, int, int, int, int]],
+        ] = {}
+
         for g_idx, group in enumerate(self.param_groups):
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
@@ -357,6 +420,28 @@ class HybridMuonAdamW(Optimizer):
                         buf.lerp_(grad, 1.0 - beta)
                         g_effs.append(grad.lerp(buf, beta) if nesterov else buf)
 
+                if is_cuda:
+                    entry_idx = len(cuda_muon_entries)
+                    cuda_muon_entries.append((g_idx, group, muon_params, g_effs, qkv_chunks))
+                    for p_idx, (p, g_eff) in enumerate(zip(muon_params, g_effs)):
+                        if qkv_chunks > 1:
+                            r_c = g_eff.size(0) // qkv_chunks
+                            c_c = g_eff.size(1)
+                            mats = g_eff.view(qkv_chunks, r_c, c_c)
+                            trans = r_c > c_c
+                            norm_mats = mats.mT if trans else mats
+                        else:
+                            r_c, c_c = p.size(0), p.size(1)
+                            trans = r_c > c_c
+                            norm_mats = (g_eff.mT if trans else g_eff).unsqueeze(0)
+                        rn, cn = norm_mats.size(-2), norm_mats.size(-1)
+                        br, bc = _cuda_ns5_bucket_shape(rn, cn)
+                        bkey = (ns_steps, br, bc, norm_mats.dtype, norm_mats.device)
+                        cuda_muon_buckets.setdefault(bkey, []).append(
+                            (entry_idx, p_idx, norm_mats, trans, r_c, c_c, rn, cn)
+                        )
+                    continue
+
                 # Group same-shape matrices (splitting Q/K/V chunks & normalizing tall->wide) for batched 3D NS-5
                 buckets: Dict[Tuple[int, int, torch.dtype, torch.device], List[Tuple[int, torch.Tensor, bool, int, int]]] = {}
                 for idx, (p, g_eff) in enumerate(zip(muon_params, g_effs)):
@@ -366,14 +451,14 @@ class HybridMuonAdamW(Optimizer):
                         mats = g_eff.view(qkv_chunks, r_c, c_c)
                         trans = r_c > c_c
                         norm_mats = mats.mT if trans else mats
-                        bkey = (norm_mats.size(-2), norm_mats.size(-1), norm_mats.dtype, norm_mats.device)
-                        buckets.setdefault(bkey, []).append((idx, norm_mats, trans, r_c, c_c))
+                        bkey_nt = (norm_mats.size(-2), norm_mats.size(-1), norm_mats.dtype, norm_mats.device)
+                        buckets.setdefault(bkey_nt, []).append((idx, norm_mats, trans, r_c, c_c))
                     else:
                         r_c, c_c = p.size(0), p.size(1)
                         trans = r_c > c_c
                         norm_mat = (g_eff.mT if trans else g_eff).unsqueeze(0)
-                        bkey = (norm_mat.size(-2), norm_mat.size(-1), norm_mat.dtype, norm_mat.device)
-                        buckets.setdefault(bkey, []).append((idx, norm_mat, trans, r_c, c_c))
+                        bkey_nt = (norm_mat.size(-2), norm_mat.size(-1), norm_mat.dtype, norm_mat.device)
+                        buckets.setdefault(bkey_nt, []).append((idx, norm_mat, trans, r_c, c_c))
 
                 updates: List[Optional[torch.Tensor]] = [None] * len(muon_params)
                 scales: List[float] = [0.0] * len(muon_params)
@@ -409,12 +494,6 @@ class HybridMuonAdamW(Optimizer):
                         if decay_t is not None:
                             p.mul_(decay_t.to(dtype=p.dtype))
                         p.add_(upd * (-sc * lr_t).to(dtype=p.dtype))
-                elif is_cuda and len(muon_params) > 1:
-                    if wd != 0.0:
-                        torch._foreach_mul_(muon_params, 1.0 - lr * wd)
-                    valid_upds = [u for u in updates if u is not None]
-                    scaled_upds = torch._foreach_mul(valid_upds, [-lr * sc for sc in scales])
-                    torch._foreach_add_(muon_params, scaled_upds)
                 else:
                     for p, upd, sc in zip(muon_params, updates, scales):
                         assert upd is not None
@@ -494,5 +573,68 @@ class HybridMuonAdamW(Optimizer):
                     differentiable=False,
                     fused=can_fuse,
                 )
+
+        if cuda_muon_entries:
+            entry_updates: List[List[Optional[torch.Tensor]]] = [
+                [None] * len(ent[2]) for ent in cuda_muon_entries
+            ]
+            entry_scales: List[List[float]] = [
+                [0.0] * len(ent[2]) for ent in cuda_muon_entries
+            ]
+            use_bf16_cuda = _cuda_bf16_supported()
+            for (ns_steps, br, bc, src_dtype, b_dev), items in cuda_muon_buckets.items():
+                k_tot = sum(int(it[2].size(0)) for it in items)
+                work_dtype = torch.bfloat16 if use_bf16_cuda else src_dtype
+                all_exact = all(it[6] == br and it[7] == bc for it in items)
+                if all_exact:
+                    stacked = torch.cat([it[2] for it in items], dim=0).to(dtype=work_dtype)
+                else:
+                    stacked = torch.zeros((k_tot, br, bc), dtype=work_dtype, device=b_dev)
+                    off = 0
+                    for _e_idx, _p_idx, mat_k, _trans, _rc, _cc, rn, cn in items:
+                        k_n = mat_k.size(0)
+                        stacked[off : off + k_n, :rn, :cn].copy_(mat_k)
+                        off += k_n
+                orth_all = zeropower_via_newtonschulz5(
+                    stacked,
+                    steps=ns_steps,
+                    use_bf16_on_cuda=use_bf16_cuda,
+                    use_compiled_cuda=True,
+                )
+                off = 0
+                for e_idx, p_idx, mat_k, trans, r_c, c_c, rn, cn in items:
+                    k_n = mat_k.size(0)
+                    orth_k = orth_all[off : off + k_n, :rn, :cn]
+                    off += k_n
+                    if trans:
+                        orth_k = orth_k.mT
+                    qkv_c = cuda_muon_entries[e_idx][4]
+                    if qkv_c > 1:
+                        upd = orth_k.reshape(qkv_c * r_c, c_c)
+                    else:
+                        upd = orth_k.squeeze(0)
+                    p_dst = cuda_muon_entries[e_idx][2][p_idx]
+                    rms_sc = float(cuda_muon_entries[e_idx][1]["rms_scale"])
+                    entry_updates[e_idx][p_idx] = upd.to(dtype=p_dst.dtype)
+                    entry_scales[e_idx][p_idx] = rms_sc * math.sqrt(float(max(r_c, c_c)))
+
+            for e_idx, (_g_idx, group, muon_params, _g_effs, _qkv_c) in enumerate(cuda_muon_entries):
+                lr = float(group["lr"])
+                wd = float(group["weight_decay"])
+                upds = entry_updates[e_idx]
+                scs = entry_scales[e_idx]
+                if len(muon_params) > 1:
+                    if wd != 0.0:
+                        torch._foreach_mul_(muon_params, 1.0 - lr * wd)
+                    valid_upds = [u for u in upds if u is not None]
+                    torch._foreach_mul_(valid_upds, [-lr * sc for sc in scs])
+                    torch._foreach_add_(muon_params, valid_upds)
+                else:
+                    p = muon_params[0]
+                    upd = upds[0]
+                    assert upd is not None
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(upd, alpha=-lr * scs[0])
 
         return loss

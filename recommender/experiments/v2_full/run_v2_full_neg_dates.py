@@ -83,6 +83,14 @@ from .extra_features import (
     build_or_load_extra_cand_5,
     prune_cust_7,
 )
+from .gpu_accel import (
+    GPUResidentValSplit,
+    configure_cuda_backend,
+    get_cuda_gpu_profile,
+    resolve_5span_eval_cap,
+    try_build_gpu_resident_train_store,
+    try_build_gpu_resident_val_stores,
+)
 from .multi_horizon import (
     MultiHorizonItemAccumulator,
     NUM_CUST_CYCLE_HORIZONS,
@@ -576,245 +584,343 @@ def _score_split_with_due_delta(
     mh_accumulator: Optional[MultiHorizonItemAccumulator] = None,
     split_span: Optional[Mapping[str, Any]] = None,
     esmm_out: Optional[Dict[str, Optional[torch.Tensor]]] = None,
+    gpu_val_split: Optional[GPUResidentValSplit] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, np.ndarray]:
     """Score one split using `cand_44 + CUST_14`, `cand_43 + CUST_11`, legacy `cand_43 + CUST_8`, or `cand_42 + CUST_7`."""
     model.eval()
     on_tpu = is_tpu_device(dev)
     on_cuda = dev.type == "cuda"
     use_bf16 = bool(amp and supports_native_bf16(dev))
+    is_5span = bool(getattr(model, "span_replenishment_enabled", False))
+    span_eval_cap = resolve_5span_eval_cap(dev)
     if eval_batch_size is not None:
         eval_bs = max(1, int(eval_batch_size))
     elif (on_cuda or on_tpu) and int(batch_size) >= STAGE2_BATCH_SIZE:
-        eval_bs = max(int(batch_size), 512)
+        eval_bs = max(int(batch_size), span_eval_cap if is_5span else 512)
     else:
         eval_bs = max(1, int(batch_size))
-    # 5-span parallel PerSpanFiLM expands MLP activations 5x over 1-span models; cap eval_bs <= 128
-    # to prevent L4 24GB / TPU v5e-1 16GB HBM OOM during eager validation.
-    if getattr(model, "span_replenishment_enabled", False):
-        eval_bs = min(eval_bs, 128)
-    with wave2_autocast_context(dev, use_bf16):
-        v_bn = model.precompute_product_vectors(prod_inputs_dev)
-    if on_tpu:
-        tpu_mark_step(dev)
+    # 5-span parallel PerSpanFiLM expands MLP activations 5x over 1-span models; cap eval_bs by VRAM tier
+    # (128 on L4 24GB / TPU 16GB, 512 on A100 40GB, 1024 on G4 96GB / A100 80GB).
+    if is_5span:
+        eval_bs = min(eval_bs, span_eval_cap)
 
-    n_rows = len(split_meta["customer_ids"])
-    n_bn = int(split_meta["allowed_bn"].shape[1])
-    med_gap_all = split_meta.get("cust_median_gap_days")
-    eff_cu4_all = cust_timing4 if cust_timing4 is not None else split_meta.get("cust_timing_4")
-    eff_ce3_all = cust_extra3 if cust_extra3 is not None else split_meta.get("cust_extra_3")
-    main_chunks: List[torch.Tensor] = []
-    unseen_chunks: List[torch.Tensor] = []
-    collect_esmm = bool(esmm_out is not None and getattr(model, "esmm_order_gate", False))
-    esmm_ord_chunks: List[torch.Tensor] = []
-    esmm_ug_chunks: List[torch.Tensor] = []
-    esmm_cm_chunks: List[torch.Tensor] = []
-    esmm_cu_chunks: List[torch.Tensor] = []
-    item_dd_all = np.empty((n_rows, n_bn), dtype=np.float16)
-    has_unseen = False
-    cpu_dev = torch.device("cpu")
-    fast_eval_dtype = np.float16 if (on_cuda or on_tpu) else np.float32
-    use_fast_inplace_chunk = bool(
-        include_due_delta_features
-        and (use_replenishment_timing_43 or use_repeat_rich_44)
-        and item_timing2_mm is not None
-        and (not use_repeat_rich_44 or item_last10_mm is not None)
-    )
-    for s0 in range(0, n_rows, 2048):
-        s1 = min(n_rows, s0 + 2048)
-        n_chunk = s1 - s0
-        if use_fast_inplace_chunk:
-            assert item_timing2_mm is not None
-            cand_dim = NUM_CAND_44_FEATURES if use_repeat_rich_44 else NUM_CAND_43_TIMING_FEATURES
-            buf_cand = np.empty((n_chunk, n_bn, cand_dim), dtype=fast_eval_dtype)
-            c38_s = cand38_mm[s0:s1]
-            e5_s = extra5_mm[s0:s1]
-            it2_s = item_timing2_mm[s0:s1]
-            buf_cand[..., :22] = c38_s[..., :22]
-            buf_cand[..., 22:37] = c38_s[..., 23:]
-            buf_cand[..., 37:42] = e5_s
-            buf_cand[..., 4] = it2_s[..., 0]
-            buf_cand[..., 42] = it2_s[..., 1]
-            item_dd_all[s0:s1] = it2_s[..., 0].astype(np.float16, copy=False)
-            if use_repeat_rich_44:
-                assert item_last10_mm is not None
-                l10_s = item_last10_mm[s0:s1]
-                if l10_s.ndim == 3 and l10_s.shape[-1] == 1:
-                    l10_s = l10_s[..., 0]
-                buf_cand[..., 43] = np.clip(l10_s, 0.0, 1.0)
-            del c38_s, e5_s, it2_s
-        else:
-            buf_cand42 = assemble_cand_42(cand38_mm[s0:s1], extra5_mm[s0:s1])
-            mg_np = med_gap_all[s0:s1].cpu().numpy() if med_gap_all is not None else None
-            if item_timing2_mm is not None:
-                buf_it2 = np.asarray(item_timing2_mm[s0:s1], dtype=np.float32)
-            else:
-                buf_it2 = fallback_item_timing_2_from_cand42(
-                    buf_cand42,
-                    product_prior_median_gap_days=product_prior_median_gap_days,
-                    product_prior_std_gap_days=product_prior_std_gap_days,
-                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                    fallback_cust_std_gap_days=fallback_cust_std_gap_days,
-                )
-            item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
-            if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
-                buf_c43 = assemble_cand_43_timing(buf_cand42, buf_it2)
+    with torch.inference_mode():
+        with wave2_autocast_context(dev, use_bf16):
+            v_bn = model.precompute_product_vectors(prod_inputs_dev)
+        if on_tpu:
+            tpu_mark_step(dev)
+
+        n_rows = len(split_meta["customer_ids"])
+        n_bn = int(split_meta["allowed_bn"].shape[1])
+        med_gap_all = split_meta.get("cust_median_gap_days")
+        eff_cu4_all = cust_timing4 if cust_timing4 is not None else split_meta.get("cust_timing_4")
+        eff_ce3_all = cust_extra3 if cust_extra3 is not None else split_meta.get("cust_extra_3")
+        main_chunks: List[torch.Tensor] = []
+        unseen_chunks: List[torch.Tensor] = []
+        collect_esmm = bool(esmm_out is not None and getattr(model, "esmm_order_gate", False))
+        esmm_ord_chunks: List[torch.Tensor] = []
+        esmm_ug_chunks: List[torch.Tensor] = []
+        esmm_cm_chunks: List[torch.Tensor] = []
+        esmm_cu_chunks: List[torch.Tensor] = []
+        has_unseen = False
+        cpu_dev = torch.device("cpu")
+
+        if gpu_val_split is not None and gpu_val_split.dev == dev and gpu_val_split.n_rows == n_rows:
+            item_dd_all = gpu_val_split.item_dd_all
+            include_span = bool(is_5span and gpu_val_split.cust_span_gpu is not None)
+            for s0 in range(0, n_rows, eval_bs):
+                s1 = min(n_rows, s0 + eval_bs)
+                real_b = s1 - s0
+                inp = gpu_val_split.slice_batch(s0, s1, include_span=include_span)
+                with wave2_autocast_context(dev, use_bf16):
+                    res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+                if mh_accumulator is not None and split_mh is not None and res.get("item_horizon_logits") is not None:
+                    rows_real = torch.arange(s0, s1, dtype=torch.long)
+                    mh_b = materialize_mixed_multi_horizon_batch(
+                        global_indices=rows_real.numpy(),
+                        n_pos=n_rows,
+                        pos_mh=split_mh,
+                        neg_mh=split_mh,
+                        n_bn=n_bn,
+                        dev=cpu_dev,
+                        pin_memory=False,
+                    )
+                    mh_main_r = res["item_horizon_logits"][:real_b].float().cpu()
+                    mh_uns_r = (
+                        res["unseen_item_horizon_logits"][:real_b].float().cpu()
+                        if res.get("unseen_item_horizon_logits") is not None
+                        else None
+                    )
+                    mh_accumulator.update(
+                        mh_main=mh_main_r,
+                        mh_unseen=mh_uns_r,
+                        allowed_bn=split_meta["allowed_bn"][rows_real],
+                        unseen_bn=split_meta["unseen_bn"][rows_real],
+                        mh_item_targets=mh_b["mh_item_targets"],
+                        mh_item_valid=mh_b["mh_item_valid"],
+                    )
+                # Keep chunks on GPU and transfer ONCE at split end (zero per-batch D2H sync stalls).
+                main_chunks.append(res["output"].logits[:real_b].float())
+                if res["unseen_logits"] is not None:
+                    has_unseen = True
+                    unseen_chunks.append(res["unseen_logits"][:real_b].float())
+                if collect_esmm:
+                    if res.get("esmm_order_logits") is not None:
+                        esmm_ord_chunks.append(res["esmm_order_logits"][:real_b, 0].float())
+                    if res.get("esmm_any_unseen_logits") is not None:
+                        esmm_ug_chunks.append(res["esmm_any_unseen_logits"][:real_b, 0].float())
+                    if res.get("esmm_cond_main_logits") is not None:
+                        esmm_cm_chunks.append(res["esmm_cond_main_logits"][:real_b].float())
+                    if res.get("esmm_cond_unseen_logits") is not None:
+                        esmm_cu_chunks.append(res["esmm_cond_unseen_logits"][:real_b].float())
+            main_all = torch.cat(main_chunks, dim=0).cpu()
+            unseen_all = torch.cat(unseen_chunks, dim=0).cpu() if has_unseen else None
+            if collect_esmm and esmm_out is not None:
+                esmm_out["esmm_order_logits_1d"] = torch.cat(esmm_ord_chunks, dim=0).cpu() if esmm_ord_chunks else None
+                esmm_out["esmm_any_unseen_logits_1d"] = torch.cat(esmm_ug_chunks, dim=0).cpu() if esmm_ug_chunks else None
+                esmm_out["esmm_cond_main_logits"] = torch.cat(esmm_cm_chunks, dim=0).cpu() if esmm_cm_chunks else None
+                esmm_out["esmm_cond_unseen_logits"] = torch.cat(esmm_cu_chunks, dim=0).cpu() if esmm_cu_chunks else None
+            return main_all, unseen_all, v_bn.float().cpu(), item_dd_all
+
+        item_dd_all = np.empty((n_rows, n_bn), dtype=np.float16)
+        fast_eval_dtype = np.float16 if (on_cuda or on_tpu) else np.float32
+        use_fast_inplace_chunk = bool(
+            include_due_delta_features
+            and (use_replenishment_timing_43 or use_repeat_rich_44)
+            and item_timing2_mm is not None
+            and (not use_repeat_rich_44 or item_last10_mm is not None)
+        )
+        for s0 in range(0, n_rows, 2048):
+            s1 = min(n_rows, s0 + 2048)
+            n_chunk = s1 - s0
+            if use_fast_inplace_chunk:
+                assert item_timing2_mm is not None
+                cand_dim = NUM_CAND_44_FEATURES if use_repeat_rich_44 else NUM_CAND_43_TIMING_FEATURES
+                buf_cand = np.empty((n_chunk, n_bn, cand_dim), dtype=fast_eval_dtype)
+                c38_s = cand38_mm[s0:s1]
+                e5_s = extra5_mm[s0:s1]
+                it2_s = item_timing2_mm[s0:s1]
+                buf_cand[..., :22] = c38_s[..., :22]
+                buf_cand[..., 22:37] = c38_s[..., 23:]
+                buf_cand[..., 37:42] = e5_s
+                buf_cand[..., 4] = it2_s[..., 0]
+                buf_cand[..., 42] = it2_s[..., 1]
+                item_dd_all[s0:s1] = it2_s[..., 0].astype(np.float16, copy=False)
                 if use_repeat_rich_44:
-                    if item_last10_mm is not None:
-                        buf_l10 = np.asarray(item_last10_mm[s0:s1], dtype=np.float32)
-                    else:
-                        chunk_rows = torch.arange(s0, s1, dtype=torch.long)
-                        buf_l10 = fallback_item_last10_from_sequence(
-                            split_meta["seq_product_ids"][chunk_rows],
-                            split_meta["seq_purchase_dates"][chunk_rows],
-                            split_meta["attention_mask"][chunk_rows],
-                            n_bn=n_bn,
-                        )
-                    buf_cand = assemble_cand_44_repeat_rich(buf_c43, buf_l10)
-                else:
-                    buf_cand = buf_c43
-            elif include_due_delta_features:
-                buf_cand = append_item_due_delta_feature(
-                    buf_cand42,
-                    mg_np,
-                    product_prior_median_gap_days=product_prior_median_gap_days,
-                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                )
+                    assert item_last10_mm is not None
+                    l10_s = item_last10_mm[s0:s1]
+                    if l10_s.ndim == 3 and l10_s.shape[-1] == 1:
+                        l10_s = l10_s[..., 0]
+                    buf_cand[..., 43] = np.clip(l10_s, 0.0, 1.0)
+                del c38_s, e5_s, it2_s
             else:
-                buf_cand = buf_cand42
-            del buf_cand42, buf_it2
-        for off in range(0, n_chunk, eval_bs):
-            rows = torch.arange(s0 + off, min(s1, s0 + off + eval_bs), dtype=torch.long)
-            cand_slice = buf_cand[off : off + len(rows)]
-            real_b = int(len(rows))
-            if on_tpu and real_b < eval_bs:
-                rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, eval_bs)
-            if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
-                if eff_cu4_all is not None:
-                    cu4_slice = eff_cu4_all[rows]
+                buf_cand42 = assemble_cand_42(cand38_mm[s0:s1], extra5_mm[s0:s1])
+                mg_np = med_gap_all[s0:s1].cpu().numpy() if med_gap_all is not None else None
+                if item_timing2_mm is not None:
+                    buf_it2 = np.asarray(item_timing2_mm[s0:s1], dtype=np.float32)
                 else:
-                    cu4_slice = fallback_cust_timing_4_from_sequence(
+                    buf_it2 = fallback_item_timing_2_from_cand42(
+                        buf_cand42,
+                        product_prior_median_gap_days=product_prior_median_gap_days,
+                        product_prior_std_gap_days=product_prior_std_gap_days,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                    )
+                item_dd_all[s0:s1] = buf_it2[..., 0].astype(np.float16)
+                if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
+                    buf_c43 = assemble_cand_43_timing(buf_cand42, buf_it2)
+                    if use_repeat_rich_44:
+                        if item_last10_mm is not None:
+                            buf_l10 = np.asarray(item_last10_mm[s0:s1], dtype=np.float32)
+                        else:
+                            chunk_rows = torch.arange(s0, s1, dtype=torch.long)
+                            buf_l10 = fallback_item_last10_from_sequence(
+                                split_meta["seq_product_ids"][chunk_rows],
+                                split_meta["seq_purchase_dates"][chunk_rows],
+                                split_meta["attention_mask"][chunk_rows],
+                                n_bn=n_bn,
+                            )
+                        buf_cand = assemble_cand_44_repeat_rich(buf_c43, buf_l10)
+                    else:
+                        buf_cand = buf_c43
+                elif include_due_delta_features:
+                    buf_cand = append_item_due_delta_feature(
+                        buf_cand42,
+                        mg_np,
+                        product_prior_median_gap_days=product_prior_median_gap_days,
+                        fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                    )
+                else:
+                    buf_cand = buf_cand42
+                del buf_cand42, buf_it2
+
+            chunk_main_dev: List[torch.Tensor] = []
+            chunk_unseen_dev: List[torch.Tensor] = []
+            chunk_ord_dev: List[torch.Tensor] = []
+            chunk_ug_dev: List[torch.Tensor] = []
+            chunk_cm_dev: List[torch.Tensor] = []
+            chunk_cu_dev: List[torch.Tensor] = []
+            for off in range(0, n_chunk, eval_bs):
+                rows = torch.arange(s0 + off, min(s1, s0 + off + eval_bs), dtype=torch.long)
+                cand_slice = buf_cand[off : off + len(rows)]
+                real_b = int(len(rows))
+                if on_tpu and real_b < eval_bs:
+                    rows, cand_slice, real_b = _pad_batch_for_static_tpu(rows, cand_slice, eval_bs)
+                if include_due_delta_features and (use_replenishment_timing_43 or use_repeat_rich_44):
+                    if eff_cu4_all is not None:
+                        cu4_slice = eff_cu4_all[rows]
+                    else:
+                        cu4_slice = fallback_cust_timing_4_from_sequence(
+                            split_meta["prediction_days"][rows],
+                            split_meta["seq_purchase_dates"][rows],
+                            split_meta["attention_mask"][rows],
+                            med_gap_all[rows] if med_gap_all is not None else None,
+                            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                            fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                        )
+                    if use_repeat_rich_44:
+                        if eff_ce3_all is not None:
+                            ce3_slice = eff_ce3_all[rows]
+                        else:
+                            peak_slice = cand_slice[..., 42]
+                            ce3_slice = fallback_cust_extra_3_from_inputs(
+                                split_meta["prediction_days"][rows],
+                                split_meta["seq_purchase_dates"][rows],
+                                split_meta["attention_mask"][rows],
+                                peak_slice,
+                                allowed_bn=split_meta["allowed_bn"][rows],
+                                cust_median_gap_days=med_gap_all[rows] if med_gap_all is not None else None,
+                                fallback_cust_median_gap_days=fallback_cust_median_gap_days,
+                                fallback_cust_std_gap_days=fallback_cust_std_gap_days,
+                            )
+                        cust_f = build_cust_14_timing_features(split_meta["tabular_features"][rows], cu4_slice, ce3_slice)
+                    else:
+                        cust_f = build_cust_11_timing_features(split_meta["tabular_features"][rows], cu4_slice)
+                elif include_due_delta_features:
+                    cust_f = build_cust_8_with_due_delta(
+                        split_meta["tabular_features"][rows],
                         split_meta["prediction_days"][rows],
                         split_meta["seq_purchase_dates"][rows],
                         split_meta["attention_mask"][rows],
                         med_gap_all[rows] if med_gap_all is not None else None,
                         fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                        fallback_cust_std_gap_days=fallback_cust_std_gap_days,
                     )
-                if use_repeat_rich_44:
-                    if eff_ce3_all is not None:
-                        ce3_slice = eff_ce3_all[rows]
-                    else:
-                        peak_slice = cand_slice[..., 42]
-                        ce3_slice = fallback_cust_extra_3_from_inputs(
-                            split_meta["prediction_days"][rows],
-                            split_meta["seq_purchase_dates"][rows],
-                            split_meta["attention_mask"][rows],
-                            peak_slice,
-                            allowed_bn=split_meta["allowed_bn"][rows],
-                            cust_median_gap_days=med_gap_all[rows] if med_gap_all is not None else None,
-                            fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                            fallback_cust_std_gap_days=fallback_cust_std_gap_days,
-                        )
-                    cust_f = build_cust_14_timing_features(split_meta["tabular_features"][rows], cu4_slice, ce3_slice)
                 else:
-                    cust_f = build_cust_11_timing_features(split_meta["tabular_features"][rows], cu4_slice)
-            elif include_due_delta_features:
-                cust_f = build_cust_8_with_due_delta(
-                    split_meta["tabular_features"][rows],
-                    split_meta["prediction_days"][rows],
-                    split_meta["seq_purchase_dates"][rows],
-                    split_meta["attention_mask"][rows],
-                    med_gap_all[rows] if med_gap_all is not None else None,
-                    fallback_cust_median_gap_days=fallback_cust_median_gap_days,
-                )
-            else:
-                raw_cu = split_meta["tabular_features"][rows]
-                cust_f = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
-            nb = on_cuda
-            cand_t = torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=fast_eval_dtype))
-            cand_dev = cand_t.to(dev, non_blocking=nb)
-            if cand_dev.dtype != torch.float32:
-                cand_dev = cand_dev.float()
-            inp = {
-                "company_text_embedding": split_meta["text_embedding"][rows].to(dev, dtype=torch.float32, non_blocking=nb),
-                "city_id": split_meta["city_id"][rows].to(dev, non_blocking=nb),
-                "region_id": split_meta["region_id"][rows].to(dev, non_blocking=nb),
-                "industry_id": split_meta["industry_id"][rows].to(dev, non_blocking=nb),
-                "customer_features": cust_f.to(dev, dtype=torch.float32, non_blocking=nb),
-                "sequence": split_meta["sequence"][rows].to(dev, non_blocking=nb),
-                "attention_mask": split_meta["attention_mask"][rows].to(dev, non_blocking=nb),
-                "seq_product_ids": split_meta["seq_product_ids"][rows].to(dev, non_blocking=nb),
-                "seq_purchase_dates": split_meta["seq_purchase_dates"][rows].to(dev, non_blocking=nb),
-                "prediction_day": split_meta["prediction_days"][rows].to(dev, non_blocking=nb),
-                "candidate_features": cand_dev,
-                "candidate_mask": split_meta["allowed_bn"][rows].to(dev, non_blocking=nb),
-            }
-            if split_span is not None and getattr(model, "span_replenishment_enabled", False):
-                span_b = materialize_single_split_span_slice(
-                    split_span, int(rows[0]), int(rows[0]) + real_b, n_bn, dev
-                )
-                if len(rows) > real_b:
-                    pad_n = len(rows) - real_b
-                    span_b["cust_span_feats"] = torch.cat(
-                        [span_b["cust_span_feats"], span_b["cust_span_feats"][-1:].expand(pad_n, -1, -1)], dim=0
+                    raw_cu = split_meta["tabular_features"][rows]
+                    cust_f = prune_cust_7(raw_cu) if raw_cu.shape[-1] == 11 else raw_cu
+                nb = on_cuda
+                cand_t = torch.from_numpy(np.ascontiguousarray(cand_slice, dtype=fast_eval_dtype))
+                cand_dev = cand_t.to(dev, non_blocking=nb)
+                if cand_dev.dtype != torch.float32:
+                    cand_dev = cand_dev.float()
+                inp = {
+                    "company_text_embedding": split_meta["text_embedding"][rows].to(dev, dtype=torch.float32, non_blocking=nb),
+                    "city_id": split_meta["city_id"][rows].to(dev, non_blocking=nb),
+                    "region_id": split_meta["region_id"][rows].to(dev, non_blocking=nb),
+                    "industry_id": split_meta["industry_id"][rows].to(dev, non_blocking=nb),
+                    "customer_features": cust_f.to(dev, dtype=torch.float32, non_blocking=nb),
+                    "sequence": split_meta["sequence"][rows].to(dev, non_blocking=nb),
+                    "attention_mask": split_meta["attention_mask"][rows].to(dev, non_blocking=nb),
+                    "seq_product_ids": split_meta["seq_product_ids"][rows].to(dev, non_blocking=nb),
+                    "seq_purchase_dates": split_meta["seq_purchase_dates"][rows].to(dev, non_blocking=nb),
+                    "prediction_day": split_meta["prediction_days"][rows].to(dev, non_blocking=nb),
+                    "candidate_features": cand_dev,
+                    "candidate_mask": split_meta["allowed_bn"][rows].to(dev, non_blocking=nb),
+                }
+                if split_span is not None and is_5span:
+                    span_b = materialize_single_split_span_slice(
+                        split_span, int(rows[0]), int(rows[0]) + real_b, n_bn, dev
                     )
-                    span_b["item_repl_params"] = torch.cat(
-                        [span_b["item_repl_params"], span_b["item_repl_params"][-1:].expand(pad_n, -1, -1)], dim=0
+                    if len(rows) > real_b:
+                        pad_n = len(rows) - real_b
+                        span_b["cust_span_feats"] = torch.cat(
+                            [span_b["cust_span_feats"], span_b["cust_span_feats"][-1:].expand(pad_n, -1, -1)], dim=0
+                        )
+                        span_b["item_repl_params"] = torch.cat(
+                            [span_b["item_repl_params"], span_b["item_repl_params"][-1:].expand(pad_n, -1, -1)], dim=0
+                        )
+                    inp["cust_span_feats"] = span_b["cust_span_feats"]
+                    inp["item_repl_params"] = span_b["item_repl_params"]
+                with wave2_autocast_context(dev, use_bf16):
+                    res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
+                if on_tpu:
+                    # Flush each single fixed-shape eval step so XLA compiles ONE graph and never fuses 16 steps.
+                    tpu_mark_step(dev)
+                if mh_accumulator is not None and split_mh is not None and res.get("item_horizon_logits") is not None:
+                    rows_real = rows[:real_b]
+                    mh_b = materialize_mixed_multi_horizon_batch(
+                        global_indices=rows_real.numpy(),
+                        n_pos=n_rows,
+                        pos_mh=split_mh,
+                        neg_mh=split_mh,
+                        n_bn=n_bn,
+                        dev=cpu_dev,
+                        pin_memory=False,
                     )
-                inp["cust_span_feats"] = span_b["cust_span_feats"]
-                inp["item_repl_params"] = span_b["item_repl_params"]
-            with wave2_autocast_context(dev, use_bf16):
-                res = model(**inp, precomputed_v_bn=v_bn, return_aux=False)
-            if on_tpu:
-                # Flush each single fixed-shape eval step so XLA compiles ONE graph and never fuses 16 steps.
-                tpu_mark_step(dev)
-            if mh_accumulator is not None and split_mh is not None and res.get("item_horizon_logits") is not None:
-                rows_real = rows[:real_b]
-                mh_b = materialize_mixed_multi_horizon_batch(
-                    global_indices=rows_real.numpy(),
-                    n_pos=n_rows,
-                    pos_mh=split_mh,
-                    neg_mh=split_mh,
-                    n_bn=n_bn,
-                    dev=cpu_dev,
-                    pin_memory=False,
-                )
-                mh_main_r = res["item_horizon_logits"][:real_b].float().cpu()
-                mh_uns_r = (
-                    res["unseen_item_horizon_logits"][:real_b].float().cpu()
-                    if res.get("unseen_item_horizon_logits") is not None
-                    else None
-                )
-                mh_accumulator.update(
-                    mh_main=mh_main_r,
-                    mh_unseen=mh_uns_r,
-                    allowed_bn=split_meta["allowed_bn"][rows_real],
-                    unseen_bn=split_meta["unseen_bn"][rows_real],
-                    mh_item_targets=mh_b["mh_item_targets"],
-                    mh_item_valid=mh_b["mh_item_valid"],
-                )
-            main_chunks.append(res["output"].logits[:real_b].float().cpu())
-            if res["unseen_logits"] is not None:
-                has_unseen = True
-                unseen_chunks.append(res["unseen_logits"][:real_b].float().cpu())
-            if collect_esmm:
-                if res.get("esmm_order_logits") is not None:
-                    esmm_ord_chunks.append(res["esmm_order_logits"][:real_b, 0].float().cpu())
-                if res.get("esmm_any_unseen_logits") is not None:
-                    esmm_ug_chunks.append(res["esmm_any_unseen_logits"][:real_b, 0].float().cpu())
-                if res.get("esmm_cond_main_logits") is not None:
-                    esmm_cm_chunks.append(res["esmm_cond_main_logits"][:real_b].float().cpu())
-                if res.get("esmm_cond_unseen_logits") is not None:
-                    esmm_cu_chunks.append(res["esmm_cond_unseen_logits"][:real_b].float().cpu())
-        del buf_cand
-    main_all = torch.cat(main_chunks, dim=0)
-    unseen_all = torch.cat(unseen_chunks, dim=0) if has_unseen else None
-    if collect_esmm and esmm_out is not None:
-        esmm_out["esmm_order_logits_1d"] = torch.cat(esmm_ord_chunks, dim=0) if esmm_ord_chunks else None
-        esmm_out["esmm_any_unseen_logits_1d"] = torch.cat(esmm_ug_chunks, dim=0) if esmm_ug_chunks else None
-        esmm_out["esmm_cond_main_logits"] = torch.cat(esmm_cm_chunks, dim=0) if esmm_cm_chunks else None
-        esmm_out["esmm_cond_unseen_logits"] = torch.cat(esmm_cu_chunks, dim=0) if esmm_cu_chunks else None
-    return main_all, unseen_all, v_bn.float().cpu(), item_dd_all
+                    mh_main_r = res["item_horizon_logits"][:real_b].float().cpu()
+                    mh_uns_r = (
+                        res["unseen_item_horizon_logits"][:real_b].float().cpu()
+                        if res.get("unseen_item_horizon_logits") is not None
+                        else None
+                    )
+                    mh_accumulator.update(
+                        mh_main=mh_main_r,
+                        mh_unseen=mh_uns_r,
+                        allowed_bn=split_meta["allowed_bn"][rows_real],
+                        unseen_bn=split_meta["unseen_bn"][rows_real],
+                        mh_item_targets=mh_b["mh_item_targets"],
+                        mh_item_valid=mh_b["mh_item_valid"],
+                    )
+                if on_cuda:
+                    chunk_main_dev.append(res["output"].logits[:real_b].float())
+                    if res["unseen_logits"] is not None:
+                        has_unseen = True
+                        chunk_unseen_dev.append(res["unseen_logits"][:real_b].float())
+                    if collect_esmm:
+                        if res.get("esmm_order_logits") is not None:
+                            chunk_ord_dev.append(res["esmm_order_logits"][:real_b, 0].float())
+                        if res.get("esmm_any_unseen_logits") is not None:
+                            chunk_ug_dev.append(res["esmm_any_unseen_logits"][:real_b, 0].float())
+                        if res.get("esmm_cond_main_logits") is not None:
+                            chunk_cm_dev.append(res["esmm_cond_main_logits"][:real_b].float())
+                        if res.get("esmm_cond_unseen_logits") is not None:
+                            chunk_cu_dev.append(res["esmm_cond_unseen_logits"][:real_b].float())
+                else:
+                    main_chunks.append(res["output"].logits[:real_b].float().cpu())
+                    if res["unseen_logits"] is not None:
+                        has_unseen = True
+                        unseen_chunks.append(res["unseen_logits"][:real_b].float().cpu())
+                    if collect_esmm:
+                        if res.get("esmm_order_logits") is not None:
+                            esmm_ord_chunks.append(res["esmm_order_logits"][:real_b, 0].float().cpu())
+                        if res.get("esmm_any_unseen_logits") is not None:
+                            esmm_ug_chunks.append(res["esmm_any_unseen_logits"][:real_b, 0].float().cpu())
+                        if res.get("esmm_cond_main_logits") is not None:
+                            esmm_cm_chunks.append(res["esmm_cond_main_logits"][:real_b].float().cpu())
+                        if res.get("esmm_cond_unseen_logits") is not None:
+                            esmm_cu_chunks.append(res["esmm_cond_unseen_logits"][:real_b].float().cpu())
+            if on_cuda:
+                if chunk_main_dev:
+                    main_chunks.append(torch.cat(chunk_main_dev, dim=0).cpu())
+                if chunk_unseen_dev:
+                    unseen_chunks.append(torch.cat(chunk_unseen_dev, dim=0).cpu())
+                if chunk_ord_dev:
+                    esmm_ord_chunks.append(torch.cat(chunk_ord_dev, dim=0).cpu())
+                if chunk_ug_dev:
+                    esmm_ug_chunks.append(torch.cat(chunk_ug_dev, dim=0).cpu())
+                if chunk_cm_dev:
+                    esmm_cm_chunks.append(torch.cat(chunk_cm_dev, dim=0).cpu())
+                if chunk_cu_dev:
+                    esmm_cu_chunks.append(torch.cat(chunk_cu_dev, dim=0).cpu())
+            del buf_cand
+        main_all = torch.cat(main_chunks, dim=0)
+        unseen_all = torch.cat(unseen_chunks, dim=0) if has_unseen else None
+        if collect_esmm and esmm_out is not None:
+            esmm_out["esmm_order_logits_1d"] = torch.cat(esmm_ord_chunks, dim=0) if esmm_ord_chunks else None
+            esmm_out["esmm_any_unseen_logits_1d"] = torch.cat(esmm_ug_chunks, dim=0) if esmm_ug_chunks else None
+            esmm_out["esmm_cond_main_logits"] = torch.cat(esmm_cm_chunks, dim=0) if esmm_cm_chunks else None
+            esmm_out["esmm_cond_unseen_logits"] = torch.cat(esmm_cu_chunks, dim=0) if esmm_cu_chunks else None
+        return main_all, unseen_all, v_bn.float().cpu(), item_dd_all
 
 
 @torch.no_grad()
@@ -851,6 +957,8 @@ def score_combined_pos_neg_validation(
     va_neg_mh: Optional[Mapping[str, Any]] = None,
     va_pos_span: Optional[Mapping[str, Any]] = None,
     va_neg_span: Optional[Mapping[str, Any]] = None,
+    va_pos_gpu_store: Optional[GPUResidentValSplit] = None,
+    va_neg_gpu_store: Optional[GPUResidentValSplit] = None,
 ) -> Dict[str, Any]:
     """Score both positive validation baskets and all-negative validation dates and return aligned tensors."""
     use_rr44 = (
@@ -910,6 +1018,7 @@ def score_combined_pos_neg_validation(
         mh_accumulator=mh_acc,
         split_span=va_pos_span,
         esmm_out=pos_esmm,
+        gpu_val_split=va_pos_gpu_store,
     )
     neg_main, neg_unseen, _, neg_item_dd = _score_split_with_due_delta(
         model,
@@ -936,6 +1045,7 @@ def score_combined_pos_neg_validation(
         mh_accumulator=mh_acc,
         split_span=va_neg_span,
         esmm_out=neg_esmm,
+        gpu_val_split=va_neg_gpu_store,
     )
     n_pos = len(va_pos_meta["customer_ids"])
     n_neg = len(va_neg_meta["customer_ids"])
@@ -1514,6 +1624,8 @@ def train_and_eval_negative_dates(
     dev: torch.device,
     amp: bool = False,
     compile_model: Optional[bool] = None,
+    compile_mode: str = "default",
+    gpu_resident_data: str = "auto",
     num_workers: Optional[int] = None,
     prefetch_batches: int = 6,
     sync_dir: Optional[Path] = None,
@@ -1529,11 +1641,9 @@ def train_and_eval_negative_dates(
     on_tpu = is_tpu_device(dev)
     on_cuda = dev.type == "cuda"
     use_bf16 = bool(amp and supports_native_bf16(dev))
+    gpu_prof = get_cuda_gpu_profile(dev)
     if on_cuda:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        if hasattr(torch, "set_float32_matmul_precision"):
-            torch.set_float32_matmul_precision("high")
+        configure_cuda_backend(dev)
     use_due = bool(model_cfg.get("include_due_delta_features", True))
     use_rr44 = bool(
         model_cfg.get(
@@ -1655,12 +1765,13 @@ def train_and_eval_negative_dates(
         from .span_replenishment import _get_span_device_consts
 
         _get_span_device_consts(dev)
+    eff_compile_mode = str(compile_mode or "default").strip()
     use_compile = bool(on_cuda and hasattr(torch, "compile")) if compile_model is None else bool(compile_model)
     train_model: Any = model
     compiled_active = False
     if use_compile and hasattr(torch, "compile"):
         try:
-            train_model = torch.compile(model, mode="default", dynamic=False)
+            train_model = torch.compile(model, mode=eff_compile_mode, dynamic=False)
             compiled_active = True
         except Exception as exc:
             print(f"[v2-neg-train] torch.compile unavailable ({type(exc).__name__}: {exc}); using eager mode.", flush=True)
@@ -1892,6 +2003,413 @@ def train_and_eval_negative_dates(
     unseen_head_weight = float(model_cfg.get("unseen_head_weight", 1.0))
     gen = torch.Generator().manual_seed(int(seed))
 
+    has_mh_train = multi_horizon_data is not None and item_horizon_loss_fn is not None
+    use_device_accum = on_tpu or on_cuda
+    use_static_loss = on_tpu or on_cuda
+    pad_tail_batch = on_tpu or (on_cuda and compiled_active)
+    cand_transfer_dtype = np.float16 if (on_cuda or on_tpu) else None
+
+    # Auto-stage training & validation datasets in GPU VRAM when free headroom allows
+    # (`full` on G4 96GB / A100 80GB; `meta` + pinned ring buffer + async H2D stream on A100 40GB).
+    gpu_train_store = try_build_gpu_resident_train_store(
+        requested_mode=gpu_resident_data,
+        dev=dev,
+        pos_meta=tr_pos_meta,
+        neg_meta=neg_tr_meta,
+        pos_cand38_mm=tr_pos_cand38_mm,
+        pos_extra5_mm=tr_pos_extra5_mm,
+        neg_cand38_mm=neg_tr_cand38_mm,
+        neg_extra5_mm=neg_tr_extra5_mm,
+        pos_item_timing2_mm=tr_pos_item_timing2_mm,
+        neg_item_timing2_mm=neg_tr_item_timing2_mm,
+        pos_cust_timing4=tr_pos_cust_timing4,
+        neg_cust_timing4=None,
+        pos_item_last10_mm=tr_pos_item_last10_mm,
+        neg_item_last10_mm=neg_tr_item_last10_mm,
+        pos_cust_extra3=tr_pos_cust_extra3,
+        neg_cust_extra3=neg_tr_cust_extra3,
+        include_due_delta_features=use_due,
+        use_replenishment_timing_43=use_t43,
+        use_repeat_rich_44=use_rr44,
+        product_prior_median_gap_days=prod_gap_prior,
+        product_prior_std_gap_days=prod_std_prior,
+        fallback_cust_median_gap_days=fallback_cust_gap,
+        fallback_cust_std_gap_days=fallback_cust_std,
+        pos_sample_weights=pos_sample_weights,
+        neg_sample_weights=neg_sample_weights,
+        need_aux_60d=bool(model.aux_60d_enabled),
+        multi_horizon_data=(multi_horizon_data if has_mh_train else None),
+        span_replenishment_data=(span_replenishment_data if use_span_repl else None),
+    )
+    va_pos_gpu_store, va_neg_gpu_store = try_build_gpu_resident_val_stores(
+        requested_mode=gpu_resident_data,
+        dev=dev,
+        va_pos_meta=va_pos_meta,
+        va_neg_meta=neg_va_meta,
+        va_pos_cand38_mm=va_pos_cand38_mm,
+        va_pos_extra5_mm=va_pos_extra5_mm,
+        va_neg_cand38_mm=neg_va_cand38_mm,
+        va_neg_extra5_mm=neg_va_extra5_mm,
+        va_pos_item_timing2_mm=va_pos_item_timing2_mm,
+        va_neg_item_timing2_mm=neg_va_item_timing2_mm,
+        va_pos_cust_timing4=va_pos_cust_timing4,
+        va_neg_cust_timing4=None,
+        va_pos_item_last10_mm=va_pos_item_last10_mm,
+        va_neg_item_last10_mm=neg_va_item_last10_mm,
+        va_pos_cust_extra3=va_pos_cust_extra3,
+        va_neg_cust_extra3=neg_va_cust_extra3,
+        include_due_delta_features=use_due,
+        use_replenishment_timing_43=use_t43,
+        use_repeat_rich_44=use_rr44,
+        product_prior_median_gap_days=prod_gap_prior,
+        product_prior_std_gap_days=prod_std_prior,
+        fallback_cust_median_gap_days=fallback_cust_gap,
+        fallback_cust_std_gap_days=fallback_cust_std,
+        va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+        va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+    )
+
+    def _compute_step_loss_core(
+        out_logits: Optional[torch.Tensor],
+        aux_60d_logits: Optional[torch.Tensor],
+        unseen_logits: Optional[torch.Tensor],
+        unseen_aux_60d_logits: Optional[torch.Tensor],
+        esmm_cond_main_logits: Optional[torch.Tensor],
+        esmm_cond_unseen_logits: Optional[torch.Tensor],
+        esmm_order_logits: Optional[torch.Tensor],
+        esmm_any_unseen_logits: Optional[torch.Tensor],
+        item_horizon_logits: Optional[torch.Tensor],
+        unseen_item_horizon_logits: Optional[torch.Tensor],
+        esmm_cond_item_horizon_logits: Optional[torch.Tensor],
+        esmm_cond_unseen_item_horizon_logits: Optional[torch.Tensor],
+        prm_base_main_logits: Optional[torch.Tensor],
+        prm_base_unseen_logits: Optional[torch.Tensor],
+        prm_base_main_horizon_logits: Optional[torch.Tensor],
+        prm_base_unseen_horizon_logits: Optional[torch.Tensor],
+        allowed_bn: torch.Tensor,
+        unseen_bn: torch.Tensor,
+        target_bn: torch.Tensor,
+        aux_60d_bn: Optional[torch.Tensor],
+        full_window: Optional[torch.Tensor],
+        first_observed: torch.Tensor,
+        is_negative_date: torch.Tensor,
+        sample_weight: Optional[torch.Tensor],
+        valid_batch_mask: Optional[torch.Tensor],
+        mh_item_targets: Optional[torch.Tensor],
+        mh_item_valid: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if use_esmm:
+            neg_mask_1d = is_negative_date.bool()
+            pos_mask_1d = ~neg_mask_1d
+            pos_valid_mask = pos_mask_1d if valid_batch_mask is None else (pos_mask_1d & valid_batch_mask.bool())
+            ret_valid_mask = ~first_observed.bool()
+            if valid_batch_mask is not None:
+                ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
+
+            base_main_1d = prm_base_main_logits if use_prm_decoupled else esmm_cond_main_logits
+            base_unseen_1d = (
+                (prm_base_unseen_logits if use_prm_decoupled else esmm_cond_unseen_logits)
+                if option_a
+                else None
+            )
+            assert base_main_1d is not None
+            loss_dict = compute_wave2_weighted_separated_losses(
+                main_logits=base_main_1d,
+                main_aux_60d_logits=(aux_60d_logits if (aux_60d_logits is not None and aux_60d_bn is not None) else None),
+                gen_unseen_logits=base_unseen_1d,
+                gen_unseen_aux_60d_logits=(
+                    unseen_aux_60d_logits
+                    if (option_a and unseen_aux_60d_logits is not None and aux_60d_bn is not None)
+                    else None
+                ),
+                allowed_bn=allowed_bn,
+                unseen_bn=unseen_bn,
+                target_bn=target_bn,
+                aux_60d_bn=(aux_60d_bn if aux_60d_bn is not None else torch.zeros_like(target_bn)),
+                full_window=(full_window if full_window is not None else torch.zeros_like(first_observed)),
+                first_observed=first_observed,
+                main_loss_fn=main_loss_fn,
+                main_aux_loss_fn=aux_loss_fn,
+                unseen_next_loss_fn=unseen_next_loss_fn,
+                unseen_60d_loss_fn=unseen_60d_loss_fn,
+                unseen_head_weight=unseen_head_weight,
+                separated_main_targets=separated_main,
+                sample_weight=sample_weight,
+                static_shapes=True,
+                valid_batch_mask=pos_valid_mask,
+                is_negative_date=None,
+                include_all_negative_in_unseen=False,
+                unseen_zero_target_bce_mask=False,
+                main_seen_only_mask=(separated_main and option_a),
+            )
+            loss = loss_dict["loss"]
+            assert loss is not None
+
+            if use_prm_decoupled:
+                assert esmm_cond_main_logits is not None
+                prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
+                    main_logits=esmm_cond_main_logits,
+                    main_aux_60d_logits=None,
+                    gen_unseen_logits=esmm_cond_unseen_logits if option_a else None,
+                    gen_unseen_aux_60d_logits=None,
+                    allowed_bn=allowed_bn,
+                    unseen_bn=unseen_bn,
+                    target_bn=target_bn,
+                    aux_60d_bn=torch.zeros_like(target_bn),
+                    full_window=torch.zeros_like(first_observed),
+                    first_observed=first_observed,
+                    main_loss_fn=main_loss_fn,
+                    main_aux_loss_fn=None,
+                    unseen_next_loss_fn=unseen_next_loss_fn,
+                    unseen_60d_loss_fn=None,
+                    unseen_head_weight=unseen_head_weight,
+                    separated_main_targets=separated_main,
+                    sample_weight=sample_weight,
+                    static_shapes=True,
+                    valid_batch_mask=pos_valid_mask,
+                    is_negative_date=None,
+                    include_all_negative_in_unseen=False,
+                    unseen_zero_target_bce_mask=False,
+                    main_seen_only_mask=(separated_main and option_a),
+                )
+                assert prm_loss_1d_dict["loss"] is not None
+                loss = loss + prm_loss_1d_dict["loss"]
+
+            has_seen_1d = ((~unseen_bn.bool()) & allowed_bn.bool()).any(dim=-1)
+            if float(esmm_order_bce_weight) > 0.0 and esmm_order_logits is not None:
+                loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
+                    esmm_order_logits[:, 0].float(),
+                    pos_mask_1d.float(),
+                    ret_valid_mask & has_seen_1d,
+                    sample_weight,
+                )
+            if float(esmm_unseen_gate_bce_weight) > 0.0 and esmm_any_unseen_logits is not None:
+                has_unseen_1d = (target_bn.bool() & unseen_bn.bool() & allowed_bn.bool()).any(dim=-1)
+                loss = loss + float(esmm_unseen_gate_bce_weight) * esmm_order_bce_loss(
+                    esmm_any_unseen_logits[:, 0].float(),
+                    has_unseen_1d.float(),
+                    ret_valid_mask & pos_mask_1d & has_seen_1d,
+                    sample_weight,
+                )
+
+            if esmm_joint_loss_fn is not None and out_logits is not None:
+                allowed_1d = allowed_bn.bool()
+                unseen_1d = unseen_bn.bool()
+                target_1d = target_bn.bool()
+                w_1d = (
+                    torch.ones((allowed_1d.size(0),), dtype=torch.float32, device=allowed_1d.device)
+                    if sample_weight is None
+                    else sample_weight.to(device=allowed_1d.device, dtype=torch.float32)
+                )
+                w_ret_1d = torch.where(ret_valid_mask, w_1d, torch.zeros_like(w_1d))
+                if separated_main:
+                    mask_jm_1d = allowed_1d & (~unseen_1d) & ret_valid_mask[:, None]
+                    y_jm_1d = (target_1d & (~unseen_1d)).float() * mask_jm_1d.float()
+                else:
+                    mask_jm_1d = allowed_1d & ret_valid_mask[:, None]
+                    y_jm_1d = target_1d.float() * mask_jm_1d.float()
+                loss = loss + esmm_joint_loss_fn(
+                    out_logits.float(),
+                    y_jm_1d,
+                    candidate_mask=mask_jm_1d,
+                    sample_weight=w_ret_1d,
+                )["loss"]
+                if option_a and unseen_logits is not None:
+                    mask_ju_1d = allowed_1d & unseen_1d & ret_valid_mask[:, None]
+                    y_ju_1d = (target_1d & unseen_1d).float() * mask_ju_1d.float()
+                    loss = loss + float(unseen_head_weight) * esmm_joint_loss_fn(
+                        unseen_logits.float(),
+                        y_ju_1d,
+                        candidate_mask=mask_ju_1d,
+                        sample_weight=w_ret_1d,
+                    )["loss"]
+        else:
+            base_main_1d = prm_base_main_logits if use_prm_decoupled else out_logits
+            base_unseen_1d = (
+                (prm_base_unseen_logits if use_prm_decoupled else unseen_logits)
+                if option_a
+                else None
+            )
+            assert base_main_1d is not None
+            loss_dict = compute_wave2_weighted_separated_losses(
+                main_logits=base_main_1d,
+                main_aux_60d_logits=(aux_60d_logits if (aux_60d_logits is not None and aux_60d_bn is not None) else None),
+                gen_unseen_logits=base_unseen_1d,
+                gen_unseen_aux_60d_logits=(
+                    unseen_aux_60d_logits
+                    if (option_a and unseen_aux_60d_logits is not None and aux_60d_bn is not None)
+                    else None
+                ),
+                allowed_bn=allowed_bn,
+                unseen_bn=unseen_bn,
+                target_bn=target_bn,
+                aux_60d_bn=(aux_60d_bn if aux_60d_bn is not None else torch.zeros_like(target_bn)),
+                full_window=(full_window if full_window is not None else torch.zeros_like(first_observed)),
+                first_observed=first_observed,
+                main_loss_fn=main_loss_fn,
+                main_aux_loss_fn=aux_loss_fn,
+                unseen_next_loss_fn=unseen_next_loss_fn,
+                unseen_60d_loss_fn=unseen_60d_loss_fn,
+                unseen_head_weight=unseen_head_weight,
+                separated_main_targets=separated_main,
+                sample_weight=sample_weight,
+                static_shapes=use_static_loss,
+                valid_batch_mask=valid_batch_mask,
+                is_negative_date=is_negative_date,
+                include_all_negative_in_unseen=True,
+                unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+            )
+            loss = loss_dict["loss"]
+            assert loss is not None
+            if use_prm_decoupled:
+                assert out_logits is not None
+                prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
+                    main_logits=out_logits,
+                    main_aux_60d_logits=None,
+                    gen_unseen_logits=unseen_logits if option_a else None,
+                    gen_unseen_aux_60d_logits=None,
+                    allowed_bn=allowed_bn,
+                    unseen_bn=unseen_bn,
+                    target_bn=target_bn,
+                    aux_60d_bn=torch.zeros_like(target_bn),
+                    full_window=torch.zeros_like(first_observed),
+                    first_observed=first_observed,
+                    main_loss_fn=main_loss_fn,
+                    main_aux_loss_fn=None,
+                    unseen_next_loss_fn=unseen_next_loss_fn,
+                    unseen_60d_loss_fn=None,
+                    unseen_head_weight=unseen_head_weight,
+                    separated_main_targets=separated_main,
+                    sample_weight=sample_weight,
+                    static_shapes=use_static_loss,
+                    valid_batch_mask=valid_batch_mask,
+                    is_negative_date=is_negative_date,
+                    include_all_negative_in_unseen=True,
+                    unseen_zero_target_bce_mask=use_opt_a_zero_mask,
+                )
+                assert prm_loss_1d_dict["loss"] is not None
+                loss = loss + prm_loss_1d_dict["loss"]
+
+        if mh_item_targets is not None and mh_item_valid is not None and item_horizon_loss_fn is not None:
+            esmm_h_gate_sw: Optional[torch.Tensor] = None
+            if use_esmm and eff_train_neg_keep_rate is not None:
+                w_base_mh = (
+                    sample_weight.to(device=allowed_bn.device, dtype=torch.float32)
+                    if sample_weight is not None
+                    else torch.ones((allowed_bn.size(0),), dtype=torch.float32, device=allowed_bn.device)
+                )
+                is_pos_1d = ~is_negative_date.bool()
+                esmm_h_gate_sw = w_base_mh * torch.where(is_pos_1d, eff_train_neg_keep_rate, 1.0)
+            base_mh_main = (
+                prm_base_main_horizon_logits
+                if (use_prm_decoupled and not use_esmm)
+                else item_horizon_logits
+            )
+            base_mh_unseen = (
+                (
+                    prm_base_unseen_horizon_logits
+                    if (use_prm_decoupled and not use_esmm)
+                    else unseen_item_horizon_logits
+                )
+                if option_a
+                else None
+            )
+            base_esmm_cond_mh_main = (
+                (prm_base_main_horizon_logits if use_prm_decoupled else esmm_cond_item_horizon_logits)
+                if use_esmm
+                else None
+            )
+            base_esmm_cond_mh_unseen = (
+                (prm_base_unseen_horizon_logits if use_prm_decoupled else esmm_cond_unseen_item_horizon_logits)
+                if (use_esmm and option_a)
+                else None
+            )
+            mh_item_loss = compute_multi_horizon_item_losses(
+                main_horizon_logits=base_mh_main,
+                unseen_horizon_logits=base_mh_unseen,
+                item_targets=mh_item_targets,
+                item_valid=mh_item_valid,
+                allowed_bn=allowed_bn,
+                unseen_bn=unseen_bn,
+                first_observed=first_observed,
+                horizon_loss_fn=item_horizon_loss_fn,
+                unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
+                sample_weight=sample_weight,
+                valid_batch_mask=valid_batch_mask,
+                separated_main_targets=separated_main,
+                unseen_head_weight=unseen_head_weight,
+                esmm_order_future_logits=(
+                    esmm_order_logits[:, 1:] if (use_esmm and esmm_order_logits is not None) else None
+                ),
+                esmm_any_unseen_future_logits=(
+                    esmm_any_unseen_logits[:, 1:] if (use_esmm and esmm_any_unseen_logits is not None) else None
+                ),
+                esmm_cond_main_horizon_logits=base_esmm_cond_mh_main,
+                esmm_cond_unseen_horizon_logits=base_esmm_cond_mh_unseen,
+                esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
+                esmm_horizon_order_bce_weight=(eff_esmm_h_ord_ws if use_esmm else 0.0),
+                esmm_horizon_unseen_gate_bce_weight=(eff_esmm_h_un_ws if use_esmm else 0.0),
+                esmm_horizon_gate_sample_weight=esmm_h_gate_sw,
+                esmm_horizon_order_mean_weights=esmm_h_order_mean_ws,
+                esmm_horizon_unseen_gate_mean_weights=esmm_h_unseen_gate_mean_ws,
+            )
+            loss = loss + mh_item_loss
+            if use_prm_decoupled:
+                prm_mh_item_loss = compute_multi_horizon_item_losses(
+                    main_horizon_logits=(None if use_esmm else item_horizon_logits),
+                    unseen_horizon_logits=(
+                        None if use_esmm else (unseen_item_horizon_logits if option_a else None)
+                    ),
+                    item_targets=mh_item_targets,
+                    item_valid=mh_item_valid,
+                    allowed_bn=allowed_bn,
+                    unseen_bn=unseen_bn,
+                    first_observed=first_observed,
+                    horizon_loss_fn=item_horizon_loss_fn,
+                    unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
+                    sample_weight=sample_weight,
+                    valid_batch_mask=valid_batch_mask,
+                    separated_main_targets=separated_main,
+                    unseen_head_weight=unseen_head_weight,
+                    esmm_order_future_logits=(
+                        esmm_order_logits[:, 1:].detach() if (use_esmm and esmm_order_logits is not None) else None
+                    ),
+                    esmm_any_unseen_future_logits=None,
+                    esmm_cond_main_horizon_logits=(esmm_cond_item_horizon_logits if use_esmm else None),
+                    esmm_cond_unseen_horizon_logits=(
+                        esmm_cond_unseen_item_horizon_logits if (use_esmm and option_a) else None
+                    ),
+                    esmm_horizon_joint_loss_fn=None,
+                    esmm_horizon_order_bce_weight=0.0,
+                    esmm_horizon_unseen_gate_bce_weight=0.0,
+                )
+                loss = loss + prm_mh_item_loss
+
+        return loss, loss_dict["main_loss"], loss_dict["option_a_loss"]
+
+    compiled_loss_active = False
+    step_loss_fn: Any = _compute_step_loss_core
+    if compiled_active and on_cuda and hasattr(torch, "compile"):
+        try:
+            step_loss_fn = torch.compile(_compute_step_loss_core, mode=eff_compile_mode, dynamic=False)
+            compiled_loss_active = True
+        except Exception as exc:
+            print(f"[v2-neg-train] compiled loss unavailable ({type(exc).__name__}: {exc}); using eager loss.", flush=True)
+            step_loss_fn = _compute_step_loss_core
+
+    gpu_stage_str = (
+        f"gpu_train={gpu_train_store.mode}({gpu_train_store.vram_gib:.1f}GiB,{gpu_train_store.stage_seconds:.1f}s)"
+        if gpu_train_store is not None
+        else "gpu_train=off"
+    )
+    gpu_val_str = "gpu_val=on" if (va_pos_gpu_store is not None and va_neg_gpu_store is not None) else "gpu_val=off"
+    gpu_hw_str = (
+        f" | gpu={gpu_prof.name}({gpu_prof.total_vram_gib:.0f}GiB,sm_{gpu_prof.sm_major}{gpu_prof.sm_minor},"
+        f"5span_eval_cap={gpu_prof.recommended_5span_eval_cap},{gpu_stage_str},{gpu_val_str},compile_loss={compiled_loss_active})"
+        if on_cuda
+        else ""
+    )
+
     print(
         f"\n[v2-neg-train] {run_name}: opt={optimizer_cfg} | train_pos={n_pos:,} + train_neg={n_neg:,} | "
         f"val_pos={len(va_pos_meta['customer_ids']):,} + val_neg={len(neg_va_meta['customer_ids']):,} | "
@@ -1912,7 +2430,7 @@ def train_and_eval_negative_dates(
         + f", neg_bce_mult={neg_date_bce_multiplier}, "
         f"optA_zero_unseen_w={opt_a_zero_unseen_w}, repeat_rich_44={use_rr44}, "
         f"init_bias={init_output_bias}, recency_hl={recency_half_life_days}, dev={dev}, bf16={use_bf16}, "
-        f"compile={compiled_active}, workers={eff_workers}, prefetch={eff_prefetch}",
+        f"compile={compiled_active}({eff_compile_mode}), workers={eff_workers}, prefetch={eff_prefetch}{gpu_hw_str}",
         flush=True,
     )
 
@@ -1921,12 +2439,6 @@ def train_and_eval_negative_dates(
     best_disc_key = (-1, -1.0, -1.0)
     epoch_history: List[Dict[str, Any]] = []
     t_train = time.perf_counter()
-
-    has_mh_train = multi_horizon_data is not None and item_horizon_loss_fn is not None
-    use_device_accum = on_tpu or on_cuda
-    use_static_loss = on_tpu or on_cuda
-    pad_tail_batch = on_tpu or (on_cuda and compiled_active)
-    cand_transfer_dtype = np.float16 if (on_cuda or on_tpu) else None
 
     def _build_cpu_batch(raw_global_idx: np.ndarray):
         g_idx = raw_global_idx
@@ -2024,394 +2536,90 @@ def train_and_eval_negative_dates(
             if use_cust_cycle
             else iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
         )
-        for _raw_idx, (global_idx, real_b, vbm_cpu, inp_cpu, meta_cpu, mh_cpu, span_cpu) in _iter_prefetched_batches(
-            batch_iter,
-            _build_cpu_batch,
-            num_workers=eff_workers,
-            prefetch=eff_prefetch,
-        ):
+        def _iter_dev_batches():
+            if gpu_train_store is not None:
+                yield from gpu_train_store.iter_epoch_batches(
+                    batch_iter,
+                    batch_size=int(batch_size),
+                    pad_tail_batch=pad_tail_batch,
+                    pad_fn=_pad_global_indices_for_tpu,
+                    num_workers=eff_workers,
+                    prefetch=eff_prefetch,
+                )
+                return
+            for _raw_idx, (g_idx, real_b_i, vbm_cpu, inp_cpu, meta_cpu, mh_cpu, span_cpu) in _iter_prefetched_batches(
+                batch_iter,
+                _build_cpu_batch,
+                num_workers=eff_workers,
+                prefetch=eff_prefetch,
+            ):
+                vbm_dev = vbm_cpu.to(dev, non_blocking=on_cuda) if vbm_cpu is not None else None
+                inp_dev, meta_dev = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=on_cuda)
+                if span_cpu is not None:
+                    inp_dev["cust_span_feats"] = span_cpu["cust_span_feats"].to(dev, non_blocking=on_cuda)
+                    inp_dev["item_repl_params"] = span_cpu["item_repl_params"].to(dev, non_blocking=on_cuda)
+                mh_dev = (
+                    move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=on_cuda)
+                    if mh_cpu is not None
+                    else None
+                )
+                yield g_idx, real_b_i, vbm_dev, inp_dev, meta_dev, mh_dev
+
+        for global_idx, real_b, valid_batch_mask, inp, meta_b, mh_b in _iter_dev_batches():
             train_rows += real_b
             optimizer_steps += 1
             opt.zero_grad(set_to_none=True)
-            valid_batch_mask = vbm_cpu.to(dev, non_blocking=on_cuda) if vbm_cpu is not None else None
-            inp, meta_b = move_mixed_batch_to_device(inp_cpu, meta_cpu, dev, non_blocking=on_cuda)
-            if span_cpu is not None:
-                inp["cust_span_feats"] = span_cpu["cust_span_feats"].to(dev, non_blocking=on_cuda)
-                inp["item_repl_params"] = span_cpu["item_repl_params"].to(dev, non_blocking=on_cuda)
-            mh_b = (
-                move_multi_horizon_batch_to_device(mh_cpu, dev, non_blocking=on_cuda)
-                if mh_cpu is not None
-                else None
-            )
 
             with wave2_autocast_context(dev, use_bf16):
                 res = train_model(**inp, prod_inputs=prod_inputs_dev, train_bn_limit=n_train_bn, return_aux=True)
 
-            if use_esmm:
-                neg_mask_1d = meta_b["is_negative_date"].bool()
-                pos_mask_1d = ~neg_mask_1d
-                pos_valid_mask = pos_mask_1d if valid_batch_mask is None else (pos_mask_1d & valid_batch_mask.bool())
-                ret_valid_mask = ~meta_b["first_observed"].bool()
+            loss, step_main_loss, step_opt_a_loss = step_loss_fn(
+                res["output"].logits if res["output"] is not None else None,
+                res.get("aux_60d_logits"),
+                res.get("unseen_logits"),
+                res.get("unseen_aux_60d_logits"),
+                res.get("esmm_cond_main_logits"),
+                res.get("esmm_cond_unseen_logits"),
+                res.get("esmm_order_logits"),
+                res.get("esmm_any_unseen_logits"),
+                res.get("item_horizon_logits"),
+                res.get("unseen_item_horizon_logits"),
+                res.get("esmm_cond_item_horizon_logits"),
+                res.get("esmm_cond_unseen_item_horizon_logits"),
+                res.get("prm_base_main_logits"),
+                res.get("prm_base_unseen_logits"),
+                res.get("prm_base_main_horizon_logits"),
+                res.get("prm_base_unseen_horizon_logits"),
+                meta_b["allowed_bn"],
+                meta_b["unseen_bn"],
+                meta_b["target_bn"],
+                meta_b["aux_60d_bn"],
+                meta_b["full_window"],
+                meta_b["first_observed"],
+                meta_b["is_negative_date"],
+                meta_b["sample_weight"],
+                valid_batch_mask,
+                mh_b["mh_item_targets"] if mh_b is not None else None,
+                mh_b["mh_item_valid"] if mh_b is not None else None,
+            )
+            if mh_b is not None and use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
+                gids_np = all_tr_cust_group_ids[global_idx].copy()
                 if valid_batch_mask is not None:
-                    ret_valid_mask = ret_valid_mask & valid_batch_mask.bool()
-
-                # 1. Pure conditional 1d ranking (BCE + RCR) with ZERO negative-date distortion:
-                #    - Main trains on ALL returning real purchases (`pos_valid_mask`).
-                #    - Option A trains strictly on purchases with >= 1 unseen item.
-                #    - Under `--prm-decoupled`, the base loss L(z0) supervises pre-PRM logits so Main,
-                #      Option A, Cross-Attention, and memory_encoder keep an exact T2-1 anchor, and a
-                #      separate L(z_final) supervises `z0.detach() + delta` (updating ONLY PRM, plus
-                #      ProductTower when `--prm-tower-grad` is enabled).
-                base_main_1d = res["prm_base_main_logits"] if use_prm_decoupled else res["esmm_cond_main_logits"]
-                base_unseen_1d = (
-                    (res["prm_base_unseen_logits"] if use_prm_decoupled else res["esmm_cond_unseen_logits"])
-                    if option_a
-                    else None
-                )
-                loss_dict = compute_wave2_weighted_separated_losses(
-                    main_logits=base_main_1d,
-                    main_aux_60d_logits=(
-                        res["aux_60d_logits"]
-                        if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                        else None
-                    ),
-                    gen_unseen_logits=base_unseen_1d,
-                    gen_unseen_aux_60d_logits=(
-                        res["unseen_aux_60d_logits"]
-                        if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                        else None
-                    ),
-                    allowed_bn=meta_b["allowed_bn"],
-                    unseen_bn=meta_b["unseen_bn"],
-                    target_bn=meta_b["target_bn"],
-                    aux_60d_bn=(
-                        meta_b["aux_60d_bn"]
-                        if meta_b["aux_60d_bn"] is not None
-                        else torch.zeros_like(meta_b["target_bn"])
-                    ),
-                    full_window=(
-                        meta_b["full_window"]
-                        if meta_b["full_window"] is not None
-                        else torch.zeros_like(meta_b["first_observed"])
-                    ),
-                    first_observed=meta_b["first_observed"],
-                    main_loss_fn=main_loss_fn,
-                    main_aux_loss_fn=aux_loss_fn,
-                    unseen_next_loss_fn=unseen_next_loss_fn,
-                    unseen_60d_loss_fn=unseen_60d_loss_fn,
-                    unseen_head_weight=unseen_head_weight,
-                    separated_main_targets=separated_main,
+                    gids_np[real_b:] = -1
+                gids_t = torch.from_numpy(gids_np).to(dev, non_blocking=on_cuda)
+                c_valid = mh_b["mh_cust_valid"]
+                if valid_batch_mask is not None:
+                    c_valid = c_valid & valid_batch_mask[:, None]
+                cyc_out = customer_cycle_loss(
+                    res["cust_cycle_logits"],
+                    mh_b["mh_cust_targets"],
+                    c_valid,
+                    gids_t,
                     sample_weight=meta_b["sample_weight"],
-                    static_shapes=True,
-                    valid_batch_mask=pos_valid_mask,
-                    is_negative_date=None,
-                    include_all_negative_in_unseen=False,
-                    unseen_zero_target_bce_mask=False,
-                    main_seen_only_mask=(separated_main and option_a),
+                    bce_weight=cust_cycle_bce_weight,
+                    pairwise_weight=cust_cycle_pair_weight,
                 )
-                loss = loss_dict["loss"]
-                assert loss is not None
-
-                if use_prm_decoupled:
-                    prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
-                        main_logits=res["esmm_cond_main_logits"],
-                        main_aux_60d_logits=None,
-                        gen_unseen_logits=res["esmm_cond_unseen_logits"] if option_a else None,
-                        gen_unseen_aux_60d_logits=None,
-                        allowed_bn=meta_b["allowed_bn"],
-                        unseen_bn=meta_b["unseen_bn"],
-                        target_bn=meta_b["target_bn"],
-                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
-                        full_window=torch.zeros_like(meta_b["first_observed"]),
-                        first_observed=meta_b["first_observed"],
-                        main_loss_fn=main_loss_fn,
-                        main_aux_loss_fn=None,
-                        unseen_next_loss_fn=unseen_next_loss_fn,
-                        unseen_60d_loss_fn=None,
-                        unseen_head_weight=unseen_head_weight,
-                        separated_main_targets=separated_main,
-                        sample_weight=meta_b["sample_weight"],
-                        static_shapes=True,
-                        valid_batch_mask=pos_valid_mask,
-                        is_negative_date=None,
-                        include_all_negative_in_unseen=False,
-                        unseen_zero_target_bce_mask=False,
-                        main_seen_only_mask=(separated_main and option_a),
-                    )
-                    assert prm_loss_1d_dict["loss"] is not None
-                    loss = loss + prm_loss_1d_dict["loss"]
-
-                # 2. Exact discrete 1d gate BCE (updates ONLY esmm_order_gate_head / esmm_unseen_gate_head):
-                #    p_order on returning dates with >= 1 eligible seen item (matches `has_seen` inference/eval bypass)
-                #    + p_any_unseen on returning real purchase dates with seen items
-                has_seen_1d = ((~meta_b["unseen_bn"].bool()) & meta_b["allowed_bn"].bool()).any(dim=-1)
-                if float(esmm_order_bce_weight) > 0.0 and res.get("esmm_order_logits") is not None:
-                    loss = loss + float(esmm_order_bce_weight) * esmm_order_bce_loss(
-                        res["esmm_order_logits"][:, 0].float(),
-                        pos_mask_1d.float(),
-                        ret_valid_mask & has_seen_1d,
-                        meta_b["sample_weight"],
-                    )
-                if float(esmm_unseen_gate_bce_weight) > 0.0 and res.get("esmm_any_unseen_logits") is not None:
-                    has_unseen_1d = (
-                        meta_b["target_bn"].bool() & meta_b["unseen_bn"].bool() & meta_b["allowed_bn"].bool()
-                    ).any(dim=-1)
-                    loss = loss + float(esmm_unseen_gate_bce_weight) * esmm_order_bce_loss(
-                        res["esmm_any_unseen_logits"][:, 0].float(),
-                        has_unseen_1d.float(),
-                        ret_valid_mask & pos_mask_1d & has_seen_1d,
-                        meta_b["sample_weight"],
-                    )
-
-                # 3. End-to-end joint calibration BCE across returning dates (pos + neg; excludes 100%-pos cold-start 1d rows).
-                #    Because `Wave2BE2ERanker.forward()` detaches conditional logits inside `output.logits`
-                #    and `unseen_logits`, gradients flow ONLY into `esmm_order_head`.
-                #    Under separated targets, restrict Main joint loss strictly to seen eligible items (C1 & H1 fixes).
-                if esmm_joint_loss_fn is not None:
-                    allowed_1d = meta_b["allowed_bn"].bool()
-                    unseen_1d = meta_b["unseen_bn"].bool()
-                    target_1d = meta_b["target_bn"].bool()
-                    w_1d = (
-                        torch.ones((allowed_1d.size(0),), dtype=torch.float32, device=dev)
-                        if meta_b["sample_weight"] is None
-                        else meta_b["sample_weight"].to(device=dev, dtype=torch.float32)
-                    )
-                    w_ret_1d = torch.where(ret_valid_mask, w_1d, torch.zeros_like(w_1d))
-                    if separated_main:
-                        mask_jm_1d = allowed_1d & (~unseen_1d) & ret_valid_mask[:, None]
-                        y_jm_1d = (target_1d & (~unseen_1d)).float() * mask_jm_1d.float()
-                    else:
-                        mask_jm_1d = allowed_1d & ret_valid_mask[:, None]
-                        y_jm_1d = target_1d.float() * mask_jm_1d.float()
-                    loss = loss + esmm_joint_loss_fn(
-                        res["output"].logits.float(),
-                        y_jm_1d,
-                        candidate_mask=mask_jm_1d,
-                        sample_weight=w_ret_1d,
-                    )["loss"]
-                    if option_a and res.get("unseen_logits") is not None:
-                        mask_ju_1d = allowed_1d & unseen_1d & ret_valid_mask[:, None]
-                        y_ju_1d = (target_1d & unseen_1d).float() * mask_ju_1d.float()
-                        loss = loss + float(unseen_head_weight) * esmm_joint_loss_fn(
-                            res["unseen_logits"].float(),
-                            y_ju_1d,
-                            candidate_mask=mask_ju_1d,
-                            sample_weight=w_ret_1d,
-                        )["loss"]
-            else:
-                base_main_1d = res["prm_base_main_logits"] if use_prm_decoupled else res["output"].logits
-                base_unseen_1d = (
-                    (res["prm_base_unseen_logits"] if use_prm_decoupled else res["unseen_logits"])
-                    if option_a
-                    else None
-                )
-                loss_dict = compute_wave2_weighted_separated_losses(
-                    main_logits=base_main_1d,
-                    main_aux_60d_logits=(
-                        res["aux_60d_logits"]
-                        if (res["aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                        else None
-                    ),
-                    gen_unseen_logits=base_unseen_1d,
-                    gen_unseen_aux_60d_logits=(
-                        res["unseen_aux_60d_logits"]
-                        if (option_a and res["unseen_aux_60d_logits"] is not None and meta_b["aux_60d_bn"] is not None)
-                        else None
-                    ),
-                    allowed_bn=meta_b["allowed_bn"],
-                    unseen_bn=meta_b["unseen_bn"],
-                    target_bn=meta_b["target_bn"],
-                    aux_60d_bn=(
-                        meta_b["aux_60d_bn"]
-                        if meta_b["aux_60d_bn"] is not None
-                        else torch.zeros_like(meta_b["target_bn"])
-                    ),
-                    full_window=(
-                        meta_b["full_window"]
-                        if meta_b["full_window"] is not None
-                        else torch.zeros_like(meta_b["first_observed"])
-                    ),
-                    first_observed=meta_b["first_observed"],
-                    main_loss_fn=main_loss_fn,
-                    main_aux_loss_fn=aux_loss_fn,
-                    unseen_next_loss_fn=unseen_next_loss_fn,
-                    unseen_60d_loss_fn=unseen_60d_loss_fn,
-                    unseen_head_weight=unseen_head_weight,
-                    separated_main_targets=separated_main,
-                    sample_weight=meta_b["sample_weight"],
-                    static_shapes=use_static_loss,
-                    valid_batch_mask=valid_batch_mask,
-                    is_negative_date=meta_b["is_negative_date"],
-                    include_all_negative_in_unseen=True,
-                    unseen_zero_target_bce_mask=use_opt_a_zero_mask,
-                )
-                loss = loss_dict["loss"]
-                assert loss is not None
-                if use_prm_decoupled:
-                    prm_loss_1d_dict = compute_wave2_weighted_separated_losses(
-                        main_logits=res["output"].logits,
-                        main_aux_60d_logits=None,
-                        gen_unseen_logits=res["unseen_logits"] if option_a else None,
-                        gen_unseen_aux_60d_logits=None,
-                        allowed_bn=meta_b["allowed_bn"],
-                        unseen_bn=meta_b["unseen_bn"],
-                        target_bn=meta_b["target_bn"],
-                        aux_60d_bn=torch.zeros_like(meta_b["target_bn"]),
-                        full_window=torch.zeros_like(meta_b["first_observed"]),
-                        first_observed=meta_b["first_observed"],
-                        main_loss_fn=main_loss_fn,
-                        main_aux_loss_fn=None,
-                        unseen_next_loss_fn=unseen_next_loss_fn,
-                        unseen_60d_loss_fn=None,
-                        unseen_head_weight=unseen_head_weight,
-                        separated_main_targets=separated_main,
-                        sample_weight=meta_b["sample_weight"],
-                        static_shapes=use_static_loss,
-                        valid_batch_mask=valid_batch_mask,
-                        is_negative_date=meta_b["is_negative_date"],
-                        include_all_negative_in_unseen=True,
-                        unseen_zero_target_bce_mask=use_opt_a_zero_mask,
-                    )
-                    assert prm_loss_1d_dict["loss"] is not None
-                    loss = loss + prm_loss_1d_dict["loss"]
-
-            if mh_b is not None and item_horizon_loss_fn is not None:
-                esmm_h_gate_sw: Optional[torch.Tensor] = None
-                if use_esmm and eff_train_neg_keep_rate is not None:
-                    w_base_mh = (
-                        meta_b["sample_weight"].to(device=dev, dtype=torch.float32)
-                        if meta_b["sample_weight"] is not None
-                        else torch.ones((meta_b["allowed_bn"].size(0),), dtype=torch.float32, device=dev)
-                    )
-                    # Exact bounded Horvitz-Thompson IPW for h=1..4 future-span gates under 1d case-control sampling:
-                    # ALL day-0 positives (both returning and first_observed) have inclusion prob pi=1.0 -> weight q_-;
-                    # uniform-calendar negative days have pi=q_- -> weight 1.0.
-                    is_pos_1d = ~meta_b["is_negative_date"].bool()
-                    esmm_h_gate_sw = w_base_mh * torch.where(
-                        is_pos_1d,
-                        eff_train_neg_keep_rate,
-                        1.0,
-                    )
-                base_mh_main = (
-                    res.get("prm_base_main_horizon_logits")
-                    if (use_prm_decoupled and not use_esmm)
-                    else res.get("item_horizon_logits")
-                )
-                base_mh_unseen = (
-                    (
-                        res.get("prm_base_unseen_horizon_logits")
-                        if (use_prm_decoupled and not use_esmm)
-                        else res.get("unseen_item_horizon_logits")
-                    )
-                    if option_a
-                    else None
-                )
-                base_esmm_cond_mh_main = (
-                    (
-                        res.get("prm_base_main_horizon_logits")
-                        if use_prm_decoupled
-                        else res.get("esmm_cond_item_horizon_logits")
-                    )
-                    if use_esmm
-                    else None
-                )
-                base_esmm_cond_mh_unseen = (
-                    (
-                        res.get("prm_base_unseen_horizon_logits")
-                        if use_prm_decoupled
-                        else res.get("esmm_cond_unseen_item_horizon_logits")
-                    )
-                    if (use_esmm and option_a)
-                    else None
-                )
-                mh_item_loss = compute_multi_horizon_item_losses(
-                    main_horizon_logits=base_mh_main,
-                    unseen_horizon_logits=base_mh_unseen,
-                    item_targets=mh_b["mh_item_targets"],
-                    item_valid=mh_b["mh_item_valid"],
-                    allowed_bn=meta_b["allowed_bn"],
-                    unseen_bn=meta_b["unseen_bn"],
-                    first_observed=meta_b["first_observed"],
-                    horizon_loss_fn=item_horizon_loss_fn,
-                    unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
-                    sample_weight=meta_b["sample_weight"],
-                    valid_batch_mask=valid_batch_mask,
-                    separated_main_targets=separated_main,
-                    unseen_head_weight=unseen_head_weight,
-                    esmm_order_future_logits=(
-                        res["esmm_order_logits"][:, 1:]
-                        if (use_esmm and res.get("esmm_order_logits") is not None)
-                        else None
-                    ),
-                    esmm_any_unseen_future_logits=(
-                        res["esmm_any_unseen_logits"][:, 1:]
-                        if (use_esmm and res.get("esmm_any_unseen_logits") is not None)
-                        else None
-                    ),
-                    esmm_cond_main_horizon_logits=base_esmm_cond_mh_main,
-                    esmm_cond_unseen_horizon_logits=base_esmm_cond_mh_unseen,
-                    esmm_horizon_joint_loss_fn=esmm_horizon_joint_loss_fn if use_esmm else None,
-                    esmm_horizon_order_bce_weight=(eff_esmm_h_ord_ws if use_esmm else 0.0),
-                    esmm_horizon_unseen_gate_bce_weight=(eff_esmm_h_un_ws if use_esmm else 0.0),
-                    esmm_horizon_gate_sample_weight=esmm_h_gate_sw,
-                    esmm_horizon_order_mean_weights=esmm_h_order_mean_ws,
-                    esmm_horizon_unseen_gate_mean_weights=esmm_h_unseen_gate_mean_ws,
-                )
-                loss = loss + mh_item_loss
-                if use_prm_decoupled:
-                    prm_mh_item_loss = compute_multi_horizon_item_losses(
-                        main_horizon_logits=(None if use_esmm else res.get("item_horizon_logits")),
-                        unseen_horizon_logits=(
-                            None if use_esmm else (res.get("unseen_item_horizon_logits") if option_a else None)
-                        ),
-                        item_targets=mh_b["mh_item_targets"],
-                        item_valid=mh_b["mh_item_valid"],
-                        allowed_bn=meta_b["allowed_bn"],
-                        unseen_bn=meta_b["unseen_bn"],
-                        first_observed=meta_b["first_observed"],
-                        horizon_loss_fn=item_horizon_loss_fn,
-                        unseen_horizon_loss_fn=unseen_item_horizon_loss_fn,
-                        sample_weight=meta_b["sample_weight"],
-                        valid_batch_mask=valid_batch_mask,
-                        separated_main_targets=separated_main,
-                        unseen_head_weight=unseen_head_weight,
-                        # Pass detached `esmm_order_future_logits` with 0.0 gate weights so the ESMM conditional
-                        # ranking branch runs strictly on `z_final` without duplicating any gate BCE or joint loss.
-                        esmm_order_future_logits=(
-                            res["esmm_order_logits"][:, 1:].detach()
-                            if (use_esmm and res.get("esmm_order_logits") is not None)
-                            else None
-                        ),
-                        esmm_any_unseen_future_logits=None,
-                        esmm_cond_main_horizon_logits=(
-                            res.get("esmm_cond_item_horizon_logits") if use_esmm else None
-                        ),
-                        esmm_cond_unseen_horizon_logits=(
-                            res.get("esmm_cond_unseen_item_horizon_logits") if (use_esmm and option_a) else None
-                        ),
-                        esmm_horizon_joint_loss_fn=None,
-                        esmm_horizon_order_bce_weight=0.0,
-                        esmm_horizon_unseen_gate_bce_weight=0.0,
-                    )
-                    loss = loss + prm_mh_item_loss
-                if use_cust_cycle and res.get("cust_cycle_logits") is not None and all_tr_cust_group_ids is not None:
-                    gids_np = all_tr_cust_group_ids[global_idx].copy()
-                    if valid_batch_mask is not None:
-                        gids_np[real_b:] = -1
-                    gids_t = torch.from_numpy(gids_np).to(dev, non_blocking=on_cuda)
-                    c_valid = mh_b["mh_cust_valid"]
-                    if valid_batch_mask is not None:
-                        c_valid = c_valid & valid_batch_mask[:, None]
-                    cyc_out = customer_cycle_loss(
-                        res["cust_cycle_logits"],
-                        mh_b["mh_cust_targets"],
-                        c_valid,
-                        gids_t,
-                        sample_weight=meta_b["sample_weight"],
-                        bce_weight=cust_cycle_bce_weight,
-                        pairwise_weight=cust_cycle_pair_weight,
-                    )
-                    loss = loss + cyc_out["loss"]
+                loss = loss + cyc_out["loss"]
 
             if use_device_accum:
                 loss.backward()
@@ -2439,13 +2647,13 @@ def train_and_eval_negative_dates(
                 # Accumulate scalar metrics BEFORE `tpu_optimizer_step` so they fuse into the same XLA step graph.
                 dev_loss_sum = dev_loss_sum + loss.detach()
                 dev_steps += 1
-                if loss_dict["main_loss"] is not None:
+                if step_main_loss is not None:
                     assert dev_main_loss_sum is not None
-                    dev_main_loss_sum = dev_main_loss_sum + loss_dict["main_loss"].detach()
+                    dev_main_loss_sum = dev_main_loss_sum + step_main_loss.detach()
                     dev_main_steps += 1
-                if loss_dict["option_a_loss"] is not None:
+                if step_opt_a_loss is not None:
                     assert dev_opt_a_loss_sum is not None
-                    dev_opt_a_loss_sum = dev_opt_a_loss_sum + loss_dict["option_a_loss"].detach()
+                    dev_opt_a_loss_sum = dev_opt_a_loss_sum + step_opt_a_loss.detach()
                     dev_opt_a_steps += 1
                 if on_tpu:
                     tpu_optimizer_step(opt, dev)
@@ -2491,10 +2699,10 @@ def train_and_eval_negative_dates(
                         raise FloatingPointError(f"Non-finite grad_norm at epoch {ep}: {grad_norm}")
                 opt.step()
                 losses.append(float(loss.detach().cpu()))
-                if loss_dict["main_loss"] is not None:
-                    main_losses.append(float(loss_dict["main_loss"].detach().cpu()))
-                if loss_dict["option_a_loss"] is not None:
-                    opt_a_losses.append(float(loss_dict["option_a_loss"].detach().cpu()))
+                if step_main_loss is not None:
+                    main_losses.append(float(step_main_loss.detach().cpu()))
+                if step_opt_a_loss is not None:
+                    opt_a_losses.append(float(step_opt_a_loss.detach().cpu()))
 
         if use_device_accum and dev_steps > 0:
             assert dev_loss_sum is not None
@@ -2546,6 +2754,8 @@ def train_and_eval_negative_dates(
             amp=amp,
             va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
             va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+            va_pos_gpu_store=va_pos_gpu_store,
+            va_neg_gpu_store=va_neg_gpu_store,
         )
         validation_forward_finished = time.perf_counter()
         ev = evaluate_pos_neg_scored(
@@ -2711,6 +2921,14 @@ def train_and_eval_negative_dates(
             flush=True,
         )
 
+    # Free training VRAM store before final evaluation & calendar calibration so full VRAM is available.
+    if gpu_train_store is not None:
+        del gpu_train_store
+        gpu_train_store = None
+        gc.collect()
+        if on_cuda:
+            torch.cuda.empty_cache()
+
     final_eval_started = time.perf_counter()
     for stale_npz in out_dir.glob("predictions_*.npz"):
         stale_npz.unlink(missing_ok=True)
@@ -2772,6 +2990,8 @@ def train_and_eval_negative_dates(
             va_neg_mh=(multi_horizon_data["neg_val"] if want_mh_eval else None),
             va_pos_span=(span_replenishment_data["pos_val"] if (use_span_repl and span_replenishment_data is not None) else None),
             va_neg_span=(span_replenishment_data["neg_val"] if (use_span_repl and span_replenishment_data is not None) else None),
+            va_pos_gpu_store=va_pos_gpu_store,
+            va_neg_gpu_store=va_neg_gpu_store,
         )
         ev_full = evaluate_pos_neg_scored(
             scored,
@@ -2892,7 +3112,7 @@ def train_and_eval_negative_dates(
     }
     atomic_json(summary, out_dir / "result.json", overwrite=True)
     sync_outputs_to_dir(sync_dir, (out_dir,))
-    del model, opt, sch
+    del model, opt, sch, va_pos_gpu_store, va_neg_gpu_store
     gc.collect()
     if dev.type == "cuda":
         torch.cuda.empty_cache()
@@ -3273,7 +3493,10 @@ def main() -> None:
         "--eval-batch-size",
         type=int,
         default=None,
-        help="Evaluation batch size. Defaults to at least 512 on CUDA/TPU for training batches of 128 or more; five-span models cap evaluation at 128.",
+        help=(
+            "Evaluation batch size. Defaults to VRAM-aware caps on CUDA (1024 on >=70 GiB G4/A100-80GB, "
+            "512 on >=36 GiB A100-40GB, 128 on <36 GiB L4/TPU for 5-span models)."
+        ),
     )
     parser.add_argument("--optimizer", choices=SUPPORTED_OPTIMIZERS, default="adamw")
     parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 1e-3 adamw/muon, 1e-2 sgdm).")
@@ -3498,6 +3721,21 @@ def main() -> None:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA.")
+    parser.add_argument(
+        "--compile-mode",
+        choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+        default="default",
+        help="torch.compile mode on CUDA (default: 'default'; pure runtime flag, excluded from run_identity).",
+    )
+    parser.add_argument(
+        "--gpu-resident-data",
+        choices=("auto", "full", "meta", "off"),
+        default="auto",
+        help=(
+            "GPU VRAM dataset residency policy on CUDA: 'auto' selects 'full' on G4 96GB / A100 80GB, "
+            "'meta' + pinned ring buffer + async H2D stream on A100 40GB, and 'off' on L4 24GB."
+        ),
+    )
     parser.add_argument(
         "--num-workers",
         type=int,
@@ -3772,7 +4010,7 @@ def main() -> None:
 
     dev = resolve_wave2_device(args.device)
     if dev.type == "cuda":
-        torch.set_float32_matmul_precision("high")
+        configure_cuda_backend(dev)
     out_dir = ARTIFACT_ROOT / f"neg_dates_{args.run_name}-seed{args.seed}"
     evidence_path = EVIDENCE_ROOT / f"v2_full_neg_dates_{args.run_name}_seed{args.seed}.json"
     checkpoint_sha = None
@@ -3783,8 +4021,8 @@ def main() -> None:
         )
     # Exclude pure runtime/orchestration flags that do not alter numerical outputs.
     control_flags = {
-        "cache_sync_dir", "check_feature_correlations", "device", "eval_checkpoint", "eval_out",
-        "in_memory", "no_compile", "num_workers", "prefetch_batches", "prepare_only",
+        "cache_sync_dir", "check_feature_correlations", "compile_mode", "device", "eval_checkpoint", "eval_out",
+        "gpu_resident_data", "in_memory", "no_compile", "num_workers", "prefetch_batches", "prepare_only",
         "rebuild_caches", "rebuild_prepared", "reuse_completed", "sync_dir",
     }
     precision_str = "bf16" if args.amp and supports_native_bf16(dev) else "fp32"
@@ -3942,6 +4180,8 @@ def main() -> None:
         dev=dev,
         amp=args.amp,
         compile_model=(False if args.no_compile else None),
+        compile_mode=args.compile_mode,
+        gpu_resident_data=args.gpu_resident_data,
         num_workers=args.num_workers,
         prefetch_batches=args.prefetch_batches,
         sync_dir=args.sync_dir,

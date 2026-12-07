@@ -1046,16 +1046,22 @@ class TopKCloneCopurchaseReranker(nn.Module):
             + gamma_z_cl * top_p0[:, None, None, :]
         )
         if self.clone_edge_weights is not None and clone_edge_table is not None:
-            e_cl = clone_edge_table[idx_bsk[:, :, None], idx_bsk[:, None, :]].float()  # (BS, K, K, E_cl)
+            t_c = int(clone_edge_table.size(0))
+            flat_cl_idx = idx_bsk[:, :, None] * t_c + idx_bsk[:, None, :]
+            e_cl = F.embedding(
+                flat_cl_idx, clone_edge_table.reshape(t_c * t_c, self.num_clone_edge_features)
+            ).float()  # (BS, K, K, E_cl)
             w_cl = self.clone_edge_weights.float()
             if self.num_spans == 1:
-                cl_edge_bias = torch.einsum("bije,he->bhij", e_cl, w_cl[0])
+                cl_edge_bias = torch.matmul(e_cl, w_cl[0].t()).permute(0, 3, 1, 2)
             else:
-                cl_edge_bias = torch.einsum(
-                    "bsije,she->bshij",
-                    e_cl.view(b_size, n_spans, k_eff, k_eff, self.num_clone_edge_features),
-                    w_cl[:n_spans],
-                ).reshape(bs, self.num_heads, k_eff, k_eff)
+                e_cl_s = e_cl.view(b_size, n_spans, k_eff * k_eff, self.num_clone_edge_features)
+                cl_edge_bias = (
+                    torch.matmul(e_cl_s, w_cl[:n_spans].transpose(-1, -2))
+                    .view(b_size, n_spans, k_eff, k_eff, self.num_heads)
+                    .permute(0, 1, 4, 2, 3)
+                    .reshape(bs, self.num_heads, k_eff, k_eff)
+                )
             logits_cl = logits_cl + cl_edge_bias
         invalid_cl = (~top_valid[:, None, None, :]) | eye_k
         logits_cl = logits_cl.masked_fill(invalid_cl, neg_inf)
@@ -1124,16 +1130,22 @@ class TopKCloneCopurchaseReranker(nn.Module):
             + gamma_z_cop * kv_p[:, None, None, :]
         )
         if self.cop_edge_weights is not None and cop_edge_table is not None and kv_idx is not None:
-            e_cop = cop_edge_table[idx_bsk[:, :, None], kv_idx[:, None, :]].float()  # (BS, K, M_kv, E_cop)
+            t_c = int(cop_edge_table.size(0))
+            flat_cop_idx = idx_bsk[:, :, None] * t_c + kv_idx[:, None, :]
+            e_cop = F.embedding(
+                flat_cop_idx, cop_edge_table.reshape(t_c * t_c, self.num_cop_edge_features)
+            ).float()  # (BS, K, M_kv, E_cop)
             w_cop = self.cop_edge_weights.float()
             if self.num_spans == 1:
-                cop_edge_bias = torch.einsum("bije,he->bhij", e_cop, w_cop[0])
+                cop_edge_bias = torch.matmul(e_cop, w_cop[0].t()).permute(0, 3, 1, 2)
             else:
-                cop_edge_bias = torch.einsum(
-                    "bsije,she->bshij",
-                    e_cop.view(b_size, n_spans, k_eff, m_kv, self.num_cop_edge_features),
-                    w_cop[:n_spans],
-                ).reshape(bs, self.num_heads, k_eff, m_kv)
+                e_cop_s = e_cop.view(b_size, n_spans, k_eff * m_kv, self.num_cop_edge_features)
+                cop_edge_bias = (
+                    torch.matmul(e_cop_s, w_cop[:n_spans].transpose(-1, -2))
+                    .view(b_size, n_spans, k_eff, m_kv, self.num_heads)
+                    .permute(0, 1, 4, 2, 3)
+                    .reshape(bs, self.num_heads, k_eff, m_kv)
+                )
             logits_cop = logits_cop + cop_edge_bias
         invalid_cop = (~kv_valid[:, None, None, :]) | self_mask
         logits_cop = logits_cop.masked_fill(invalid_cop, neg_inf)
@@ -1611,6 +1623,10 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             )
         else:
             self.register_buffer("_product_pairwise_edges", None, persistent=True)
+        self.register_buffer("_pmi_edge_mat", None, persistent=False)
+        self.register_buffer("_prm_clone_edge_table", None, persistent=False)
+        self.register_buffer("_prm_cop_edge_table", None, persistent=False)
+        self._refresh_pairwise_edge_views()
 
         prm_dim = min(64, max(16, (self.d_model // 2) // 4 * 4))
         prm_num_spans = (
@@ -1653,13 +1669,37 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             else None
         )
 
+    def _refresh_pairwise_edge_views(self) -> None:
+        """Pre-slice contiguous non-persistent edge views so forward() never copies 31 MB/step."""
+        edges = self._product_pairwise_edges
+        if edges is None:
+            self._pmi_edge_mat = None
+            self._prm_clone_edge_table = None
+            self._prm_cop_edge_table = None
+            return
+        self._pmi_edge_mat = edges[..., 0].contiguous() if self.self_attn_hist_bias else None
+        if self.prm_decoupled and self.prm_clone_edge_indices:
+            self._prm_clone_edge_table = edges.index_select(
+                -1, self._prm_clone_edge_idx.to(device=edges.device)
+            ).contiguous()
+        else:
+            self._prm_clone_edge_table = None
+        if self.prm_decoupled and self.prm_cop_edge_indices:
+            self._prm_cop_edge_table = edges.index_select(
+                -1, self._prm_cop_edge_idx.to(device=edges.device)
+            ).contiguous()
+        else:
+            self._prm_cop_edge_table = None
+
     def set_product_pairwise_edges(self, edges: Optional[torch.Tensor]) -> None:
         """Attach or replace the persistent `(C, C, 7)` float16 pairwise product edge buffer."""
         if edges is None:
             self._product_pairwise_edges = None
+            self._refresh_pairwise_edge_views()
             return
         dev = next(self.parameters()).device
         self._product_pairwise_edges = torch.as_tensor(edges, dtype=torch.float16, device=dev).contiguous()
+        self._refresh_pairwise_edge_views()
 
     def _load_from_state_dict(
         self,
@@ -1681,6 +1721,59 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
+        self._refresh_pairwise_edge_views()
+
+    def _run_memory_encoder_with_bias(
+        self,
+        m_raw: torch.Tensor,
+        bias_full: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run `memory_encoder` with `(B, H, M, M)` additive attention bias via direct SDPA.
+
+        Uses `F.scaled_dot_product_attention` with `memory_encoder`'s exact layer weights/norms/dropout:
+          - On CUDA, pads `M` (e.g., 33 -> 40, multiple of 8) with `-inf` bias to unlock CUTLASS
+            Memory-Efficient SDPA.
+          - Across all devices, avoids PyTorch's `nn.TransformerEncoder` eval+no_grad C++ fast-path
+            NaN bug on 3D float additive masks with `-inf` entries.
+        """
+        if all(
+            (not getattr(layer, "norm_first", False))
+            and getattr(layer.self_attn, "_qkv_same_embed_dim", False)
+            and layer.self_attn.in_proj_weight is not None
+            for layer in self.memory_encoder.layers
+        ):
+            b_size, m_len, d_m = m_raw.shape
+            n_h = self.num_heads
+            d_h = d_m // n_h
+            pad_m = (8 - (m_len % 8)) if (m_raw.device.type == "cuda" and (m_len % 8) != 0) else 0
+            x = m_raw
+            sdpa_bias = bias_full.to(dtype=x.dtype)
+            if pad_m > 0:
+                sdpa_bias = F.pad(sdpa_bias, (0, pad_m), value=-torch.inf)
+            for layer in self.memory_encoder.layers:
+                mha = layer.self_attn
+                qkv = F.linear(x, mha.in_proj_weight, mha.in_proj_bias).view(b_size, m_len, 3, n_h, d_h)
+                q = qkv[:, :, 0].transpose(1, 2)
+                k = qkv[:, :, 1].transpose(1, 2)
+                v = qkv[:, :, 2].transpose(1, 2)
+                if pad_m > 0:
+                    k = F.pad(k, (0, 0, 0, pad_m))
+                    v = F.pad(v, (0, 0, 0, pad_m))
+                drop_p = float(mha.dropout) if self.training else 0.0
+                attn_out = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=sdpa_bias.to(dtype=q.dtype), dropout_p=drop_p
+                )
+                sa_out = mha.out_proj(attn_out.transpose(1, 2).reshape(b_size, m_len, d_m))
+                x = layer.norm1(x + layer.dropout1(sa_out))
+                ff_out = layer.linear2(layer.dropout(layer.activation(layer.linear1(x))))
+                x = layer.norm2(x + layer.dropout2(ff_out))
+            if self.memory_encoder.norm is not None:
+                x = self.memory_encoder.norm(x)
+            return torch.nan_to_num(x, nan=0.0)
+
+        b_size, m_len, _ = m_raw.shape
+        attn_mask_3d = bias_full.reshape(b_size * self.num_heads, m_len, m_len).to(dtype=m_raw.dtype)
+        return torch.nan_to_num(self.memory_encoder(m_raw, mask=attn_mask_3d), nan=0.0)
 
     @torch.no_grad()
     def precompute_product_vectors(self, prod_inputs: Mapping[str, Any]) -> torch.Tensor:
@@ -2071,9 +2164,15 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             if self._product_pairwise_edges is not None and int(self._product_pairwise_edges.size(0)) >= c_slate:
                 pid0 = (safe_seq_pids - 1).clamp(0, c_slate - 1)
                 pid_pos = safe_seq_pids > 0
-                pmi_mat = self._product_pairwise_edges[..., 0]
+                pmi_mat = (
+                    self._pmi_edge_mat
+                    if (self._pmi_edge_mat is not None and int(self._pmi_edge_mat.size(0)) >= c_slate)
+                    else self._product_pairwise_edges[..., 0].contiguous()
+                )
+                pmi_c = int(pmi_mat.size(0))
+                pmi_flat_idx = pid0[:, :, None] * pmi_c + pid0[:, None, :]
                 pmi_ij = (
-                    pmi_mat[pid0[:, :, None], pid0[:, None, :]].float()
+                    F.embedding(pmi_flat_idx, pmi_mat.reshape(pmi_c * pmi_c, 1)).squeeze(-1).float()
                     * (pair_active & pid_pos[:, :, None] & pid_pos[:, None, :]).float()
                 )
             else:
@@ -2087,15 +2186,14 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             else:
                 hist_curr_4 = torch.zeros((b_size, seq_len, 4), dtype=torch.float32, device=m_raw.device)
             bias_hh = (
-                torch.einsum("bijk,hk->bhij", pair_3, self.self_attn_pair_weights.float())
-                + torch.einsum("bjk,hk->bhj", hist_curr_4, self.self_attn_key_weights.float()).unsqueeze(2)
+                F.linear(pair_3, self.self_attn_pair_weights.float()).permute(0, 3, 1, 2)
+                + F.linear(hist_curr_4, self.self_attn_key_weights.float()).transpose(1, 2).unsqueeze(2)
             )
             bias_hh = bias_hh * pair_valid[:, None, :, :].float()
             bias_full = F.pad(bias_hh, (1, 0, 1, 0), value=0.0)  # Token 0 row/col = 0.0
             # Token 0 is never masked (`k_mask[:, 0] == False`), so `-inf` on padded keys is always NaN-free.
             bias_full = bias_full.masked_fill(k_mask[:, None, None, :], -torch.inf)
-            attn_mask_3d = bias_full.reshape(b_size * self.num_heads, 1 + seq_len, 1 + seq_len).to(dtype=m_raw.dtype)
-            memory = torch.nan_to_num(self.memory_encoder(m_raw, mask=attn_mask_3d), nan=0.0)
+            memory = self._run_memory_encoder_with_bias(m_raw, bias_full)
         else:
             memory = torch.nan_to_num(self.memory_encoder(m_raw, src_key_padding_mask=k_mask), nan=0.0)
 
@@ -2152,9 +2250,23 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             and int(self._product_pairwise_edges.size(0)) >= c_slate
         ):
             if self.prm_clone_edge_indices:
-                prm_clone_edge_table = self._product_pairwise_edges.index_select(-1, self._prm_clone_edge_idx)
+                prm_clone_edge_table = (
+                    self._prm_clone_edge_table
+                    if (
+                        self._prm_clone_edge_table is not None
+                        and int(self._prm_clone_edge_table.size(0)) >= c_slate
+                    )
+                    else self._product_pairwise_edges.index_select(-1, self._prm_clone_edge_idx)
+                )
             if self.prm_cop_edge_indices:
-                prm_cop_edge_table = self._product_pairwise_edges.index_select(-1, self._prm_cop_edge_idx)
+                prm_cop_edge_table = (
+                    self._prm_cop_edge_table
+                    if (
+                        self._prm_cop_edge_table is not None
+                        and int(self._prm_cop_edge_table.size(0)) >= c_slate
+                    )
+                    else self._product_pairwise_edges.index_select(-1, self._prm_cop_edge_idx)
+                )
 
         prm_base_main_logits: Optional[torch.Tensor] = None
         prm_base_main_horizon_logits: Optional[torch.Tensor] = None
