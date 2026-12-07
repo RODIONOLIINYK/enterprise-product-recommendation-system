@@ -5524,8 +5524,11 @@ def test_neon_audit_regression_guards() -> None:
         _infer_wave2_cfg_from_state({"esmm_order_head.0.weight": torch.zeros(5, 10)}, {})
     with pytest.raises(ValueError, match="esmm_order_head"):
         _infer_standalone_arch({"esmm_order_head.0.weight": torch.zeros(5, 10)}, {})
-    with pytest.raises(NotImplementedError, match="main_span_out"):
-        _infer_standalone_arch({"main_span_out.weight": torch.zeros(5, 64)}, {})
+    with pytest.raises(NotImplementedError, match="main_prm_reranker"):
+        _infer_standalone_arch({"main_prm_reranker.clone_beta_cos": torch.zeros(4)}, {})
+    inferred_st_span = _infer_standalone_arch({"main_span_out.weight": torch.zeros(5, 64)}, {})
+    assert inferred_st_span["span_replenishment_enabled"] is True
+    assert inferred_st_span["num_item_future_horizons"] == 4
 
     # 5. Standalone timing parity with replenishment_timing on >365d gaps, |z|>6, and last_q==0
     days_long = [10, 500, 950]

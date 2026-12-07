@@ -61,6 +61,27 @@ ESMM_LOG_NORM_CAP: float = float(np.log(51.0))
 ESMM_SEEN_COUNT_LOG_CAP: float = float(np.log(101.0))
 ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
 HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
+NUM_SPANS_5: int = 5
+NUM_CUST_SPAN_FEATURES: int = 4
+NUM_HIST_SPAN_STATUS_FEATURES: int = 5
+NUM_MAIN_STATIC_REL_FEATURES: int = 4
+NUM_MAIN_SPAN_REL_FEATURES: int = 2
+OPTION_A_REL_MAX_INDICES: Tuple[int, ...] = (9, 25, 30, 37, 38, 39, 41)
+NUM_OPTION_A_STATIC_REL_FEATURES: int = 2 + len(OPTION_A_REL_MAX_INDICES)
+_SPAN_WINDOWS_5: Tuple[Tuple[int, int], ...] = ((0, 0), (1, 7), (8, 16), (17, 30), (31, 60))
+_SPAN_EDGES_6_NP = np.asarray([-0.5, 0.5, 7.5, 16.5, 30.5, 60.5], dtype=np.float32)
+_EWMA_GAP_GAMMA: float = 0.92
+_EWMA_VOL_GAMMA: float = 0.90
+_EB_LOG_SIGMA_PRIOR_K: float = 3.0
+_DEFAULT_CUST_LOG_STD_PRIOR: float = 0.96
+_DEFAULT_ITEM_LOG_STD_PRIOR: float = 0.85
+_MIN_LOG_SIGMA: float = 0.20
+_MAX_LOG_SIGMA: float = 1.55
+_MAX_CV2_LOG_VAR: float = 2.5
+_LAPSE_SIGMA_MULT: float = 1.5
+_RENEWAL_MAX_HARMONICS: int = 24
+_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+_LOG1P_10: float = math.log1p(10.0)
 _IQR_TO_STD: float = 1.3489795003921634
 _LOG1P_20: float = math.log1p(20.0)
 _LOG1P_50: float = math.log1p(50.0)
@@ -80,12 +101,39 @@ def _strip_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, tor
 
 def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping[str, Any]) -> Dict[str, Any]:
     eff = dict(base_arch)
+    if any(k.startswith("esmm_order_head.") for k in state):
+        raise ValueError(
+            "Incompatible legacy single-head ESMM checkpoint (`esmm_order_head.*`): "
+            "live_demo_server requires the 5-span dual-gate ESMM (`esmm_order_gate_head.*`)."
+        )
+    if any(k.startswith("main_prm_reranker.") or k == "self_attn_pair_weights" for k in state):
+        raise NotImplementedError(
+            "Standalone live_demo_server does not yet mirror PRM or self-attention history-bias checkpoints "
+            "(`main_prm_reranker.*` / `self_attn_pair_weights`)."
+        )
+    eff["esmm_order_gate"] = any(k.startswith("esmm_order_gate_head.") for k in state)
+    eff["span_replenishment_enabled"] = "main_span_out.weight" in state
     if "statistics_attention_weights" in state:
         ws = state["statistics_attention_weights"].shape
-        eff["num_heads"] = int(ws[0])
-        eff["num_candidate_features"] = int(ws[1]) - 1
-        eff["num_pairwise_bias_features"] = int(ws[1]) - 1
-        eff["num_customer_features"] = int(ws[2]) - len(eff.get("active_seq_stat_indices", (0, 1, 5, 6, 8)))
+        inferred_heads = int(ws[0])
+        inferred_cand = int(ws[1]) - 1
+        hist_stats_dim = len(eff.get("active_seq_stat_indices", (0, 1, 5, 6, 8))) + (
+            NUM_HIST_SPAN_STATUS_FEATURES if eff["span_replenishment_enabled"] else 0
+        )
+        inferred_token0_cust = int(ws[2]) - hist_stats_dim
+        if eff["esmm_order_gate"] and eff["span_replenishment_enabled"]:
+            if inferred_token0_cust == 9 and inferred_cand == 44:
+                inferred_cust = 14
+            elif inferred_token0_cust == 8 and inferred_cand == 43:
+                inferred_cust = 11
+            else:
+                inferred_cust = inferred_token0_cust
+        else:
+            inferred_cust = inferred_token0_cust
+        eff["num_heads"] = inferred_heads
+        eff["num_candidate_features"] = inferred_cand
+        eff["num_pairwise_bias_features"] = inferred_cand
+        eff["num_customer_features"] = inferred_cust
     if "type_embedding.weight" in state:
         eff["d_model"] = int(state["type_embedding.weight"].shape[1])
     if "pos_embedding" in state:
@@ -106,23 +154,25 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
     )
     if mlp_ids:
         eff["mlp_widths"] = tuple(int(state[f"mlp_blocks.{i}.0.weight"].shape[0]) for i in mlp_ids)
-    eff["num_item_future_horizons"] = (
-        int(state["item_horizon_head.weight"].shape[0]) if "item_horizon_head.weight" in state else 0
-    )
-    if any(k.startswith("esmm_order_head.") for k in state):
-        raise ValueError(
-            "Incompatible legacy single-head ESMM checkpoint (`esmm_order_head.*`): "
-            "live_demo_server requires the 5-span dual-gate ESMM (`esmm_order_gate_head.*`)."
-        )
-    if any(k.startswith("main_span_out.") or k.startswith("main_prm_reranker.") for k in state):
-        raise NotImplementedError(
-            "Standalone live_demo_server does not yet mirror 5-span FiLM/PRM checkpoints "
-            "(`main_span_out.*` / `main_prm_reranker.*`)."
-        )
-    eff["esmm_order_gate"] = any(k.startswith("esmm_order_gate_head.") for k in state)
+    if eff["span_replenishment_enabled"]:
+        eff["num_item_future_horizons"] = int(state["main_span_out.weight"].shape[0]) - 1
+    elif "item_horizon_head.weight" in state:
+        eff["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
+    else:
+        eff["num_item_future_horizons"] = 0
     if "mlp_blocks.0.0.weight" in state:
         mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
-        extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)))
+        span_extra = (
+            (
+                NUM_MAIN_STATIC_REL_FEATURES
+                + 1
+                + NUM_MAIN_SPAN_REL_FEATURES
+                + (0 if eff["esmm_order_gate"] else NUM_CUST_SPAN_FEATURES)
+            )
+            if eff["span_replenishment_enabled"]
+            else 0
+        )
+        extra = mlp_in - (3 * int(eff.get("d_model", 128)) + int(eff.get("num_candidate_features", 42)) + span_extra)
         if extra <= 0:
             eff["cust_mlp_feature_indices"] = ()
         elif extra == len(CUST_14_REPLENISHMENT_MLP_INDICES) and int(eff.get("num_customer_features", 7)) == 14:
@@ -136,6 +186,208 @@ def _infer_standalone_arch(state: Mapping[str, torch.Tensor], base_arch: Mapping
     else:
         eff["cust_mlp_feature_indices"] = ()
     return eff
+
+
+def _ewma_log_mean_and_eb_sigma(gaps: np.ndarray, s_prior: float) -> Tuple[float, float]:
+    lh = np.log(np.maximum(np.asarray(gaps, dtype=np.float64), 1.0))
+    n = len(lh)
+    if n <= 0:
+        return 1.0, float(min(_MAX_LOG_SIGMA, max(_MIN_LOG_SIGMA, s_prior)))
+    if n == 1:
+        return max(1.0, float(math.exp(float(lh[0])))), float(min(_MAX_LOG_SIGMA, max(_MIN_LOG_SIGMA, s_prior)))
+    w = np.power(_EWMA_GAP_GAMMA, np.arange(n - 1, -1, -1, dtype=np.float64))
+    lmean = float(np.dot(w, lh) / float(w.sum()))
+    var_emp = float(np.var(lh, ddof=1))
+    s_eb = math.sqrt((float(n - 1) * var_emp + _EB_LOG_SIGMA_PRIOR_K * s_prior * s_prior) / (float(n - 1) + _EB_LOG_SIGMA_PRIOR_K))
+    return max(1.0, float(math.exp(lmean))), float(min(_MAX_LOG_SIGMA, max(_MIN_LOG_SIGMA, s_eb)))
+
+
+def _ewma_prior_avg_vol(prior_vols: np.ndarray) -> float:
+    n = len(prior_vols)
+    if n <= 0:
+        return 0.0
+    w = np.power(_EWMA_VOL_GAMMA, np.arange(n - 1, -1, -1, dtype=np.float64))
+    return float(np.dot(w, np.asarray(prior_vols, dtype=np.float64)) / float(w.sum()))
+
+
+def _compute_span_raw_expected_and_due_z_scalar(
+    d: float, mu: float, sigma_log: float, *, ratio: float = 1.0
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    eff_d = max(0.0, float(d))
+    eff_mu = max(1.0, float(mu))
+    s_log = min(_MAX_LOG_SIGMA, max(_MIN_LOG_SIGMA, float(sigma_log)))
+    eff_ratio = float(min(4.0, max(0.25, ratio)))
+    t1 = max(1.0, eff_mu * eff_ratio)
+    loc_1 = math.log(t1)
+    overdue_log = max(0.0, math.log(max(0.5, eff_d)) - loc_1)
+    z_l = overdue_log / (_LAPSE_SIGMA_MULT * s_log) if overdue_log > 0.0 else 0.0
+    lapse_s = 1.0 / (1.0 + z_l * z_l)
+
+    var_cap = min(s_log * s_log, _MAX_CV2_LOG_VAR)
+    cv2_1 = math.expm1(var_cap)
+    mean_mult = math.exp(0.5 * var_cap)
+    mean_1 = t1 * mean_mult
+    mean_step = eff_mu * mean_mult
+    mean_1_sq = mean_1 * mean_1
+    mean_step_sq = mean_step * mean_step
+    tail_cut = mean_1 + (_RENEWAL_MAX_HARMONICS - 0.5) * mean_step
+    inv_mean_step = 1.0 / mean_step
+    today_due_z = math.tanh((math.log(max(eff_d, 0.5)) - loc_1) / (2.0 * s_log))
+
+    locs = [loc_1]
+    inv_ss = [1.0 / s_log]
+    for k_i in range(1, _RENEWAL_MAX_HARMONICS):
+        ek = mean_1 + float(k_i) * mean_step
+        vk = (mean_1_sq + float(k_i) * mean_step_sq) * cv2_1
+        s_k = min(_MAX_LOG_SIGMA, max(_MIN_LOG_SIGMA, math.sqrt(math.log1p(vk / (ek * ek)))))
+        locs.append(math.log(ek) - 0.5 * min(s_k * s_k, _MAX_CV2_LOG_VAR))
+        inv_ss.append(1.0 / s_k)
+
+    raw_e = np.empty((NUM_SPANS_5,), dtype=np.float64)
+    norm_e = np.empty((NUM_SPANS_5,), dtype=np.float64)
+    due_z = np.empty((NUM_SPANS_5,), dtype=np.float64)
+    for h_i, (lo, hi) in enumerate(_SPAN_WINDOWS_5):
+        a = eff_d + float(lo) - 0.5
+        b = eff_d + float(hi) + 0.5
+        log_a = math.log(a) if a > 0.0 else None
+        log_b = math.log(b) if b > 0.0 else None
+        e_sum = 0.0
+        if log_b is not None:
+            for k_i in range(_RENEWAL_MAX_HARMONICS):
+                loc_k, inv_sk = locs[k_i], inv_ss[k_i]
+                zb = (log_b - loc_k) * inv_sk
+                if zb < -8.0:
+                    break
+                cdf_b = 0.5 * math.erfc(-zb * _INV_SQRT2)
+                if log_a is None:
+                    cdf_a = 0.0
+                else:
+                    za = (log_a - loc_k) * inv_sk
+                    if za > 8.0:
+                        continue
+                    cdf_a = 0.5 * math.erfc(-za * _INV_SQRT2)
+                e_sum += max(0.0, cdf_b - cdf_a)
+        if b > tail_cut:
+            e_sum += max(0.0, b - max(a, tail_cut)) * inv_mean_step
+        e_eff = max(0.0, lapse_s * e_sum)
+        raw_e[h_i] = e_eff
+        norm_e[h_i] = min(1.0, math.log1p(e_eff) / _LOG1P_10)
+        due_z[h_i] = today_due_z
+    return norm_e, due_z, raw_e, lapse_s
+
+
+def _compute_item_span_feats_from_params_torch(
+    item_repl_params: torch.Tensor, active_mask: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    dev = item_repl_params.device
+    p = item_repl_params.float()
+    d = p[..., 0].clamp_min(0.0)
+    mu_raw = p[..., 1]
+    valid = mu_raw > 0.5
+    if active_mask is not None:
+        valid = valid & active_mask.bool()
+    mu = mu_raw.clamp_min(1.0)
+    s_log = p[..., 2].clamp(_MIN_LOG_SIGMA, _MAX_LOG_SIGMA)
+    ratio = p[..., 3].clamp(0.25, 4.0)
+    t1 = (mu * ratio).clamp_min(1.0)
+    loc_1 = torch.log(t1)
+    log_d_safe = torch.log(d.clamp_min(0.5))
+    z_l = (log_d_safe - loc_1).clamp_min(0.0) / (_LAPSE_SIGMA_MULT * s_log)
+    lapse_s = 1.0 / (1.0 + z_l * z_l)
+
+    edges_6 = torch.tensor(_SPAN_EDGES_6_NP, dtype=torch.float32, device=dev)
+    k_idx = torch.arange(_RENEWAL_MAX_HARMONICS, dtype=torch.float32, device=dev)
+    is_k0 = k_idx == 0.0
+    edge_pos = d.unsqueeze(-1) + edges_6
+    pos_mask = edge_pos > 0.0
+    log_edges = torch.log(edge_pos.clamp_min(1e-6))
+
+    var_cap = (s_log * s_log).clamp_max(_MAX_CV2_LOG_VAR)
+    cv2_1 = torch.expm1(var_cap)
+    mean_mult = torch.exp(0.5 * var_cap)
+    mean_1 = t1 * mean_mult
+    mean_step = mu * mean_mult
+    r_eff = (t1 / mu).unsqueeze(-1)
+    ek = mean_1.unsqueeze(-1) + mean_step.unsqueeze(-1) * k_idx
+    cv2_k = ((r_eff * r_eff + k_idx) / (r_eff + k_idx).square().clamp_min(1e-8)) * cv2_1.unsqueeze(-1)
+    s_log_fw = torch.sqrt(torch.log1p(cv2_k)).clamp(_MIN_LOG_SIGMA, _MAX_LOG_SIGMA)
+    loc_fw = torch.log(ek.clamp_min(1e-6)) - 0.5 * s_log_fw.square().clamp_max(_MAX_CV2_LOG_VAR)
+    s_log_k = torch.where(is_k0, s_log.unsqueeze(-1), s_log_fw)
+    loc_k = torch.where(is_k0, loc_1.unsqueeze(-1), loc_fw)
+    neg_inv_sqrt2_s = -_INV_SQRT2 / s_log_k
+    z_edges = (log_edges.unsqueeze(-1) - loc_k.unsqueeze(-2)) * neg_inv_sqrt2_s.unsqueeze(-2)
+    erfc_vals = torch.where(pos_mask.unsqueeze(-1), torch.erfc(z_edges), 0.0)
+    e_sum = 0.5 * (erfc_vals[..., 1:, :] - erfc_vals[..., :-1, :]).clamp_min(0.0).sum(dim=-1)
+    a = edge_pos[..., :-1]
+    b = edge_pos[..., 1:]
+    tail_cut = (mean_1 + (_RENEWAL_MAX_HARMONICS - 0.5) * mean_step).unsqueeze(-1)
+    tail = (b - torch.maximum(a, tail_cut)).clamp_min(0.0) / mean_step.unsqueeze(-1)
+    e_eff = ((e_sum + tail) * lapse_s.unsqueeze(-1)).clamp_min(0.0)
+    expected_norm = (torch.log1p(e_eff) / _LOG1P_10).clamp(0.0, 1.0)
+    today_due_z = torch.tanh((log_d_safe - loc_1) / (2.0 * s_log)).unsqueeze(-1).expand_as(expected_norm)
+    lapse_5 = lapse_s.unsqueeze(-1).expand_as(expected_norm)
+    out = torch.stack([expected_norm, today_due_z, lapse_5], dim=-1)
+    out = torch.where(valid.unsqueeze(-1).unsqueeze(-1), out, torch.zeros_like(out))
+    e_valid = torch.where(valid.unsqueeze(-1), e_eff, torch.zeros_like(e_eff))
+    return out, e_valid
+
+
+def _compute_pool_z_and_gap_max(scores: torch.Tensor, pool_mask: torch.Tensor) -> torch.Tensor:
+    m = pool_mask.bool()
+    m_f = m.float()
+    s_f = scores.float()
+    cnt = m_f.sum(dim=-1, keepdim=True)
+    safe_cnt = cnt.clamp_min(1.0)
+    mean = (s_f * m_f).sum(dim=-1, keepdim=True) / safe_cnt
+    var = (((s_f - mean) ** 2) * m_f).sum(dim=-1, keepdim=True) / safe_cnt
+    std = torch.sqrt(var + 1e-6)
+    z_norm = torch.where(m & (cnt > 1.5), ((s_f - mean) / (3.0 * std)).clamp(-1.0, 1.0), torch.zeros_like(s_f))
+    s_max = torch.where(m, s_f, torch.full_like(s_f, -1e9)).max(dim=-1, keepdim=True).values
+    gap_norm = torch.where(m & (cnt > 0.5), torch.tanh((s_f - s_max) / 2.0), torch.zeros_like(s_f))
+    return torch.stack([z_norm, gap_norm], dim=-1)
+
+
+def _compute_pool_rel_max(vals: torch.Tensor, pool_mask: torch.Tensor) -> torch.Tensor:
+    m = pool_mask.bool().unsqueeze(-1)
+    pos = torch.where(m, vals.float().clamp_min(0.0), torch.zeros_like(vals, dtype=torch.float32))
+    vmax = pos.max(dim=1, keepdim=True).values
+    return torch.where(m & (vmax > 1e-6), (pos / vmax.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(pos))
+
+
+def _standalone_run_span_mlp(
+    mlp_blocks: nn.ModuleList,
+    static_in: torch.Tensor,
+    *,
+    item_span_in: Optional[torch.Tensor] = None,
+    cust_span_in: Optional[torch.Tensor] = None,
+    span_films: Optional[nn.ModuleList] = None,
+) -> torch.Tensor:
+    b0 = mlp_blocks[0]
+    lin0: nn.Linear = b0[0]  # type: ignore[assignment]
+    d_s = static_in.size(-1)
+    h = F.linear(static_in, lin0.weight[:, :d_s], lin0.bias).unsqueeze(2)
+    col = d_s
+    if item_span_in is not None:
+        d_i = item_span_in.size(-1)
+        h = h + F.linear(item_span_in.to(dtype=static_in.dtype), lin0.weight[:, col : col + d_i])
+        col += d_i
+    if cust_span_in is not None:
+        d_c = cust_span_in.size(-1)
+        h = h + F.linear(cust_span_in.to(dtype=static_in.dtype), lin0.weight[:, col : col + d_c]).unsqueeze(1)
+        col += d_c
+    for sub_i, sub in enumerate(list(b0)[1:]):
+        h = sub(h)
+        if span_films is not None and sub_i == 0:
+            h = span_films[0](h)
+    for blk_i, block in enumerate(list(mlp_blocks)[1:], start=1):
+        if span_films is not None:
+            for sub_i, sub in enumerate(list(block)):
+                h = sub(h)
+                if sub_i == 1:
+                    h = span_films[blk_i](h)
+        else:
+            h = block(h)
+    return h
 
 
 def _robust_gap_std(gaps: np.ndarray, fallback_std: float = 15.0) -> float:
@@ -349,17 +601,35 @@ class OptionAUnseenHead(nn.Module):
         mlp_widths: Sequence[int] = (384, 192, 96),
         num_item_future_horizons: int = 0,
         num_cust_mlp_features: int = 0,
+        span_one_hot_enabled: bool = False,
+        span_extra_features: int = 0,
+        static_extra_features: int = 0,
     ):
         super().__init__()
+        self.d_model = int(d_model)
         self.non_repeat_indices = tuple(int(i) for i in non_repeat_indices)
         self.num_item_future_horizons = int(num_item_future_horizons)
         self.num_cust_mlp_features = int(num_cust_mlp_features)
+        self.span_one_hot_enabled = bool(span_one_hot_enabled)
+        self.span_extra_features = int(span_extra_features) if self.span_one_hot_enabled else 0
+        self.factored_block0_span_film = bool(self.span_one_hot_enabled and self.span_extra_features == 0)
+        self.static_extra_features = int(static_extra_features)
+        self.num_spans: int = (1 + self.num_item_future_horizons) if self.span_one_hot_enabled else 1
+        self.rel_max_local_indices: Tuple[int, ...] = tuple(
+            self.non_repeat_indices.index(i) for i in OPTION_A_REL_MAX_INDICES if i in self.non_repeat_indices
+        )
         global_mask = torch.zeros(len(self.non_repeat_indices), dtype=torch.float32)
         global_mask[list(global_local_indices)] = 1.0
         self.register_buffer("global_only_mask", global_mask, persistent=False)
 
         self.mlp_blocks = nn.ModuleList()
-        prev = d_model * 3 + len(self.non_repeat_indices) + self.num_cust_mlp_features
+        prev = (
+            self.d_model * 3
+            + len(self.non_repeat_indices)
+            + self.num_cust_mlp_features
+            + self.static_extra_features
+            + self.span_extra_features
+        )
         for idx, width in enumerate(mlp_widths):
             w = int(width)
             dp = 0.25 if idx == 0 else (0.1 if idx == len(mlp_widths) - 1 else 0.2)
@@ -367,9 +637,19 @@ class OptionAUnseenHead(nn.Module):
                 nn.Sequential(nn.Linear(prev, w), nn.LayerNorm(w), nn.GELU(), nn.Dropout(dp))
             )
             prev = w
-        self.main_head = nn.Linear(prev, 1)
+        self.span_films: Optional[nn.ModuleList] = (
+            nn.ModuleList([_StandalonePerSpanFiLM(self.num_spans, int(w)) for w in mlp_widths])
+            if self.span_one_hot_enabled
+            else None
+        )
+        self.span_out: Optional[_StandalonePerSpanLinearOut] = (
+            _StandalonePerSpanLinearOut(self.num_spans, prev) if self.span_one_hot_enabled else None
+        )
+        self.main_head: Optional[nn.Linear] = nn.Linear(prev, 1) if not self.span_one_hot_enabled else None
         self.item_horizon_head: Optional[nn.Linear] = (
-            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+            nn.Linear(prev, self.num_item_future_horizons)
+            if (self.num_item_future_horizons > 0 and not self.span_one_hot_enabled)
+            else None
         )
 
     def forward(
@@ -378,14 +658,63 @@ class OptionAUnseenHead(nn.Module):
         h_att: torch.Tensor,
         candidate_features: torch.Tensor,
         cust_mlp_feats: Optional[torch.Tensor] = None,
+        *,
+        span_cust_feats: Optional[torch.Tensor] = None,
+        unseen_pool_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         unseen_tab = candidate_features[..., list(self.non_repeat_indices)]
+        parts = [v_exp, h_att, v_exp * h_att, unseen_tab]
         if self.num_cust_mlp_features > 0 and cust_mlp_feats is not None:
-            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab, cust_mlp_feats], dim=-1)
-        else:
-            hidden = torch.cat([v_exp, h_att, v_exp * h_att, unseen_tab], dim=-1)
+            parts.append(cust_mlp_feats)
+        if self.static_extra_features > 0:
+            u_mask = (candidate_features[..., 0] <= 0.5) if unseen_pool_mask is None else unseen_pool_mask.bool()
+            s_unseen = (v_exp.float() * h_att.float()).sum(dim=-1) / math.sqrt(float(self.d_model))
+            u_neural_2 = _compute_pool_z_and_gap_max(s_unseen, u_mask)
+            if self.rel_max_local_indices:
+                u_rel_tab = _compute_pool_rel_max(unseen_tab[..., list(self.rel_max_local_indices)], u_mask)
+                parts.append(torch.cat([u_neural_2, u_rel_tab], dim=-1).to(dtype=v_exp.dtype))
+            else:
+                parts.append(u_neural_2.to(dtype=v_exp.dtype))
+        static_in = torch.cat(parts, dim=-1)
+
+        if self.span_one_hot_enabled:
+            assert self.span_out is not None and self.span_films is not None
+            if self.factored_block0_span_film:
+                b0 = self.mlp_blocks[0]
+                h0 = b0[1](b0[0](static_in))
+                h = self.span_films[0](h0.unsqueeze(2))
+                for sub in list(b0)[2:]:
+                    h = sub(h)
+                for blk_i, block in enumerate(list(self.mlp_blocks)[1:], start=1):
+                    for sub_i, sub in enumerate(list(block)):
+                        h = sub(h)
+                        if sub_i == 1:
+                            h = self.span_films[blk_i](h)
+                hidden_s = h
+            else:
+                c_sp = (
+                    span_cust_feats.to(dtype=static_in.dtype)
+                    if (self.span_extra_features > 0 and span_cust_feats is not None)
+                    else (
+                        torch.zeros(
+                            (static_in.size(0), self.num_spans, self.span_extra_features),
+                            dtype=static_in.dtype,
+                            device=static_in.device,
+                        )
+                        if self.span_extra_features > 0
+                        else None
+                    )
+                )
+                hidden_s = _standalone_run_span_mlp(
+                    self.mlp_blocks, static_in, cust_span_in=c_sp, span_films=self.span_films
+                )
+            all_logits = self.span_out(hidden_s)
+            return all_logits[..., 0], (all_logits[..., 1:] if self.num_item_future_horizons > 0 else None)
+
+        hidden = static_in
         for block in self.mlp_blocks:
             hidden = block(hidden)
+        assert self.main_head is not None
         logits = self.main_head(hidden).squeeze(-1)
         mh_logits = self.item_horizon_head(hidden) if self.item_horizon_head is not None else None
         return logits, mh_logits
@@ -513,7 +842,7 @@ class _StandaloneESMMGateMLP(nn.Module):
 
 
 class StandaloneWave2BE2ERanker(nn.Module):
-    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` checkpoint compatible across 42D/7D, 43D/8D, 43D/11D, 44D/14D, MH, and ESMM)."""
+    """Exact inference mirror of `Wave2BE2ERanker` (`strict=True` compatible across 42D/7D, 43D/11D, 44D/14D, MH, ESMM & 5-span FiLM)."""
 
     def __init__(self, arch: Mapping[str, Any]):
         super().__init__()
@@ -525,15 +854,39 @@ class StandaloneWave2BE2ERanker(nn.Module):
         self.num_customer_features = int(arch.get("num_customer_features", 7))
         self.num_pairwise_bias_features = int(arch.get("num_pairwise_bias_features", self.num_candidate_features))
         self.active_seq_stat_indices = tuple(int(i) for i in arch.get("active_seq_stat_indices", (0, 1, 5, 6, 8)))
-        self.num_hist_key_stats = len(self.active_seq_stat_indices)
         self.pure_v_query = bool(arch.get("pure_v_query", True))
         self.num_item_future_horizons = int(arch.get("num_item_future_horizons", 0))
         self.cust_mlp_feature_indices = tuple(int(i) for i in arch.get("cust_mlp_feature_indices", ()))
         self.num_cust_mlp_features = len(self.cust_mlp_feature_indices)
         self.esmm_order_gate = bool(arch.get("esmm_order_gate", False))
+        self.span_replenishment_enabled = bool(arch.get("span_replenishment_enabled", False))
+        self.num_hist_extra_status = NUM_HIST_SPAN_STATUS_FEATURES if self.span_replenishment_enabled else 0
+        self.num_hist_key_stats = len(self.active_seq_stat_indices) + self.num_hist_extra_status
         self.attr_emb_dim = int(arch.get("attr_emb_dim", 16))
         dropout = float(arch.get("dropout", 0.12))
         mlp_widths = tuple(int(w) for w in arch.get("mlp_widths", (384, 192, 96)))
+
+        self.num_esmm_spans: int = 1 + self.num_item_future_horizons
+        if self.span_replenishment_enabled:
+            if self.num_customer_features == 14:
+                self.esmm_static_cust_indices: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 10, 11)
+            elif self.num_customer_features == 11:
+                self.esmm_static_cust_indices = (0, 1, 2, 3, 4, 5, 6, 10)
+            else:
+                self.esmm_static_cust_indices = tuple(range(self.num_customer_features))
+        else:
+            if self.num_customer_features == 14:
+                self.esmm_static_cust_indices = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13)
+            elif self.num_customer_features == 11:
+                self.esmm_static_cust_indices = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10)
+            else:
+                self.esmm_static_cust_indices = tuple(range(self.num_customer_features))
+        self.token0_cust_indices: Tuple[int, ...] = (
+            self.esmm_static_cust_indices
+            if (self.esmm_order_gate and self.span_replenishment_enabled)
+            else tuple(range(self.num_customer_features))
+        )
+        self.num_token0_cust_features = len(self.token0_cust_indices)
 
         self.product_tower = StaticEnrichedProductTower(
             attribute_vocab_sizes=arch["product_attr_vocab_sizes"],
@@ -553,7 +906,7 @@ class StandaloneWave2BE2ERanker(nn.Module):
         self.city_embedding = nn.Embedding(int(arch["num_cities"]), 16, padding_idx=0)
         self.region_embedding = nn.Embedding(int(arch["num_regions"]), 16, padding_idx=0)
         self.industry_embedding = nn.Embedding(int(arch["num_industries"]), 16, padding_idx=0)
-        tab_in = 16 * 3 + self.num_customer_features
+        tab_in = 16 * 3 + self.num_token0_cust_features
         self.cust_tab_proj = nn.Sequential(
             nn.Linear(tab_in, self.d_model),
             nn.LayerNorm(self.d_model),
@@ -591,36 +944,59 @@ class StandaloneWave2BE2ERanker(nn.Module):
             torch.zeros(
                 self.num_heads,
                 self.num_pairwise_bias_features + 1,
-                self.num_hist_key_stats + self.num_customer_features,
+                self.num_hist_key_stats + self.num_token0_cust_features,
             )
         )
 
+        self.main_static_rel_dim = NUM_MAIN_STATIC_REL_FEATURES if self.span_replenishment_enabled else 0
+        self.main_span_extra_dim = (
+            1 + NUM_MAIN_SPAN_REL_FEATURES + (0 if self.esmm_order_gate else NUM_CUST_SPAN_FEATURES)
+            if self.span_replenishment_enabled
+            else 0
+        )
+        if self.span_replenishment_enabled:
+            self.register_buffer("_span_one_hot_5d", torch.ones(NUM_SPANS_5, dtype=torch.bool))
+
         self.mlp_blocks = nn.ModuleList()
-        prev = self.d_model * 3 + self.num_candidate_features + self.num_cust_mlp_features
+        prev = (
+            self.d_model * 3
+            + self.num_candidate_features
+            + self.num_cust_mlp_features
+            + self.main_static_rel_dim
+            + self.main_span_extra_dim
+        )
         for idx, width in enumerate(mlp_widths):
             dp = 0.25 if idx == 0 else (0.1 if idx == len(mlp_widths) - 1 else 0.2)
             self.mlp_blocks.append(
                 nn.Sequential(nn.Linear(prev, width), nn.LayerNorm(width), nn.GELU(), nn.Dropout(dp))
             )
             prev = width
-        self.main_head = nn.Linear(prev, 1)
-        self.item_horizon_head: Optional[nn.Linear] = (
-            nn.Linear(prev, self.num_item_future_horizons) if self.num_item_future_horizons > 0 else None
+        self.main_span_films: Optional[nn.ModuleList] = (
+            nn.ModuleList([_StandalonePerSpanFiLM(NUM_SPANS_5, int(w)) for w in mlp_widths])
+            if self.span_replenishment_enabled
+            else None
         )
-        self.num_esmm_spans: int = 1 + self.num_item_future_horizons
-        if self.num_customer_features == 14:
-            self.esmm_static_cust_indices: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13)
-        elif self.num_customer_features == 11:
-            self.esmm_static_cust_indices = (0, 1, 2, 3, 4, 5, 6, 7, 8, 10)
-        else:
-            self.esmm_static_cust_indices = tuple(range(self.num_customer_features))
+        self.main_span_out: Optional[_StandalonePerSpanLinearOut] = (
+            _StandalonePerSpanLinearOut(NUM_SPANS_5, prev) if self.span_replenishment_enabled else None
+        )
+        self.main_head: Optional[nn.Linear] = nn.Linear(prev, 1) if not self.span_replenishment_enabled else None
+        self.item_horizon_head: Optional[nn.Linear] = (
+            nn.Linear(prev, self.num_item_future_horizons)
+            if (self.num_item_future_horizons > 0 and not self.span_replenishment_enabled)
+            else None
+        )
         self.esmm_unseen_cust_indices: Tuple[int, ...] = tuple(
             i for i in (0, 1, 2) if i < self.num_customer_features
         )
         self.esmm_order_gate_head: Optional[nn.Module] = None
         self.esmm_unseen_gate_head: Optional[nn.Module] = None
         if self.esmm_order_gate:
-            order_in_dim = len(self.esmm_static_cust_indices) + 2 + 4
+            order_in_dim = (
+                len(self.esmm_static_cust_indices)
+                + 2
+                + (NUM_CUST_SPAN_FEATURES if self.span_replenishment_enabled else 0)
+                + 4
+            )
             unseen_gate_in_dim = (
                 len(self.esmm_unseen_cust_indices) + 4 + len(ESMM_UNSEEN_AFFINITY_INDICES) + 4
             )
@@ -635,6 +1011,9 @@ class StandaloneWave2BE2ERanker(nn.Module):
             mlp_widths=mlp_widths,
             num_item_future_horizons=self.num_item_future_horizons,
             num_cust_mlp_features=(0 if self.esmm_order_gate else self.num_cust_mlp_features),
+            span_one_hot_enabled=self.span_replenishment_enabled,
+            span_extra_features=(0 if self.esmm_order_gate else NUM_CUST_SPAN_FEATURES),
+            static_extra_features=(NUM_OPTION_A_STATIC_REL_FEATURES if self.span_replenishment_enabled else 0),
         )
 
     def _compute_esmm_gates(
@@ -651,6 +1030,8 @@ class StandaloneWave2BE2ERanker(nn.Module):
         cond_main_h: Optional[torch.Tensor],
         cond_unseen_1d: Optional[torch.Tensor],
         cond_unseen_h: Optional[torch.Tensor],
+        cust_span_feats: Optional[torch.Tensor] = None,
+        item_span_feats: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.esmm_order_gate_head is not None and self.esmm_unseen_gate_head is not None
         b_size, c_slate, f_cand = candidate_features.shape
@@ -750,7 +1131,10 @@ class StandaloneWave2BE2ERanker(nn.Module):
             torch.zeros_like(unseen_all_s),
         )
 
-        if f_cand >= 43:
+        if self.span_replenishment_enabled and item_span_feats is not None:
+            item_peak = item_span_feats[..., 0].detach().float().permute(0, 2, 1).clamp(0.0, 1.0)
+            item_qty_z = item_span_feats[..., 1].detach().float().permute(0, 2, 1).clamp(-1.0, 1.0)
+        elif f_cand >= 43:
             item_peak = candidate_features[..., 42].float().clamp(0.0, 1.0)[:, None, :]
             item_qty_z = candidate_features[..., 4].float().clamp(-1.0, 1.0)[:, None, :]
         else:
@@ -781,9 +1165,13 @@ class StandaloneWave2BE2ERanker(nn.Module):
             else customer_features.float()
         )
         order_base = torch.cat([static_cust, profile_4[:, :2]], dim=-1)
-        order_in = torch.cat(
-            [order_base.unsqueeze(1).expand(-1, n_spans, -1), order_seen_summaries], dim=-1
-        ).float()
+        order_parts = [order_base.unsqueeze(1).expand(-1, n_spans, -1)]
+        if self.span_replenishment_enabled:
+            if cust_span_feats is None:
+                raise ValueError("cust_span_feats is required when span_replenishment_enabled=True.")
+            order_parts.append(cust_span_feats.detach().float())
+        order_parts.append(order_seen_summaries)
+        order_in = torch.cat(order_parts, dim=-1).float()
 
         unseen_cust = customer_features[:, list(self.esmm_unseen_cust_indices)].float()
         unseen_base = torch.cat([unseen_cust, profile_4, raw_aff_4], dim=-1)
@@ -820,12 +1208,51 @@ class StandaloneWave2BE2ERanker(nn.Module):
         candidate_features: torch.Tensor,
         candidate_mask: torch.Tensor,
         v_bn: torch.Tensor,
+        cust_span_feats: Optional[torch.Tensor] = None,
+        item_repl_params: Optional[torch.Tensor] = None,
         bayes_logit_shift_1d: float = 0.0,
         return_esmm_order_logits: bool = False,
     ) -> Tuple[Any, ...]:
         b_size = company_text_embedding.size(0)
         seq_len = attention_mask.size(1)
         c_slate = candidate_features.size(1)
+
+        elig_mask = candidate_mask.bool()
+        seen_flag = candidate_features[..., 0] > 0.5
+        seen_active = seen_flag & elig_mask
+        unseen_active = (~seen_flag) & elig_mask
+
+        item_span_feats: Optional[torch.Tensor] = None
+        item_raw_e: Optional[torch.Tensor] = None
+        if self.span_replenishment_enabled:
+            if item_repl_params is None or cust_span_feats is None:
+                raise ValueError("cust_span_feats and item_repl_params are required when span_replenishment_enabled=True.")
+            item_span_feats, item_raw_e = _compute_item_span_feats_from_params_torch(
+                item_repl_params, active_mask=seen_active
+            )
+            if candidate_features.size(-1) >= 43:
+                col4 = item_span_feats[..., 0, 1:2].to(dtype=candidate_features.dtype)
+                col42 = item_span_feats[..., 0, 2:3].to(dtype=candidate_features.dtype)
+                cf_parts = [candidate_features[..., :4], col4, candidate_features[..., 5:42], col42]
+                if candidate_features.size(-1) > 43:
+                    cf_parts.append(candidate_features[..., 43:])
+                candidate_features = torch.cat(cf_parts, dim=-1)
+            if (not self.esmm_order_gate) and customer_features.size(-1) >= 11:
+                c0 = cust_span_feats[:, 0, :].to(dtype=customer_features.dtype)
+                cu_parts = [customer_features[:, :7], c0[:, 1:2], c0[:, 3:4], customer_features[:, 9:11]]
+                if customer_features.size(-1) >= 14:
+                    cu_parts.extend([customer_features[:, 11:12], c0[:, 0:1], c0[:, 2:3]])
+                    if customer_features.size(-1) > 14:
+                        cu_parts.append(customer_features[:, 14:])
+                elif customer_features.size(-1) > 11:
+                    cu_parts.append(customer_features[:, 11:])
+                customer_features = torch.cat(cu_parts, dim=-1)
+
+        token0_cust = (
+            customer_features[:, list(self.token0_cust_indices)]
+            if len(self.token0_cust_indices) != self.num_customer_features
+            else customer_features
+        )
 
         purchase_days = (seq_purchase_dates * DAYS_PER_YEAR).round()
         age_days = (prediction_day[:, None] - purchase_days).clamp_min(0)
@@ -838,15 +1265,20 @@ class StandaloneWave2BE2ERanker(nn.Module):
                     self.city_embedding(city_id),
                     self.region_embedding(region_id),
                     self.industry_embedding(industry_id),
-                    customer_features,
+                    token0_cust,
                 ],
                 dim=-1,
             )
         )
         t_0 = (self.token0_fusion(torch.cat([z_text, z_tab], dim=-1)) + self.type_embedding.weight[0]).unsqueeze(1)
 
+        safe_seq_pids = torch.where(
+            (seq_product_ids >= 0) & (seq_product_ids <= c_slate),
+            seq_product_ids,
+            torch.zeros_like(seq_product_ids),
+        )
         v_padded = F.pad(v_bn, (0, 0, 1, 0))
-        t_hist = F.embedding(seq_product_ids, v_padded, padding_idx=0)
+        t_hist = F.embedding(safe_seq_pids, v_padded, padding_idx=0)
         t_hist = t_hist + self.pos_embedding[:, :seq_len, :] + self.type_embedding.weight[1]
 
         m_raw = torch.cat([t_0, t_hist], dim=1)
@@ -858,11 +1290,33 @@ class StandaloneWave2BE2ERanker(nn.Module):
         seq_clean = sequence.clone()
         seq_clean[..., HISTORY_AGE_INDEX] = age
         active_hist_stats = seq_clean[..., list(self.active_seq_stat_indices)]
+        if self.span_replenishment_enabled and self.num_hist_extra_status > 0:
+            assert item_span_feats is not None and item_raw_e is not None
+            item_exp_0_60d = (torch.log1p(item_raw_e.sum(dim=-1)) / _LOG1P_10).clamp(0.0, 1.0)
+            item_lapse_now = item_span_feats[..., 0, 2].float()
+            item_due_now = item_span_feats[..., 0, 1].float()
+            item_last10_now = (
+                candidate_features[..., 43].float()
+                if candidate_features.size(-1) >= 44
+                else torch.zeros((b_size, c_slate), dtype=torch.float32, device=candidate_features.device)
+            )
+            item_cat_share_now = (
+                candidate_features[..., 5].float()
+                if candidate_features.size(-1) > 5
+                else torch.zeros((b_size, c_slate), dtype=torch.float32, device=candidate_features.device)
+            )
+            bn_status_5 = torch.stack(
+                [item_exp_0_60d, item_lapse_now, item_due_now, item_last10_now, item_cat_share_now], dim=-1
+            )
+            bn_status_pad = F.pad(bn_status_5, (0, 0, 1, 0))
+            idx_g = safe_seq_pids.unsqueeze(-1).expand(-1, -1, NUM_HIST_SPAN_STATUS_FEATURES)
+            hist_curr_5 = torch.gather(bn_status_pad, 1, idx_g) * (attention_mask > 0).unsqueeze(-1).float()
+            active_hist_stats = torch.cat([active_hist_stats, hist_curr_5.to(dtype=active_hist_stats.dtype)], dim=-1)
 
         key_statistics = torch.cat(
             (
-                F.pad(customer_features[:, None, :], (self.num_hist_key_stats, 0)),
-                F.pad(active_hist_stats, (0, self.num_customer_features)),
+                F.pad(token0_cust[:, None, :], (self.num_hist_key_stats, 0)),
+                F.pad(active_hist_stats, (0, self.num_token0_cust_features)),
             ),
             dim=1,
         )
@@ -886,21 +1340,64 @@ class StandaloneWave2BE2ERanker(nn.Module):
         cust_mlp_feats: Optional[torch.Tensor] = None
         if self.num_cust_mlp_features > 0:
             cust_mlp_feats = customer_features[:, list(self.cust_mlp_feature_indices)].unsqueeze(1).expand(-1, c_slate, -1)
-            hidden = torch.cat([v_exp, h_att, v_exp * h_att, candidate_features, cust_mlp_feats], dim=-1)
-        else:
-            hidden = torch.cat([v_exp, h_att, v_exp * h_att, candidate_features], dim=-1)
 
-        for block in self.mlp_blocks:
-            hidden = block(hidden)
-        main_logits = self.main_head(hidden).squeeze(-1).masked_fill(~candidate_mask, -torch.inf)
+        main_parts = [v_exp, h_att, v_exp * h_att, candidate_features]
+        if cust_mlp_feats is not None:
+            main_parts.append(cust_mlp_feats)
+        if self.span_replenishment_enabled and self.main_static_rel_dim > 0:
+            s_main_sim = (v_exp.float() * h_att.float()).sum(dim=-1) / math.sqrt(float(self.d_model))
+            main_neural_2 = _compute_pool_z_and_gap_max(s_main_sim, seen_active).to(dtype=h_att.dtype)
+            if candidate_features.size(-1) >= 44:
+                l10 = torch.where(seen_active, candidate_features[..., 43].float().clamp_min(0.0), torch.zeros_like(s_main_sim))
+                l10_max = l10.max(dim=1, keepdim=True).values
+                l10_sum = l10.sum(dim=1, keepdim=True)
+                l10_vs_max = torch.where(seen_active & (l10_max > 1e-6), (l10 / l10_max.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(l10))
+                l10_share = torch.where(seen_active & (l10_sum > 1e-6), (l10 / l10_sum.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(l10))
+                main_l10_2 = torch.stack([l10_vs_max, l10_share], dim=-1).to(dtype=h_att.dtype)
+            else:
+                main_l10_2 = torch.zeros((b_size, c_slate, 2), dtype=h_att.dtype, device=h_att.device)
+            main_parts.extend([main_neural_2, main_l10_2])
+        static_main = torch.cat(main_parts, dim=-1)
+
         main_mh_t: Optional[torch.Tensor] = None
-        if self.item_horizon_head is not None:
-            main_mh_t = self.item_horizon_head(hidden).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+        if self.span_replenishment_enabled:
+            assert item_span_feats is not None and item_raw_e is not None and self.main_span_out is not None
+            sum_e_h = item_raw_e.sum(dim=1, keepdim=True)
+            max_e_h = item_raw_e.max(dim=1, keepdim=True).values
+            item_exp_share_h = torch.where(sum_e_h > 1e-6, (item_raw_e / sum_e_h.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(item_raw_e))
+            item_exp_vs_max_h = torch.where(max_e_h > 1e-6, (item_raw_e / max_e_h.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(item_raw_e))
+            item_span_3 = torch.cat(
+                [
+                    item_span_feats[..., 0:1].to(dtype=static_main.dtype),
+                    item_exp_share_h.unsqueeze(-1).to(dtype=static_main.dtype),
+                    item_exp_vs_max_h.unsqueeze(-1).to(dtype=static_main.dtype),
+                ],
+                dim=-1,
+            )
+            c_sp_m = cust_span_feats.to(dtype=static_main.dtype) if (not self.esmm_order_gate and cust_span_feats is not None) else None
+            hidden_s = _standalone_run_span_mlp(
+                self.mlp_blocks, static_main, item_span_in=item_span_3, cust_span_in=c_sp_m, span_films=self.main_span_films
+            )
+            all_main_s = self.main_span_out(hidden_s)
+            main_logits = all_main_s[..., 0].masked_fill(~candidate_mask, -torch.inf)
+            if all_main_s.size(-1) > 1:
+                main_mh_t = all_main_s[..., 1:].masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+        else:
+            hidden = static_main
+            for block in self.mlp_blocks:
+                hidden = block(hidden)
+            assert self.main_head is not None
+            main_logits = self.main_head(hidden).squeeze(-1).masked_fill(~candidate_mask, -torch.inf)
+            if self.item_horizon_head is not None:
+                main_mh_t = self.item_horizon_head(hidden).masked_fill(~candidate_mask.unsqueeze(-1), -torch.inf)
+
         unseen_logits, unseen_mh_t = self.option_a_head(
             v_exp,
             h_att,
             candidate_features,
             cust_mlp_feats=(cust_mlp_feats if self.option_a_head.num_cust_mlp_features > 0 else None),
+            span_cust_feats=(cust_span_feats if (self.span_replenishment_enabled and not self.esmm_order_gate) else None),
+            unseen_pool_mask=unseen_active,
         )
         unseen_logits = unseen_logits.masked_fill(~candidate_mask, -torch.inf)
         if unseen_mh_t is not None:
@@ -913,13 +1410,15 @@ class StandaloneWave2BE2ERanker(nn.Module):
                 industry_id=industry_id,
                 sequence=sequence,
                 attention_mask=attention_mask,
-                seq_product_ids=seq_product_ids,
+                seq_product_ids=safe_seq_pids,
                 candidate_features=candidate_features,
                 candidate_mask=candidate_mask,
                 cond_main_1d=main_logits,
                 cond_main_h=main_mh_t,
                 cond_unseen_1d=unseen_logits,
                 cond_unseen_h=unseen_mh_t,
+                cust_span_feats=cust_span_feats,
+                item_span_feats=item_span_feats,
             )
             shift_1d = float(bayes_logit_shift_1d)
             ord_1d = esmm_order_logits[:, 0:1] + shift_1d
@@ -1060,8 +1559,15 @@ class LiveTestInferenceEngine:
         self.use_timing_43 = self.num_candidate_features in (43, 44) and self.num_customer_features in (11, 14)
         self.has_multi_horizon = self.model.num_item_future_horizons >= len(ITEM_FUTURE_HORIZON_NAMES)
         self.esmm_order_gate = bool(self.model.esmm_order_gate)
+        self.span_replenishment_enabled = bool(self.model.span_replenishment_enabled)
         self.bayes_logit_shift_1d = (
             float(ck.get("bayes_logit_shift_1d") or 0.0) if isinstance(ck, Mapping) else 0.0
+        )
+        self._cust_log_std_prior = float(
+            (self._ck_gap_priors or {}).get("cust_log_std_prior", _DEFAULT_CUST_LOG_STD_PRIOR)
+        )
+        self._item_log_std_prior = float(
+            (self._ck_gap_priors or {}).get("item_log_std_prior", _DEFAULT_ITEM_LOG_STD_PRIOR)
         )
         self.num_cust_mlp_features = int(self.model.num_cust_mlp_features)
 
@@ -1351,6 +1857,67 @@ class LiveTestInferenceEngine:
         )
         return cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits, bn_live, uniq_d
 
+    def _compute_live_span_replenishment(
+        self, cid: str, query_day: int, allowed: Optional[np.ndarray] = None
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not self.span_replenishment_enabled:
+            return None, None
+        fb_cust_med, _fb_cust_std, bn_prior_med, _bn_prior_std = self._resolve_priors_for_query(query_day)
+        cust_span = np.zeros((NUM_SPANS_5, NUM_CUST_SPAN_FEATURES), dtype=np.float32)
+        item_params = np.zeros((self.n_bn, 4), dtype=np.float32)
+        h_entry = self.payload["cust_bn_hist"].get(cid)
+        if h_entry is None:
+            return torch.from_numpy(cust_span).unsqueeze(0), torch.from_numpy(item_params).unsqueeze(0)
+        h_days, h_bns, h_qtys = h_entry
+        stop = int(h_days.searchsorted(query_day, side="left"))
+        if stop <= 0:
+            return torch.from_numpy(cust_span).unsqueeze(0), torch.from_numpy(item_params).unsqueeze(0)
+
+        sub_d = h_days[:stop]
+        sub_b = h_bns[:stop]
+        sub_q = h_qtys[:stop]
+        uniq_d = np.unique(sub_d)
+        c_age = float(max(0, int(query_day) - int(uniq_d[-1])))
+        if len(uniq_d) >= 2:
+            c_med, c_sigma_log = _ewma_log_mean_and_eb_sigma(np.diff(uniq_d.astype(np.float64)), self._cust_log_std_prior)
+        else:
+            c_med, c_sigma_log = max(1.0, float(fb_cust_med)), self._cust_log_std_prior
+        c_exp_norm, c_due_z, _, c_lapse = _compute_span_raw_expected_and_due_z_scalar(c_age, c_med, c_sigma_log, ratio=1.0)
+        cust_span[:, 0] = c_exp_norm.astype(np.float32)
+        cust_span[:, 1] = c_due_z.astype(np.float32)
+        cust_span[:, 3] = float(c_lapse)
+
+        bn_daily: Dict[int, Dict[int, float]] = {}
+        for d_v, b_v, q_v in zip(sub_d.tolist(), sub_b.tolist(), sub_q.tolist()):
+            bi = int(b_v)
+            if 0 <= bi < self.n_bn:
+                dm = bn_daily.setdefault(bi, {})
+                dm[int(d_v)] = dm.get(int(d_v), 0.0) + max(0.0, float(q_v))
+
+        sum_item_raw = np.zeros((NUM_SPANS_5,), dtype=np.float64)
+        for bi, dm in bn_daily.items():
+            p_days = np.asarray(sorted(dm.keys()), dtype=np.int64)
+            p_vols = np.asarray([dm[int(d)] for d in p_days], dtype=np.float64)
+            i_age = float(max(0, int(query_day) - int(p_days[-1])))
+            i_ratio = 1.0
+            if len(p_days) == 1:
+                i_med, i_sigma_log = max(1.0, float(bn_prior_med[bi])), self._item_log_std_prior
+            else:
+                i_med, i_sigma_log = _ewma_log_mean_and_eb_sigma(np.diff(p_days.astype(np.float64)), self._item_log_std_prior)
+                last_v = float(p_vols[-1])
+                prior_avg = _ewma_prior_avg_vol(p_vols[:-1])
+                if prior_avg > 1e-6 and last_v > 1e-6:
+                    i_ratio = min(4.0, max(0.25, last_v / prior_avg))
+            item_params[bi, 0] = i_age
+            item_params[bi, 1] = i_med
+            item_params[bi, 2] = i_sigma_log
+            item_params[bi, 3] = i_ratio
+            if allowed is None or bool(allowed[bi]):
+                _, _, i_raw_e, _ = _compute_span_raw_expected_and_due_z_scalar(i_age, i_med, i_sigma_log, ratio=i_ratio)
+                sum_item_raw += i_raw_e
+        cust_span[:, 2] = np.minimum(1.0, np.log1p(sum_item_raw) / _LOG1P_50).astype(np.float32)
+        return torch.from_numpy(cust_span).unsqueeze(0), torch.from_numpy(item_params).unsqueeze(0)
+
     def _assemble_model_inputs(
         self,
         cand_42_np: np.ndarray,
@@ -1521,6 +2088,7 @@ class LiveTestInferenceEngine:
             "supports_live_inference": True,
             "has_multi_horizon": self.has_multi_horizon,
             "esmm_order_gate": self.esmm_order_gate,
+            "span_replenishment_enabled": self.span_replenishment_enabled,
             "horizons": list(HORIZON_KEYS),
             "default_as_of_date": self._max_data_date_str,
             "total_companies": len(self._company_directory),
@@ -1679,6 +2247,7 @@ class LiveTestInferenceEngine:
                 uniq_d=uniq_d,
                 query_day=query_day,
             )
+            cust_span_t, item_repl_t = self._compute_live_span_replenishment(cid, query_day, allowed=allowed)
             seq, att_mask, seq_pids, seq_dates = self._build_live_sequence(cid, query_day, self.model.max_seq_len)
 
             if static_case_idx >= 0:
@@ -1709,6 +2278,8 @@ class LiveTestInferenceEngine:
                 candidate_features=torch.from_numpy(cand_in).unsqueeze(0),
                 candidate_mask=torch.from_numpy(allowed).unsqueeze(0),
                 v_bn=self.v_bn,
+                cust_span_feats=cust_span_t,
+                item_repl_params=item_repl_t,
                 bayes_logit_shift_1d=self.bayes_logit_shift_1d,
                 return_esmm_order_logits=True,
             )
@@ -1924,6 +2495,7 @@ class LiveTestInferenceEngine:
             cand_t = torch.from_numpy(cand_in).unsqueeze(0)
             cust_t = torch.from_numpy(cust_in).unsqueeze(0)
             allowed_t = torch.from_numpy(allowed).unsqueeze(0)
+            cust_span_t, item_repl_t = self._compute_live_span_replenishment(cid, q_day, allowed=allowed)
             feat_ms = 1000.0 * (time.perf_counter() - t_f0)
 
             # 2. LIVE PyTorch forward pass over ALL products
@@ -1942,6 +2514,8 @@ class LiveTestInferenceEngine:
                 candidate_features=cand_t,
                 candidate_mask=allowed_t,
                 v_bn=self.v_bn,
+                cust_span_feats=cust_span_t,
+                item_repl_params=item_repl_t,
                 bayes_logit_shift_1d=self.bayes_logit_shift_1d,
                 return_esmm_order_logits=True,
             )

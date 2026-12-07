@@ -1404,9 +1404,10 @@ async function loadMeta() {
     const pureTxt = vm['pure_unseen_hits@10'] !== undefined
       ? ` · Pure Unseen@10 ${vm['pure_unseen_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()} (${(100 * vm['pure_unseen_recall@10']).toFixed(1)}%)`
       : '';
+    const gateTxt = vm['cal_gate_roc_auc'] ? ` · Cal GateROC ${vm['cal_gate_roc_auc'].toFixed(4)}` : '';
     const nValStr = m.model_family === 'v2_full' ? m.test_baskets_total.toLocaleString() : '6,480';
     document.getElementById('benchmark-footer').textContent =
-      `Validation (${nValStr} baskets): Recall@10 ${(100 * vm['bn_recall@10']).toFixed(2)}% · NDCG@10 ${vm['bn_ndcg@10'].toFixed(5)} · New@10 ${vm['true_new_bn_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()}${pureTxt}`;
+      `Validation (${nValStr} baskets): Recall@10 ${(100 * vm['bn_recall@10']).toFixed(2)}% · NDCG@10 ${vm['bn_ndcg@10'].toFixed(5)} · New@10 ${vm['true_new_bn_hits@10'].toLocaleString()}/${vm['true_new_bn_targets'].toLocaleString()}${pureTxt}${gateTxt}`;
   }
 
   if (m.supports_live_inference) {
@@ -1850,10 +1851,16 @@ def main() -> None:
     if args.model == "v2_full":
         from recommender.experiments.v2_full.demo_engine import V2FullLiveDemoEngine
 
+        ckpt_override = args.checkpoint
+        if ckpt_override is None:
+            t2_dir = Path("checkpoints/v2_full/neg_dates_w2_2mem_neg50_mh_rcr_muon_ep7_all_muon_span_esmm-seed42")
+            t2_cand = t2_dir / ("best_ndcg.pt" if args.checkpoint_kind == "ndcg" else "best_discovery.pt")
+            if t2_cand.is_file():
+                ckpt_override = t2_cand
         engine: Any = V2FullLiveDemoEngine(
             device=args.device,
             checkpoint_kind=args.checkpoint_kind,
-            checkpoint_override=args.checkpoint,
+            checkpoint_override=ckpt_override,
         )
     else:
         engine = Stage5LiveDemoEngine(

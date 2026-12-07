@@ -1176,3 +1176,224 @@ def test_standalone_live_demo_esmm_strict_load_and_parity(tmp_path: Path):
     assert np.allclose(s_colds[valid], s_cold0[valid], atol=1e-6)
     assert np.allclose(s_coldus[valid], s_coldu0[valid], atol=1e-6)
 
+
+def test_standalone_t2_5span_esmm_strict_load_and_parity(tmp_path: Path):
+    """Verify StandaloneWave2BE2ERanker & LiveTestInferenceEngine mirror T2-1 (`span_esmm`: cand_43 + CUST_11 +
+    5-span PerSpanFiLM + PerSpanLinearOut + SEQ_10 + O(C) relative competition + v5 EWMA Log-Normal + Dual-Gate ESMM)
+    with strict=True loading and <1e-5 forward parity against Wave2BE2ERanker (both warm & cold-start)."""
+    import gzip
+
+    from recommender.experiments.v2_full.live_demo_server import (
+        LiveTestInferenceEngine,
+        StandaloneWave2BE2ERanker,
+        _infer_standalone_arch,
+        _strip_training_aux,
+    )
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    torch.manual_seed(17)
+    rng = np.random.default_rng(17)
+    n_bn, seq_len = 6, 8
+    attr_vocabs = {
+        k: 4 for k in ("category", "subcategory", "business_line", "tier", "unit", "country_of_origin")
+    }
+    real_model = Wave2BE2ERanker(
+        product_attr_vocab_sizes=attr_vocabs,
+        num_cities=4,
+        num_regions=4,
+        num_industries=4,
+        num_demand_features=65,
+        num_candidate_features=43,
+        num_customer_features=11,
+        num_pairwise_bias_features=43,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        aux_60d_enabled=False,
+        num_item_future_horizons=4,
+        d_model=32,
+        num_heads=4,
+        memory_ffn_dim=64,
+        memory_layers=2,
+        max_seq_len=seq_len,
+        mlp_widths=(64, 32),
+        cust_mlp_feature_indices=(),
+        esmm_order_gate=True,
+        span_replenishment_enabled=True,
+        seed=17,
+    ).eval()
+
+    ckpt_path = tmp_path / "t2_span_esmm.pt"
+    torch.save(
+        {
+            "model_state_dict": real_model.state_dict(),
+            "epoch": 2,
+            "bayes_logit_shift_1d": -3.45,
+            "gap_priors": {
+                "global_cust_median_gap_days": 20.0,
+                "global_cust_std_gap_days": 10.0,
+                "product_median_gap_days": np.full(n_bn, 18.0, dtype=np.float32),
+                "product_std_gap_days": np.full(n_bn, 8.0, dtype=np.float32),
+                "cust_log_std_prior": 0.96,
+                "item_log_std_prior": 0.85,
+            },
+        },
+        ckpt_path,
+    )
+
+    prod_inputs = {
+        "text_embedding": torch.randn(n_bn, 1024),
+        "demand_features": torch.rand(n_bn, 65),
+        "attr_ids": {k: torch.randint(0, 4, (n_bn,), dtype=torch.long) for k in attr_vocabs},
+    }
+    cand_42_arr = rng.uniform(0.0, 1.0, size=(1, n_bn, 42)).astype(np.float32)
+    cand_42_arr[0, :, 0] = 0.0
+    cand_42_arr[0, :2, 0] = 1.0
+    payload = {
+        "meta": {
+            "num_cases": 1,
+            "num_formulations": n_bn,
+            "num_skus": n_bn,
+            "calibration": {"a": 1.0, "b": 0.0},
+            "volume_units": "canonical_liters_kg_v2",
+        },
+        "arch": {
+            "d_model": 32,
+            "num_heads": 4,
+            "memory_layers": 2,
+            "max_seq_len": seq_len,
+            "num_cities": 4,
+            "num_regions": 4,
+            "num_industries": 4,
+            "num_demand_features": 65,
+            "product_attr_vocab_sizes": attr_vocabs,
+        },
+        "prod_inputs": prod_inputs,
+        "cand_42_embedded": torch.from_numpy(cand_42_arr),
+        "customer_ids": ["C1"],
+        "dates_str": ["2026-04-10"],
+        "prediction_days": torch.tensor([464], dtype=torch.int64),
+        "cust_text_idx": torch.tensor([0], dtype=torch.int64),
+        "cust_text_table": torch.randn(1, 1024),
+        "city_id": torch.tensor([1], dtype=torch.int64),
+        "region_id": torch.tensor([1], dtype=torch.int64),
+        "industry_id": torch.tensor([1], dtype=torch.int64),
+        "cust_7": torch.rand(1, 7),
+        "sequence": torch.rand(1, seq_len, 9),
+        "attention_mask": torch.tensor([[1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.int64),
+        "seq_product_ids": torch.tensor([[1, 2, 1, 0, 0, 0, 0, 0]], dtype=torch.int64),
+        "seq_purchase_dates": torch.tensor([[0.9, 1.0, 1.1, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
+        "allowed_bn_packed": np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1),
+        "unseen_bn_packed": np.packbits(np.array([[0, 0, 1, 1, 1, 1]], dtype=np.uint8), axis=1),
+        "sku_allowed_packed": np.packbits(np.ones((1, n_bn), dtype=np.uint8), axis=1),
+        "flags": {
+            "trained_c": np.array([True]),
+            "trained_p": np.array([True]),
+            "trained_cp": np.array([True]),
+            "first_observed": np.array([False]),
+            "has_new_ret": np.array([True]),
+        },
+        "target_bn_lists": [[0, 2]],
+        "new_target_bn_lists": [[2]],
+        "sku_target_lists": [[0, 2]],
+        "unmodeled_targets": [[]],
+        "bn_meta": [{"nm": f"BN{i}", "br": "B", "cat": "C"} for i in range(n_bn)],
+        "sku_labels": [f"SKU{i}" for i in range(n_bn)],
+        "sku_cont": ["20L"] * n_bn,
+        "bn_to_sku_idxs": [[i] for i in range(n_bn)],
+        "sku_sale_days": {i: np.array([100], dtype=np.int64) for i in range(n_bn)},
+        "companies": {"C1": {"nm": "Acme", "ct": "Kyiv", "rg": "UA", "ind": "Agro", "desc": "Tractor"}},
+        "cust_bn_hist": {
+            "C1": (
+                np.array([390, 415, 440], dtype=np.int64),
+                np.array([0, 1, 0], dtype=np.int64),
+                np.array([20.0, 40.0, 25.0], dtype=np.float32),
+            )
+        },
+        "cust_sku_hist": {"C1": (np.array([390, 415, 440], dtype=np.int64), np.array([0, 1, 0], dtype=np.int64))},
+        "cust_fin": torch.zeros((1, 3), dtype=torch.int32),
+        "cust_stats": torch.zeros((1, 4), dtype=torch.int32),
+    }
+    bundle_p = tmp_path / "t2_bundle.pt.gz"
+    with gzip.open(bundle_p, "wb") as gz:
+        torch.save(payload, gz)
+
+    eng = LiveTestInferenceEngine(checkpoint_path=ckpt_path, bundle_path=bundle_p)
+    assert eng.esmm_order_gate is True
+    assert eng.span_replenishment_enabled is True
+    assert eng.num_candidate_features == 43 and eng.num_customer_features == 11
+    assert eng.has_multi_horizon is True
+
+    # Exact bit-parity check against Wave2BE2ERanker on both warm & cold-start inputs
+    for has_seen_flag in (True, False):
+        cand_43 = torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, n_bn, 43)).astype(np.float32))
+        cand_43[:, :, 0] = 0.0
+        if has_seen_flag:
+            cand_43[:, :2, 0] = 1.0
+        cust_11 = torch.from_numpy(rng.uniform(0.0, 1.0, size=(1, 11)).astype(np.float32))
+        cand_mask = torch.tensor([[True, True, True, True, True, False]])
+        cust_span = torch.rand(1, 5, 4)
+        item_repl = torch.zeros(1, n_bn, 4)
+        if has_seen_flag:
+            item_repl[0, 0] = torch.tensor([14.0, 20.0, 0.85, 1.2])
+            item_repl[0, 1] = torch.tensor([35.0, 25.0, 0.90, 0.8])
+        kw = dict(
+            company_text_embedding=payload["cust_text_table"],
+            city_id=payload["city_id"],
+            region_id=payload["region_id"],
+            industry_id=payload["industry_id"],
+            customer_features=cust_11,
+            sequence=payload["sequence"],
+            attention_mask=payload["attention_mask"],
+            seq_product_ids=payload["seq_product_ids"],
+            seq_purchase_dates=payload["seq_purchase_dates"],
+            prediction_day=torch.tensor([464.0], dtype=torch.float32),
+            candidate_features=cand_43,
+            candidate_mask=cand_mask,
+            cust_span_feats=cust_span,
+            item_repl_params=item_repl,
+        )
+        with torch.no_grad():
+            ref = real_model(**kw, prod_inputs=prod_inputs, return_aux=False)
+            s_m, s_u, mh_m, mh_u, ord_eff = eng.model.score_single(
+                **kw, v_bn=eng.v_bn, bayes_logit_shift_1d=0.0, return_esmm_order_logits=True
+            )
+        valid = cand_mask[0].numpy()
+        assert np.allclose(s_m[valid], ref["output"].logits[0].numpy()[valid], atol=1e-5)
+        assert np.allclose(s_u[valid], ref["unseen_logits"][0].numpy()[valid], atol=1e-5)
+        assert np.allclose(mh_m[valid], ref["item_horizon_logits"][0].numpy()[valid], atol=1e-5)
+        assert np.allclose(mh_u[valid], ref["unseen_item_horizon_logits"][0].numpy()[valid], atol=1e-5)
+        assert np.allclose(ord_eff, ref["esmm_order_logits"][0].numpy(), atol=1e-5)
+
+    # Also verify real live_infer() and evaluate_case() execute cleanly end-to-end
+    live_out = eng.live_infer("C1", as_of_date="2026-04-10", mode="blended", sort_by="1d", top_k=5)
+    assert live_out["has_multi_horizon"] is True
+    assert len(live_out["preds"]) == 5
+    assert live_out["customer_readiness"]["probs_disjoint"]["1d"] is not None
+
+    # If the real downloaded T2-1 checkpoint is present locally, verify strict=True standalone loading on it!
+    real_t2_ckpt = Path(
+        "checkpoints/v2_full/neg_dates_w2_2mem_neg50_mh_rcr_muon_ep7_all_muon_span_esmm-seed42/best_discovery.pt"
+    )
+    if real_t2_ckpt.is_file():
+        ck_real = torch.load(real_t2_ckpt, map_location="cpu", weights_only=False)
+        st_real = _strip_training_aux(ck_real["model_state_dict"])
+        base_a = {
+            "num_cities": int(st_real["city_embedding.weight"].shape[0]),
+            "num_regions": int(st_real["region_embedding.weight"].shape[0]),
+            "num_industries": int(st_real["industry_embedding.weight"].shape[0]),
+            "num_demand_features": 65,
+            "product_attr_vocab_sizes": {
+                k.split(".")[2]: int(v.shape[0])
+                for k, v in st_real.items()
+                if k.startswith("product_tower.attr_embeddings.") and k.endswith(".weight")
+            },
+        }
+        inf_real = _infer_standalone_arch(st_real, base_a)
+        assert inf_real["esmm_order_gate"] is True
+        assert inf_real["span_replenishment_enabled"] is True
+        assert inf_real["num_candidate_features"] == 43
+        assert inf_real["num_customer_features"] == 11
+        m_real_st = StandaloneWave2BE2ERanker(inf_real)
+        m_real_st.load_state_dict(st_real, strict=True)
+
+

@@ -68,7 +68,24 @@ from .replenishment_timing import (
     compute_train_only_replenishment_priors,
 )
 from .run_v2_full_neg_dates import _infer_wave2_cfg_from_state
-from .wave2b_models import Wave2BE2ERanker, _customer_fold_assignment, strip_wave2b_training_aux
+from .span_replenishment import (
+    DEFAULT_CUST_LOG_STD_PRIOR,
+    DEFAULT_ITEM_LOG_STD_PRIOR,
+    ITEM_REPL_PARAM_DIM,
+    NUM_CUST_SPAN_FEATURES,
+    NUM_SPANS_5,
+    _LOG1P_50 as _SPAN_LOG1P_50,
+    _ewma_log_mean_and_eb_sigma,
+    _ewma_prior_avg_vol,
+    compute_span_raw_expected_and_due_z_scalar,
+)
+from .wave2b_models import (
+    Wave2BE2ERanker,
+    _customer_fold_assignment,
+    combine_esmm_logits,
+    combine_esmm_unseen_logits,
+    strip_wave2b_training_aux,
+)
 
 
 C42_IDX: Dict[str, int] = {name: i for i, name in enumerate(CAND_42_FEATURE_NAMES)}
@@ -402,6 +419,15 @@ class V2FullLiveDemoEngine:
         self.num_item_future_horizons = int(eff_arch.get("num_item_future_horizons", 0))
         self.has_multi_horizon = self.num_item_future_horizons > 0
         self.cust_mlp_feature_indices = tuple(int(i) for i in eff_arch.get("cust_mlp_feature_indices", ()))
+        self.esmm_order_gate = bool(eff_arch.get("esmm_order_gate", False))
+        self.span_replenishment_enabled = bool(eff_arch.get("span_replenishment_enabled", False))
+        self.top32_prm_reranker = bool(eff_arch.get("top32_prm_reranker", False))
+        self.self_attn_hist_bias = bool(eff_arch.get("self_attn_hist_bias", False))
+        self.prm_decoupled = bool(eff_arch.get("prm_decoupled", False))
+        self.prm_tower_grad = bool(eff_arch.get("prm_tower_grad", False))
+        self.bayes_logit_shift_1d = (
+            float(ck.get("bayes_logit_shift_1d") or 0.0) if isinstance(ck, Mapping) else 0.0
+        )
 
         # Train-only replenishment priors (< TRAIN_CUTOFF_V2) for live timing features & wait-time indicators
         ck_priors = ck.get("gap_priors") if isinstance(ck, Mapping) else None
@@ -416,6 +442,8 @@ class V2FullLiveDemoEngine:
         self._prod_std_prior = np.asarray(self.gap_priors["product_std_gap_days"], dtype=np.float32)
         self._fb_cust_med = float(self.gap_priors.get("global_cust_median_gap_days", 30.0))
         self._fb_cust_std = float(self.gap_priors.get("global_cust_std_gap_days", 15.0))
+        self._cust_log_std_prior = float(self.gap_priors.get("cust_log_std_prior", DEFAULT_CUST_LOG_STD_PRIOR))
+        self._item_log_std_prior = float(self.gap_priors.get("item_log_std_prior", DEFAULT_ITEM_LOG_STD_PRIOR))
 
         self.ranker = Wave2BE2ERanker(
             product_attr_vocab_sizes={k: len(v) for k, v in self.enrichment["product_vocabs"].items()},
@@ -442,6 +470,12 @@ class V2FullLiveDemoEngine:
             num_item_future_horizons=self.num_item_future_horizons,
             num_cust_cycle_horizons=0,
             cust_mlp_feature_indices=self.cust_mlp_feature_indices,
+            esmm_order_gate=self.esmm_order_gate,
+            span_replenishment_enabled=self.span_replenishment_enabled,
+            top32_prm_reranker=self.top32_prm_reranker,
+            self_attn_hist_bias=self.self_attn_hist_bias,
+            prm_decoupled=self.prm_decoupled,
+            prm_tower_grad=self.prm_tower_grad,
         ).to(self.dev)
 
         self.ranker.load_state_dict(strip_wave2b_training_aux(raw_state), strict=True)
@@ -458,6 +492,38 @@ class V2FullLiveDemoEngine:
             "sku_recall@10": float(ref_val_metrics.get("sku_recall@10", 0.0)),
             "sku_ndcg@10": float(ref_val_metrics.get("sku_ndcg@10", 0.0)),
         }
+        # When loading an explicit checkpoint (e.g. T2-1 `span_esmm`), populate its exact verified validation metrics
+        # from the sibling `result.json` if present so the dashboard footer matches the live model.
+        if checkpoint_override is not None:
+            sib_res = ckpt_path.parent / "result.json"
+            if sib_res.is_file():
+                try:
+                    rdoc = json.loads(sib_res.read_text(encoding="utf-8"))
+                    sels = rdoc.get("selections") or {}
+                    stem = ckpt_path.stem.lower()
+                    sel_key = (
+                        "discovery"
+                        if "discovery" in stem and "discovery" in sels
+                        else ("ndcg" if "ndcg" in stem and "ndcg" in sels else ("calibrated" if "calibrated" in stem and "calibrated" in sels else next(iter(sels), "")))
+                    )
+                    sel_doc = sels.get(sel_key)
+                    if isinstance(sel_doc, Mapping):
+                        pos_b = (sel_doc.get("positive_only_benchmark") or {}).get("oof_ranking_affine") or {}
+                        pos_m = pos_b.get("bn_metrics") or pos_b.get("oof_metrics") or pos_b
+                        pu_ov = (sel_doc.get("pure_unseen_positive_dates") or {}).get("overall") or {}
+                        cal_g = (sel_doc.get("returning_calendar_eval") or {}).get("esmm_order_gate_metrics") or {}
+                        if "recall@10" in pos_m or "bn_recall@10" in pos_m:
+                            self.active_val_metrics = {
+                                "bn_recall@10": float(pos_m.get("bn_recall@10", pos_m.get("recall@10", 0.0))),
+                                "bn_ndcg@10": float(pos_m.get("bn_ndcg@10", pos_m.get("ndcg@10", 0.0))),
+                                "true_new_bn_hits@10": int(pos_m.get("true_new_bn_hits@10", pos_m.get("true_new_hits@10", pos_m.get("new_hits@10", 0)))),
+                                "true_new_bn_targets": int(pu_ov.get("total_new_targets", self.cohort_counts["true_new_bn_targets"])),
+                                "pure_unseen_hits@10": int(pu_ov.get("pure_unseen_hits@10", 0)),
+                                "pure_unseen_recall@10": float(pu_ov.get("pure_unseen_recall@10", 0.0)),
+                                "cal_gate_roc_auc": float(cal_g.get("date_roc_auc", 0.0)) if cal_g else None,
+                            }
+                except Exception:
+                    pass
         self.trainable_params = sum(p.numel() for p in self.ranker.parameters())
         self.per_request_params = sum(
             p.numel() for k, p in self.ranker.named_parameters() if not k.startswith("product_tower.")
@@ -637,6 +703,7 @@ class V2FullLiveDemoEngine:
                     "region": rg,
                     "industry": ind,
                     "order_days": n_ord,
+                    "total_orders": n_ord,
                     "last_order_date": last_dt,
                     "in_validation": cid in self._cust_latest_val_idx,
                     "_blob": f"{cid} {nm} {ct} {rg} {ind}".lower(),
@@ -734,6 +801,134 @@ class V2FullLiveDemoEngine:
             dtype=np.float32,
         )
         return cust_t4, item_t2, cust_extra_3, item_last10, cust_wait, item_waits
+
+    def _compute_live_span_replenishment_for_query(
+        self,
+        cid: str,
+        query_day: int,
+        allowed_row: Optional[np.ndarray] = None,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Compute exact v5 EWMA Fenton-Wilkinson Log-Normal `(cust_span (1,5,4), item_repl_params (1,C,4))` `< query_day`."""
+        if not self.span_replenishment_enabled:
+            return None, None
+        cust_span = np.zeros((NUM_SPANS_5, NUM_CUST_SPAN_FEATURES), dtype=np.float32)
+        item_params = np.zeros((self.n_bn, ITEM_REPL_PARAM_DIM), dtype=np.float32)
+
+        odays_all = self._cust_order_days.get(cid)
+        if odays_all is not None:
+            c_idx = int(odays_all.searchsorted(query_day, side="left"))
+            prior_odays = odays_all[:c_idx]
+        else:
+            c_idx = 0
+            prior_odays = np.zeros(0, dtype=np.int64)
+
+        if c_idx > 0:
+            c_age = float(max(0, int(query_day) - int(prior_odays[-1])))
+            if c_idx >= 2:
+                c_gaps = np.diff(prior_odays.astype(np.float64))
+                c_med, c_sigma_log = _ewma_log_mean_and_eb_sigma(c_gaps, self._cust_log_std_prior)
+            else:
+                c_med, c_sigma_log = max(1.0, float(self._fb_cust_med)), float(self._cust_log_std_prior)
+            c_exp_norm, c_due_z, _, c_lapse = compute_span_raw_expected_and_due_z_scalar(
+                c_age, c_med, c_sigma_log, ratio=1.0
+            )
+            cust_span[:, 0] = c_exp_norm.astype(np.float32)
+            cust_span[:, 1] = c_due_z.astype(np.float32)
+            cust_span[:, 3] = float(c_lapse)
+
+            sum_item_raw = np.zeros((NUM_SPANS_5,), dtype=np.float64)
+            bn_map = self._cust_bn_daily.get(cid, {})
+            for bn_i, (d_arr, _q_arr, v_arr) in bn_map.items():
+                i_idx = int(d_arr.searchsorted(query_day, side="left"))
+                if i_idx <= 0:
+                    continue
+                i_age = float(max(0, int(query_day) - int(d_arr[i_idx - 1])))
+                i_ratio = 1.0
+                if i_idx == 1:
+                    i_med = max(1.0, float(self._prod_med_prior[bn_i]))
+                    i_sigma_log = float(self._item_log_std_prior)
+                else:
+                    i_gaps = np.diff(d_arr[:i_idx].astype(np.float64))
+                    i_med, i_sigma_log = _ewma_log_mean_and_eb_sigma(i_gaps, self._item_log_std_prior)
+                    last_v = float(v_arr[i_idx - 1])
+                    prior_avg = _ewma_prior_avg_vol(v_arr[: i_idx - 1].tolist())
+                    if prior_avg > 1e-6 and last_v > 1e-6:
+                        i_ratio = min(4.0, max(0.25, last_v / prior_avg))
+                item_params[bn_i, 0] = i_age
+                item_params[bn_i, 1] = i_med
+                item_params[bn_i, 2] = i_sigma_log
+                item_params[bn_i, 3] = i_ratio
+                if allowed_row is None or bool(allowed_row[bn_i]):
+                    _, _, i_raw_e, _ = compute_span_raw_expected_and_due_z_scalar(
+                        i_age, i_med, i_sigma_log, ratio=i_ratio
+                    )
+                    sum_item_raw += i_raw_e
+            cust_span[:, 2] = np.minimum(1.0, np.log1p(sum_item_raw) / _SPAN_LOG1P_50).astype(np.float32)
+
+        return (
+            torch.from_numpy(cust_span).unsqueeze(0).to(self.dev),
+            torch.from_numpy(item_params).unsqueeze(0).to(self.dev),
+        )
+
+    def _extract_model_logits(
+        self,
+        res: Mapping[str, Any],
+        *,
+        allowed_t: torch.Tensor,
+        unseen_row: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+        """Extract `(s_main_1d, s_unseen_1d, mh_main, mh_unseen, esmm_ord_eff_5d)` applying analytic `bayes_logit_shift_1d`."""
+        mh_main = (
+            res["item_horizon_logits"].squeeze(0).float().cpu().numpy()
+            if res.get("item_horizon_logits") is not None
+            else None
+        )
+        mh_unseen = (
+            res["unseen_item_horizon_logits"].squeeze(0).float().cpu().numpy()
+            if res.get("unseen_item_horizon_logits") is not None
+            else None
+        )
+        if self.esmm_order_gate and res.get("esmm_order_logits") is not None:
+            ord_all = res["esmm_order_logits"].float()  # (1, S)
+            un_gate_all = res["esmm_any_unseen_logits"].float()  # (1, S)
+            shift_1d = float(self.bayes_logit_shift_1d)
+            ord_eff = ord_all.clone()
+            ord_eff[:, 0:1] = ord_eff[:, 0:1] + shift_1d
+            esmm_ord_np = ord_eff.squeeze(0).cpu().numpy()
+
+            if shift_1d != 0.0 and res.get("esmm_cond_main_logits") is not None:
+                unseen_t = torch.from_numpy(unseen_row).unsqueeze(0).to(device=allowed_t.device, dtype=torch.bool)
+                has_seen = (allowed_t & (~unseen_t)).any(dim=-1)
+                ord_1d = ord_eff[:, 0:1]
+                un_gate_1d = un_gate_all[:, 0:1]
+                cm_1d = res["esmm_cond_main_logits"].float()
+                cu_1d = res["esmm_cond_unseen_logits"].float()
+                m_joint = combine_esmm_logits(ord_1d, cm_1d)
+                m_1d_t = torch.where(has_seen[:, None], m_joint, cm_1d).masked_fill(~allowed_t, -torch.inf)
+                u_joint = combine_esmm_unseen_logits(ord_1d, un_gate_1d, cu_1d, has_seen[:, None])
+                u_1d_t = torch.where(has_seen[:, None], u_joint, cu_1d).masked_fill(~allowed_t, -torch.inf)
+                return (
+                    m_1d_t.squeeze(0).cpu().numpy(),
+                    u_1d_t.squeeze(0).cpu().numpy(),
+                    mh_main,
+                    mh_unseen,
+                    esmm_ord_np,
+                )
+            return (
+                res["output"].logits.squeeze(0).float().cpu().numpy(),
+                res["unseen_logits"].squeeze(0).float().cpu().numpy(),
+                mh_main,
+                mh_unseen,
+                esmm_ord_np,
+            )
+
+        return (
+            res["output"].logits.squeeze(0).float().cpu().numpy(),
+            res["unseen_logits"].squeeze(0).float().cpu().numpy(),
+            mh_main,
+            mh_unseen,
+            None,
+        )
 
     def _assemble_model_inputs_for_timing(
         self,
@@ -963,6 +1158,9 @@ class V2FullLiveDemoEngine:
             cand_in, cust_in = self._assemble_model_inputs_for_timing(
                 cand_42, cust_7, cust_t4, item_t2, cust_extra_3, item_last10
             )
+            cust_span_t, item_repl_t = self._compute_live_span_replenishment_for_query(
+                cid, query_day, allowed_row=allowed_row
+            )
             seq_d = self._build_live_sequence(cid, query_day, seq_len=self.ranker.max_seq_len)
 
             comp = self.company_map.get(cid, {})
@@ -995,13 +1193,14 @@ class V2FullLiveDemoEngine:
                     prediction_day=torch.tensor([float(query_day)], dtype=torch.float32, device=self.dev),
                     candidate_features=torch.from_numpy(cand_in).unsqueeze(0).to(self.dev),
                     candidate_mask=allowed_t,
+                    cust_span_feats=cust_span_t,
+                    item_repl_params=item_repl_t,
                     precomputed_v_bn=self.v_bn,
                     return_aux=False,
                 )
-                s_main_1d = res["output"].logits.squeeze(0).float().cpu().numpy()
-                s_unseen_1d = res["unseen_logits"].squeeze(0).float().cpu().numpy()
-                mh_main = res["item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["item_horizon_logits"] is not None else None
-                mh_unseen = res["unseen_item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["unseen_item_horizon_logits"] is not None else None
+                s_main_1d, s_unseen_1d, mh_main, mh_unseen, esmm_ord_np = self._extract_model_logits(
+                    res, allowed_t=allowed_t, unseen_row=unseen_row
+                )
                 if self.dev.type == "mps":
                     torch.mps.synchronize()
             t_inf_ms = 1000.0 * (time.perf_counter() - t_inf0)
@@ -1058,11 +1257,17 @@ class V2FullLiveDemoEngine:
             resolved_sku_idx = self._fast_resolve_skus(top_bns, cid, as_of_ts, sku_allowed_row)
             t_res_ms = 1000.0 * (time.perf_counter() - t_res0)
 
-            # Customer readiness across all horizons (smooth Noisy-OR probability, zero weekday cliffs)
-            readiness_disjoint: Dict[str, Optional[float]] = {
-                h: (round(_noisy_or_any_buy(probs_by_h[h], allowed_row), 4) if probs_by_h[h] is not None else None)
-                for h in HORIZON_KEYS
-            }
+            # Customer readiness across all horizons: exact ESMM order gate when enabled, else Noisy-OR fallback
+            if self.esmm_order_gate and esmm_ord_np is not None:
+                readiness_disjoint: Dict[str, Optional[float]] = {
+                    h: (round(_sigmoid_scalar(float(esmm_ord_np[h_i])), 4) if h_i < len(esmm_ord_np) else None)
+                    for h_i, h in enumerate(HORIZON_KEYS)
+                }
+            else:
+                readiness_disjoint = {
+                    h: (round(_noisy_or_any_buy(probs_by_h[h], allowed_row), 4) if probs_by_h[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
             readiness_cum = _cumulative_from_disjoint(readiness_disjoint)
 
             predictions = []
@@ -1209,16 +1414,30 @@ class V2FullLiveDemoEngine:
             "split_label": "Out-of-Time Validation",
             "split_window_note": f"Validation {self.pred_dates[0].date()} to {self.pred_dates[-1].date()} (Held-out Test >= {TEST_START_V2.date()} strictly untouched)",
             "pipeline_labels": {
-                "step2_title": f"2. cand_{self.num_candidate_features} + CUST_{self.num_customer_features} + SEQ_5",
-                "step2_desc": f"{self.num_candidate_features} candidate + {self.num_customer_features} customer ({len(self.cust_mlp_feature_indices)} timing in MLP) + 5 sequence",
-                "step3_title": "3. E2E Wave2BE2ERanker + Option A",
+                "step2_title": (
+                    f"2. cand_{self.num_candidate_features} + CUST_{self.num_customer_features} + "
+                    f"{'SEQ_10 (5-Span v5)' if self.span_replenishment_enabled else 'SEQ_5'}"
+                ),
+                "step2_desc": (
+                    f"{self.num_candidate_features} candidate + {self.num_customer_features} customer"
+                    + (" + v5 EWMA Log-Normal 5-span + SEQ_10" if self.span_replenishment_enabled else f" ({len(self.cust_mlp_feature_indices)} timing in MLP) + 5 sequence")
+                ),
+                "step3_title": (
+                    "3. E2E Wave2BE2ERanker · PerSpanFiLM + Dual-Gate ESMM"
+                    if (self.span_replenishment_enabled and self.esmm_order_gate)
+                    else "3. E2E Wave2BE2ERanker + Option A"
+                ),
                 "step3_desc": (
-                    f"{'5-horizon (1d..60d)' if self.has_multi_horizon else '1d head'} · {self.n_bn:,} formulations"
+                    f"{'5-horizon (1d..60d)' if self.has_multi_horizon else '1d head'}"
+                    + (" · Bayes-shifted ESMM gates" if self.esmm_order_gate else "")
+                    + f" · {self.n_bn:,} formulations"
                 ),
             },
             "supports_ranking_modes": True,
             "supports_live_inference": True,
             "has_multi_horizon": self.has_multi_horizon,
+            "esmm_order_gate": self.esmm_order_gate,
+            "span_replenishment_enabled": self.span_replenishment_enabled,
             "horizons": list(HORIZON_KEYS),
             "default_as_of_date": str(self._max_dev_date.date()),
             "total_companies": len(self._company_directory),
@@ -1277,6 +1496,9 @@ class V2FullLiveDemoEngine:
             cand_in, cust_in = self._assemble_model_inputs_for_timing(
                 cand_42, cust_7_np, cust_t4, item_t2, cust_extra_3, item_last10
             )
+            cust_span_t, item_repl_t = self._compute_live_span_replenishment_for_query(
+                cid, q_day, allowed_row=allowed_row
+            )
             t_feat_ms = 1000.0 * (time.perf_counter() - t_feat0)
 
             # 2. Live single-stage E2E Wave2BE2ERanker forward pass over ALL 1,141 formulations
@@ -1296,13 +1518,14 @@ class V2FullLiveDemoEngine:
                     prediction_day=self.val_meta["prediction_days"][idx : idx + 1].float().to(self.dev),
                     candidate_features=torch.from_numpy(cand_in).unsqueeze(0).to(self.dev),
                     candidate_mask=allowed_t,
+                    cust_span_feats=cust_span_t,
+                    item_repl_params=item_repl_t,
                     precomputed_v_bn=self.v_bn,
                     return_aux=False,
                 )
-                s_main = res["output"].logits.squeeze(0).float().cpu().numpy()
-                s_unseen = res["unseen_logits"].squeeze(0).float().cpu().numpy()
-                mh_main = res["item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["item_horizon_logits"] is not None else None
-                mh_unseen = res["unseen_item_horizon_logits"].squeeze(0).float().cpu().numpy() if res["unseen_item_horizon_logits"] is not None else None
+                s_main, s_unseen, mh_main, mh_unseen, esmm_ord_np = self._extract_model_logits(
+                    res, allowed_t=allowed_t, unseen_row=unseen_row
+                )
                 if self.dev.type == "mps":
                     torch.mps.synchronize()
             t_inf_ms = 1000.0 * (time.perf_counter() - t_inf0)
@@ -1564,10 +1787,16 @@ class V2FullLiveDemoEngine:
             case_ndcg = dcg / idcg if (n_pos_all > 0 and idcg > 0) else 0.0
             case_r10 = (hits_10 / n_pos_all) if n_pos_all > 0 else 0.0
 
-            readiness_disjoint = {
-                h: (round(_noisy_or_any_buy(mh_probs_routed[h], allowed_row), 4) if mh_probs_routed[h] is not None else None)
-                for h in HORIZON_KEYS
-            }
+            if self.esmm_order_gate and esmm_ord_np is not None:
+                readiness_disjoint = {
+                    h: (round(_sigmoid_scalar(float(esmm_ord_np[h_i])), 4) if h_i < len(esmm_ord_np) else None)
+                    for h_i, h in enumerate(HORIZON_KEYS)
+                }
+            else:
+                readiness_disjoint = {
+                    h: (round(_noisy_or_any_buy(mh_probs_routed[h], allowed_row), 4) if mh_probs_routed[h] is not None else None)
+                    for h in HORIZON_KEYS
+                }
             return {
                 "case_idx": idx,
                 "ranking_mode": mode_clean,
