@@ -847,6 +847,7 @@ def sample_uniform_calendar_negative_dates(
     neg_to_pos_ratio: float = 1.0,
     min_pool_size: int = SLATE_SIZE,
     seed: int = SEED,
+    allow_deployment_cutoff: bool = False,
 ) -> Tuple[Dict[str, List[DatedBasket]], Dict[str, Any]]:
     """Sample returning non-purchase dates UNIFORMLY without replacement over all eligible trading days.
 
@@ -859,7 +860,7 @@ def sample_uniform_calendar_negative_dates(
         and `h = 1..4` (`1_7d..31_60d`) gate losses receive exact bounded Horvitz-Thompson IPW (`w = q_-` on
         `Y_0 = 1` rows, `w = 1.0` on uniformly sampled `Y_0 = 0` rows).
     """
-    validate_development_events(purchases, test_start)
+    validate_development_events(purchases, test_start, allow_deployment_cutoff=allow_deployment_cutoff)
     if float(neg_to_pos_ratio) < 0.0:
         raise ValueError(f"neg_to_pos_ratio must be >= 0, got {neg_to_pos_ratio}")
 

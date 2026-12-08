@@ -331,10 +331,10 @@ def _item_timing(state, query_day, prior):
     return (math.tanh(qty_z / 2), math.exp(-0.5 * min(z*z, 60))), median, z, ratio
 
 
-def validate_development_events(purchases, test_start):
+def validate_development_events(purchases, test_start, *, allow_deployment_cutoff: bool = False):
     boundary = pd.Timestamp(test_start).normalize()
     dates = pd.to_datetime(purchases["purchase_date"], format="mixed")
-    if boundary > TEST_START_V2 or dates.isna().any() or dates.ge(boundary).any():
+    if ((not allow_deployment_cutoff) and boundary > TEST_START_V2) or dates.isna().any() or dates.ge(boundary).any():
         raise ValueError(f"Expected development purchases strictly < {boundary.date()}")
 
 
@@ -345,6 +345,7 @@ def compute_train_only_replenishment_priors(
     *,
     train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
     min_observations: int = 3,
+    allow_deployment_cutoff: bool = False,
 ) -> Dict[str, Any]:
     """Compute strictly train-only (`< train_cutoff`) cross-customer median & robust-std gap priors.
 
@@ -353,7 +354,7 @@ def compute_train_only_replenishment_priors(
       `product (>= min_observations) -> category -> global item -> global customer`.
     """
     train_cutoff_ts = pd.Timestamp(train_cutoff).normalize()
-    if train_cutoff_ts > TRAIN_CUTOFF_V2:
+    if (not allow_deployment_cutoff) and train_cutoff_ts > TRAIN_CUTOFF_V2:
         raise ValueError("Train cutoff exceeds TRAIN_CUTOFF_V2")
     df = dev_purchases[["customer_id", "purchase_date", "product_id"]].copy()
     df["purchase_date"] = pd.to_datetime(df["purchase_date"], format="mixed").dt.normalize()
@@ -574,6 +575,7 @@ def compute_replenishment_timing_arrays(
     splits: Mapping[str, Mapping[str, Any]],
     item_out_paths: Mapping[str, Path],
     test_start: pd.Timestamp = TEST_START_V2,
+    allow_deployment_cutoff: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Compute strictly causal (`< as_of_date`) `cust_timing_4` & `item_timing_4` across splits.
 
@@ -593,10 +595,10 @@ def compute_replenishment_timing_arrays(
 
     pid_map = _build_pid_to_bn_and_pack_vol(catalogue, universe)
 
-    validate_development_events(dev_purchases, test_start_ts)
+    validate_development_events(dev_purchases, test_start_ts, allow_deployment_cutoff=allow_deployment_cutoff)
     cutoff = pd.Timestamp(priors["train_cutoff"])
     cutoff_day = (cutoff - PURCHASE_DATE_ORIGIN).days
-    if cutoff > TRAIN_CUTOFF_V2 or cutoff > test_start_ts:
+    if ((not allow_deployment_cutoff) and cutoff > TRAIN_CUTOFF_V2) or cutoff > test_start_ts:
         raise ValueError("Invalid prior cutoff")
     rolling = _ExpandingPriors(
         _category_by_bn(catalogue, {pid: pair[0] for pid, pair in pid_map.items()}),

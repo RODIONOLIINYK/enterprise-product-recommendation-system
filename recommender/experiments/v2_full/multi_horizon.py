@@ -93,6 +93,7 @@ def build_split_multi_horizon_targets(
     prediction_days: torch.Tensor | np.ndarray,
     split_end: pd.Timestamp,
     test_start: pd.Timestamp = TEST_START_V2,
+    allow_deployment_cutoff: bool = False,
 ) -> Dict[str, Any]:
     """Build compact sparse per-item future horizon CSR targets & dense customer any-buy targets.
 
@@ -101,11 +102,11 @@ def build_split_multi_horizon_targets(
     """
     split_end_ts = pd.Timestamp(split_end).normalize()
     test_start_ts = pd.Timestamp(test_start).normalize()
-    if test_start_ts > TEST_START_V2:
+    if (not allow_deployment_cutoff) and test_start_ts > TEST_START_V2:
         raise ValueError(f"test_start ({test_start_ts.date()}) exceeds TEST_START_V2 ({TEST_START_V2.date()}).")
     if split_end_ts > test_start_ts:
         raise ValueError(f"split_end ({split_end_ts.date()}) exceeds test_start ({test_start_ts.date()}).")
-    validate_development_events(dev_purchases, test_start_ts)
+    validate_development_events(dev_purchases, test_start_ts, allow_deployment_cutoff=allow_deployment_cutoff)
     split_end_day = int((split_end_ts - PURCHASE_DATE_ORIGIN).days)
 
     q_days_arr = (

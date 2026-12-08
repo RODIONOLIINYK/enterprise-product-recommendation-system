@@ -633,12 +633,13 @@ def compute_span_replenishment_arrays(
     test_start: pd.Timestamp = TEST_START_V2,
     max_workers: int = 8,
     return_log_std_priors: bool = False,
+    allow_deployment_cutoff: bool = False,
 ) -> Any:
     """Compute strictly causal `< query_day` 5-span customer `(N, 5, 4)` and CSR item `(d, mu, sigma_log, ratio)` caches."""
     test_start_ts = pd.Timestamp(test_start).normalize()
     test_start_day = int((test_start_ts - PURCHASE_DATE_ORIGIN).days)
     cutoff_ts = pd.Timestamp(priors["train_cutoff"]).normalize()
-    if cutoff_ts > pd.Timestamp(TRAIN_CUTOFF_V2).normalize() or cutoff_ts > test_start_ts:
+    if ((not allow_deployment_cutoff) and cutoff_ts > pd.Timestamp(TRAIN_CUTOFF_V2).normalize()) or cutoff_ts > test_start_ts:
         raise ValueError(
             f"priors['train_cutoff']={cutoff_ts.date()} exceeds TRAIN_CUTOFF_V2 ({TRAIN_CUTOFF_V2.date()}) "
             f"or test_start ({test_start_ts.date()})."

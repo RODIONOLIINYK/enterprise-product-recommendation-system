@@ -18,6 +18,7 @@ runs/
 artifacts/
 checkpoints/
 exports/
+release/
 config.local.yaml
 configs/local*.yaml
 .env
