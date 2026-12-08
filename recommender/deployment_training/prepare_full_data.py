@@ -73,7 +73,6 @@ from recommender.experiments.v2_full.span_replenishment import (
     SPAN_REPLENISHMENT_CACHE_VERSION as SPAN_REPLENISHMENT_SCHEMA_VERSION,
     compute_span_replenishment_arrays,
 )
-from recommender.familiarity import ATTRIBUTE_COLUMNS, FamiliarityStore
 from recommender.preparation import export_purchases
 from recommender.scope import actual_purchase_mask
 from recommender.sequences import DAYS_PER_YEAR, PURCHASE_DATE_ORIGIN
@@ -97,7 +96,7 @@ from .config import (
     VOLUME_UNITS_VERSION,
 )
 
-DEPLOYMENT_PREP_SCHEMA_VERSION = "v2_full_deployment_prep_v1"
+DEPLOYMENT_PREP_SCHEMA_VERSION = "v2_full_deployment_prep_v2"
 
 PREPARED_CORE_FILES: Tuple[str, ...] = (
     "shared_meta.pt",
@@ -321,6 +320,10 @@ def ensure_full_company_text_embeddings(
         embs = np.asarray(embs, dtype=np.float32)
         for i, cid in enumerate(miss_cids):
             cached[cid] = embs[i]
+        del encoder
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         print(f"[deploy-prep] Delta-encoded {len(miss_cids):,} companies in {time.perf_counter() - t0:.1f}s.", flush=True)
 
     # Persist unified deployment company text parquet if new rows were added or file does not yet exist
@@ -345,7 +348,6 @@ def _build_split_meta_and_cand38(
     is_negative: bool,
     canon_purchases: pd.DataFrame,
     engine: NativeBaseNameFeatureEngine,
-    familiarity: FamiliarityStore,
     universe: Mapping[str, Any],
     representatives: pd.DataFrame,
     vocabs: Mapping[str, Mapping[str, int]],
@@ -416,9 +418,6 @@ def _build_split_meta_and_cand38(
         "feature_names": CANDIDATE_38_FEATURE_NAMES,
         "tabular_features": torch.from_numpy(cust_11),
         "customer_feature_names": CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
-        "familiarity_bn": torch.cat(
-            [familiarity.batch_features(cids[i : i + 512], dates[i : i + 512]) for i in range(0, n_rows, 512)]
-        ),
         "text_embedding": torch.from_numpy(
             np.stack([company_texts.get(cid, np.zeros(1024, np.float32)) for cid in cids])
         ),
@@ -574,7 +573,6 @@ def prepare_full_deployment_dataset(
         "customer_vocabs": {"sales_branch": {"<NONE>": 0, "<OOV>": 1}},
     }
 
-    observed_catalogue = catalogue.loc[catalogue["product_id"].isin(allowed_full_pids)]
     representatives = catalogue.set_index("product_id").loc[np.asarray(product_ids)[reps]].reset_index()
     representatives = representatives.loc[representatives["product_id"].isin(allowed_full_pids)]
 
@@ -632,10 +630,9 @@ def prepare_full_deployment_dataset(
         cache_path=interim_root / FULL_BN_STATIC_CACHE_NAME,
     )
     bn_static["attr_ids"] = representative_attr_ids(enrichment, product_ids, reps, allowed_full_pids)
-
-    familiarity = FamiliarityStore(
-        full_purchases, observed_catalogue, np.asarray(product_ids)[reps], tuple(ATTRIBUTE_COLUMNS)
-    )
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     with TemporaryDirectory(dir=prepared_root, prefix=".staging_deploy_prep_") as stage_str:
         stage_dir = Path(stage_str)
@@ -663,7 +660,6 @@ def prepare_full_deployment_dataset(
             is_negative=False,
             canon_purchases=canon_full_purchases,
             engine=pos_engine,
-            familiarity=familiarity,
             universe=universe,
             representatives=representatives,
             vocabs=vocabs,
@@ -697,7 +693,6 @@ def prepare_full_deployment_dataset(
             is_negative=True,
             canon_purchases=canon_full_purchases,
             engine=neg_engine,
-            familiarity=familiarity,
             universe=universe,
             representatives=representatives,
             vocabs=vocabs,
@@ -707,7 +702,7 @@ def prepare_full_deployment_dataset(
             cand_mm_stage=neg_cand_stage,
             cand_mm_final=neg_cand_final,
         )
-        del neg_engine, familiarity
+        del neg_engine
         gc.collect()
 
         # 2. Extra 5 candidate features (mgr/region/CF) for pos_full + neg_full

@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import gc
 import json
 from pathlib import Path
 from typing import Dict, Optional, Sequence
+
+import torch
 
 from .config import (
     DEPLOYMENT_CHECKPOINT_ROOT,
@@ -234,7 +237,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             force=args.force_prepare,
             archive_dir=args.cache_sync_dir,
         )
-        ds = load_full_deployment_dataset(args.prepared_root, verify_checksums=True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        # `prepare_full_deployment_dataset` has already verified or freshly sealed all file SHA-256 digests.
+        ds = load_full_deployment_dataset(args.prepared_root, verify_checksums=False)
         ckpt_dir = args.checkpoint_dir or (DEPLOYMENT_CHECKPOINT_ROOT / args.release_id)
         train_deployment_model(
             ds,

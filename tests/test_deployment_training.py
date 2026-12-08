@@ -404,6 +404,9 @@ def test_full_end_to_end_deployment_prepare_train_bundle_verify_activate(tmp_pat
 
     # 2. Load & train compact T2-1 5-span ESMM on CPU (All-Muon, 4 epochs, saving Ep 1/2/4)
     ds = load_full_deployment_dataset(prepared_root, verify_checksums=True)
+    # Deployment Wave2BE2ERanker does not use Stage-1 familiarity_bn; omitting it saves ~6.6 GB disk / ~10 GB RAM
+    assert "familiarity_bn" not in ds.pos_meta
+    assert "familiarity_bn" not in ds.neg_meta
     ckpt_dir = ckpt_root / "v2_full_202612"
     summary = train_deployment_model(
         ds,
@@ -498,3 +501,17 @@ def test_full_end_to_end_deployment_prepare_train_bundle_verify_activate(tmp_pat
     cal_file.write_text(cal_file.read_text() + " ", encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_release_bundle(release_root / "v2_full_202612")
+
+
+def test_colab_deployment_notebook_streams_output_and_installs_zstd() -> None:
+    nb_path = Path("notebooks/colab_v2_full_deployment_training.ipynb")
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = ["".join(c.get("source", [])) for c in nb["cells"]]
+    full_src = "\n".join(cells)
+    assert "DRIVE_LOG_DIR" in full_src
+    assert "DRIVE_CKPT_DIR" in full_src
+    assert 'shutil.which("zstd")' in full_src
+    assert "subprocess.Popen(" in cells[3]
+    assert 'env["PYTHONUNBUFFERED"] = "1"' in cells[3]
+    assert "stderr=subprocess.STDOUT" in cells[3]
+    assert "finally:" in cells[3]
