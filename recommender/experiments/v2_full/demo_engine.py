@@ -24,7 +24,6 @@ import pandas as pd
 import torch
 
 from recommender.artifacts import file_digest
-from recommender.experiments.roadmap_v2.dated_baskets import validate_dated_split
 from recommender.experiments.roadmap_v2.native_base_name import (
     CANDIDATE_38_FEATURE_NAMES,
     CUSTOMER_DYNAMIC_11_FEATURE_NAMES,
@@ -34,7 +33,7 @@ from recommender.experiments.static_enrichment.metadata import (
     load_enriched_catalogue,
     load_enriched_companies,
 )
-from recommender.sequences import PURCHASE_DATE_ORIGIN
+from recommender.sequences import DAYS_PER_YEAR, PURCHASE_DATE_ORIGIN
 
 from .config import (
     PREPARED_ROOT,
@@ -54,7 +53,6 @@ from .extra_features import (
     assemble_cand_42,
     prune_cust_7,
 )
-from .multi_horizon import ITEM_FUTURE_HORIZON_NAMES
 from .replenishment_timing import (
     CAND_43_TIMING_FEATURE_NAMES,
     NUM_CAND_43_TIMING_FEATURES,
@@ -67,7 +65,6 @@ from .replenishment_timing import (
     _item_timing,
     compute_train_only_replenishment_priors,
 )
-from .run_v2_full_neg_dates import _infer_wave2_cfg_from_state
 from .span_replenishment import (
     DEFAULT_CUST_LOG_STD_PRIOR,
     DEFAULT_ITEM_LOG_STD_PRIOR,
@@ -82,6 +79,7 @@ from .span_replenishment import (
 from .wave2b_models import (
     Wave2BE2ERanker,
     _customer_fold_assignment,
+    _infer_wave2_cfg_from_state,
     combine_esmm_logits,
     combine_esmm_unseen_logits,
     strip_wave2b_training_aux,
@@ -93,11 +91,45 @@ C43_IDX: Dict[str, int] = {name: i for i, name in enumerate(CAND_43_TIMING_FEATU
 U11_IDX: Dict[str, int] = {name: i for i, name in enumerate(CUSTOMER_DYNAMIC_11_FEATURE_NAMES)}
 
 SUPPORTED_RANKING_MODES: Tuple[str, ...] = ("blended", "pure_unseen", "main_only", "repeat_only")
+ITEM_FUTURE_HORIZON_NAMES: Tuple[str, ...] = ("1_7d", "8_16d", "17_30d", "31_60d")
 HORIZON_KEYS: Tuple[str, ...] = ("1d",) + ITEM_FUTURE_HORIZON_NAMES
 
 
 def _sigmoid_scalar(logit: float) -> float:
     return float(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(logit))))))
+
+
+def validate_dated_split(
+    data: Mapping[str, Any],
+    split: str,
+    *,
+    train_cutoff: pd.Timestamp = TRAIN_CUTOFF_V2,
+    test_start: pd.Timestamp = TEST_START_V2,
+) -> None:
+    """Verify row dates and the paid-history contract before validation replay."""
+    days = data["prediction_days"]
+    if split not in ("train", "val") or train_cutoff >= test_start:
+        raise ValueError("Invalid development partition or split boundaries.")
+    if days.ndim != 1 or not torch.isfinite(days).all() or (days != days.round()).any():
+        raise ValueError("Prediction days must be finite integer calendar days.")
+    dates = PURCHASE_DATE_ORIGIN + pd.to_timedelta(days.numpy(), unit="D")
+    if (dates >= test_start).any() or ((dates < train_cutoff) != (split == "train")).any():
+        raise ValueError("Basket outside its development partition.")
+    if len(set(zip(data["customer_ids"], days.tolist(), strict=True))) != len(days):
+        raise ValueError("Duplicate customer/date prediction.")
+    valid = data["attention_mask"].bool()
+    event_days = (data["seq_purchase_dates"] * DAYS_PER_YEAR).round()
+    if not torch.isfinite(event_days[valid]).all() or ((event_days >= days[:, None]) & valid).any():
+        raise ValueError("History contains a same-day or future event.")
+    cold = data["first_observed"]
+    if valid[cold].any() or data["familiarity_bn"][cold].any():
+        raise ValueError("First observed basket contains customer history.")
+    target, new = data["target_bn"], data["new_target_bn"]
+    allowed, unseen = data["allowed_bn"], data["unseen_bn"]
+    if (unseen & ~allowed).any() or (new & ~target).any() or not torch.equal(new & allowed, target & unseen):
+        raise ValueError("Target novelty and eligible unseen masks disagree.")
+    if not torch.equal(new[cold], target[cold]) or not torch.equal(unseen[cold], allowed[cold]):
+        raise ValueError("First basket repeat labels disagree with its empty history.")
 
 
 def _binary_roc_auc(scores: np.ndarray, labels: np.ndarray) -> Optional[float]:

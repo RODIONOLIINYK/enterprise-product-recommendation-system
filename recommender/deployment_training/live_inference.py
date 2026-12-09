@@ -38,7 +38,6 @@ import torch
 
 from recommender.artifacts import file_digest
 from recommender.catalogue import RollingCandidatePool
-from recommender.experiments.roadmap_v2.dated_baskets import aligned_commercial_events
 from recommender.experiments.roadmap_v2.native_base_name import (
     NativeBaseNameFeatureEngine,
     observed_pack_ids,
@@ -48,9 +47,11 @@ from recommender.experiments.static_enrichment.metadata import (
     load_enriched_catalogue,
     load_enriched_companies,
 )
+from recommender.scope import actual_purchase_mask
 from recommender.experiments.v2_full.demo_engine import (
     C42_IDX,
     HORIZON_KEYS,
+    ITEM_FUTURE_HORIZON_NAMES,
     SUPPORTED_RANKING_MODES,
     U11_IDX,
     _cumulative_from_disjoint,
@@ -64,7 +65,6 @@ from recommender.experiments.v2_full.extra_features import (
     _RollingWindowCounter,
     assemble_cand_42,
 )
-from recommender.experiments.v2_full.multi_horizon import ITEM_FUTURE_HORIZON_NAMES
 from recommender.experiments.v2_full.replenishment_timing import (
     NUM_CAND_43_TIMING_FEATURES,
     NUM_CUST_11_TIMING_FEATURES,
@@ -86,12 +86,14 @@ from recommender.experiments.v2_full.span_replenishment import (
     compute_span_raw_expected_and_due_z_scalar,
 )
 from recommender.experiments.v2_full.wave2b_models import (
+    Wave2BE2ERanker,
+    _infer_wave2_cfg_from_state,
     combine_esmm_logits,
     combine_esmm_unseen_logits,
+    strip_wave2b_training_aux,
 )
 from recommender.sequences import PURCHASE_DATE_ORIGIN
 from recommender.text import get_company_text, load_cached_embeddings, load_text_encoder
-from recommender.train_retriever import build_customer_metadata, get_device
 
 from .config import (
     DEPLOYMENT_INTERIM_ROOT,
@@ -103,14 +105,114 @@ from .config import (
     RAW_ITEMS_PATH,
     RELEASE_ROOT,
 )
-from .release_bundle import (
-    ACTIVE_POINTER_FILENAME,
-    RELEASE_BUNDLE_SCHEMA_VERSION,
-    _load_ranker_for_checkpoint,
-)
+
+ACTIVE_POINTER_FILENAME = "ACTIVE_RELEASE.json"
+RELEASE_BUNDLE_SCHEMA_VERSION = "v2_full_release_bundle_v1"
 
 _FAR_FUTURE_CUTOFF = pd.Timestamp("2100-01-01")
 _LN2_OVER_CF_HL = math.log(2.0) / float(CF_RECENCY_HALF_LIFE_DAYS)
+
+
+def aligned_commercial_events(
+    events: pd.DataFrame, purchases: pd.DataFrame, *, test_start: pd.Timestamp = _FAR_FUTURE_CUTOFF
+) -> pd.DataFrame:
+    """Require the commercial lines to reconstruct exactly the cleaned paid-sale timeline."""
+    paid = events.loc[actual_purchase_mask(events)].copy()
+    keys = ["customer_id", "purchase_date", "product_id"]
+    paid["customer_id"] = paid["customer_id"].astype(str).str.strip()
+    paid["product_id"] = paid["product_id"].astype(str).str.strip()
+    paid["purchase_date"] = pd.to_datetime(paid["purchase_date"], format="mixed").dt.normalize().astype("datetime64[ns]")
+    purch = purchases[keys + ["quantity"]].copy()
+    purch["customer_id"] = purch["customer_id"].astype(str).str.strip()
+    purch["product_id"] = purch["product_id"].astype(str).str.strip()
+    purch["purchase_date"] = pd.to_datetime(purch["purchase_date"], format="mixed").dt.normalize().astype("datetime64[ns]")
+    totals = paid.groupby(keys).quantity.sum().sort_index()
+    expected = purch.set_index(keys).quantity.sort_index()
+    if not totals.index.equals(expected.index) or not np.allclose(totals, expected, rtol=1e-7, atol=1e-7):
+        raise ValueError("Commercial and cleaned purchase snapshots disagree.")
+    settlements = pd.to_datetime(paid["full_payment_date"], errors="coerce")
+    incomplete = settlements.isna() | settlements.ge(test_start)
+    incomplete_basket = incomplete.groupby([paid.customer_id, paid.purchase_date]).transform("any")
+    paid["full_payment_date"] = settlements.mask(incomplete_basket)
+    return paid
+
+
+def get_device(requested_device: Optional[str] = None) -> torch.device:
+    """Select compute device with automatic MPS/CUDA/CPU detection."""
+    if requested_device is not None:
+        return torch.device(requested_device)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def build_customer_metadata(
+    companies_df: pd.DataFrame, vocabs: Mapping[str, Mapping[str, int]]
+) -> Dict[str, Dict[str, int]]:
+    """Look up company attributes using the fitted deployment vocabularies."""
+    return {
+        str(row.customer_id): {
+            "city_id": vocabs["city_vocab"].get(str(row.city).strip(), 0),
+            "region_id": vocabs["region_vocab"].get(str(row.region_code).strip(), 0),
+            "industry_id": vocabs["industry_vocab"].get(str(row.industry_branch).strip(), 0),
+        }
+        for row in companies_df.itertuples(index=False)
+    }
+
+
+def _load_ranker_for_checkpoint(
+    ckpt_payload: Mapping[str, Any],
+    universe_and_vocabs: Mapping[str, Any],
+    dev: torch.device,
+) -> Tuple[Wave2BE2ERanker, Dict[str, Any]]:
+    """Instantiate & strictly load a sealed `Wave2BE2ERanker` checkpoint for live inference."""
+    raw_state = ckpt_payload["model_state_dict"]
+    eff_cfg = _infer_wave2_cfg_from_state(raw_state, dict(ckpt_payload["model_cfg"]))
+    vocabs = universe_and_vocabs["vocabs"]
+    enrichment = universe_and_vocabs["enrichment"]
+    attr_vocab_sizes = {k: len(v) for k, v in enrichment["product_vocabs"].items()}
+    n_demand = int(
+        raw_state["product_tower.demand_proj.0.weight"].shape[1]
+        if "product_tower.demand_proj.0.weight" in raw_state
+        else 65
+    )
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes=attr_vocab_sizes,
+        num_cities=len(vocabs["city_vocab"]) + 1,
+        num_regions=len(vocabs["region_vocab"]) + 1,
+        num_industries=len(vocabs["industry_vocab"]) + 1,
+        num_demand_features=n_demand,
+        num_candidate_features=int(eff_cfg.get("num_candidate_features", NUM_CAND_43_TIMING_FEATURES)),
+        num_customer_features=int(eff_cfg.get("num_customer_features", NUM_CUST_11_TIMING_FEATURES)),
+        num_pairwise_bias_features=int(eff_cfg.get("num_pairwise_bias_features", NUM_CAND_43_TIMING_FEATURES)),
+        pure_v_query=bool(eff_cfg.get("pure_v_query", True)),
+        option_a_unseen_head=bool(eff_cfg.get("option_a_unseen_head", True)),
+        unseen_dropout_cold_prob=0.0,
+        unseen_attn_aux_enabled=False,
+        d_model=int(eff_cfg.get("d_model", 128)),
+        num_heads=int(eff_cfg.get("num_heads", 8)),
+        memory_ffn_dim=int(eff_cfg.get("memory_ffn_dim", 384)),
+        memory_layers=int(eff_cfg.get("memory_layers", 2)),
+        max_seq_len=int(eff_cfg.get("seq_len", 32)),
+        mlp_widths=tuple(int(w) for w in eff_cfg.get("mlp_widths", (384, 192, 96))),
+        attr_emb_dim=int(eff_cfg.get("attr_emb_dim", 16)),
+        dropout=float(eff_cfg.get("dropout", 0.12)),
+        aux_60d_enabled=False,
+        num_item_future_horizons=int(eff_cfg.get("num_item_future_horizons", 4)),
+        num_cust_cycle_horizons=0,
+        cust_mlp_feature_indices=tuple(int(i) for i in eff_cfg.get("cust_mlp_feature_indices", ())),
+        esmm_order_gate=bool(eff_cfg.get("esmm_order_gate", True)),
+        span_replenishment_enabled=bool(eff_cfg.get("span_replenishment_enabled", True)),
+        top32_prm_reranker=bool(eff_cfg.get("top32_prm_reranker", False)),
+        self_attn_hist_bias=bool(eff_cfg.get("self_attn_hist_bias", False)),
+        prm_decoupled=bool(eff_cfg.get("prm_decoupled", False)),
+        prm_tower_grad=bool(eff_cfg.get("prm_tower_grad", False)),
+    ).to(dev)
+    model.load_state_dict(strip_wave2b_training_aux(raw_state), strict=True)
+    model.eval()
+    return model, eff_cfg
 
 
 def resolve_active_release_dir(
@@ -1994,14 +2096,16 @@ def create_deployment_server(
     """Create a production HTTP API + interactive dashboard server backed by `DeploymentLiveInferenceEngine`,
     optionally attaching a companion strictly train-split `validation_engine` (`V2FullLiveDemoEngine`)
     for the Historical Validation tab (`Train < 2026-02-01` -> `Val 2026-02-02 .. 2026-06-30`)."""
-    from recommender.experiments.roadmap_v2.demo_dashboard import HTML_PAGE
+    from .dashboard_html import HTML_PAGE
 
     val_n_cases = int(getattr(validation_engine, "n_cases", 0)) if validation_engine is not None else 0
     server_ref: Dict[str, Optional[ThreadingHTTPServer]] = {"server": None}
+    docs_dir = Path("docs")
 
     def _merged_metadata() -> Dict[str, Any]:
         meta = engine.metadata_payload()
         meta["supports_web_shutdown"] = bool(allow_web_shutdown)
+        meta["has_architecture_3d"] = (docs_dir / "architecture_3d.html").is_file()
         ckpts = engine.manifest.get("checkpoints") or {}
         meta["available_selections"] = [
             {"value": k, "epoch": int(v.get("epoch", 0))}
@@ -2050,6 +2154,27 @@ def create_deployment_server(
                 body = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            elif parsed.path in (
+                "/docs/architecture_3d.html",
+                "/docs/architecture_3d.svg",
+                "/docs/TECHNICAL_ARCHITECTURE.md",
+            ):
+                doc_file = docs_dir / Path(parsed.path).name
+                if not doc_file.is_file():
+                    self._send_json({"error": f"Document not found: {parsed.path}"}, status=404)
+                    return
+                ctype = (
+                    "text/html; charset=utf-8"
+                    if doc_file.suffix == ".html"
+                    else ("image/svg+xml" if doc_file.suffix == ".svg" else "text/markdown; charset=utf-8")
+                )
+                body = doc_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()

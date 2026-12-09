@@ -43,7 +43,6 @@ from recommender.experiments.roadmap_v2.native_base_name import (
 from recommender.sequences import PURCHASE_DATE_ORIGIN
 
 from .cache_persistence import SealedCache
-from .prepare_v2_full import load_prepared_metadata
 from .config import (
     COMMERCIAL_DEV_PARQUET_PATH,
     PREPARED_ROOT,
@@ -532,6 +531,8 @@ def build_or_load_extra_cand_5(
     archive_dir: Optional[Path] = None,
 ) -> Tuple[Path, Path, Dict[str, Any]]:
     """Build or validate sealed `train_extra_cand_5.npy` & `val_extra_cand_5.npy` memmaps."""
+    from .prepare_v2_full import load_prepared_metadata
+
     prepared_root = Path(prepared_root)
     shared_meta, tr_meta, va_meta = load_prepared_metadata(
         prepared_root, train_cutoff=train_cutoff, test_start=test_start

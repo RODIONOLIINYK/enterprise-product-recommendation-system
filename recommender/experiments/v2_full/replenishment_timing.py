@@ -69,7 +69,6 @@ from .extra_features import (
     NUM_CUST_7_FEATURES,
     prune_cust_7,
 )
-from .prepare_v2_full import load_prepared_metadata
 from .provenance import input_digest
 
 REPLENISHMENT_TIMING_CACHE_VERSION: int = 3
@@ -817,6 +816,8 @@ def build_or_load_positive_timing_cache(
     archive_dir: Optional[Path] = None,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Build or reuse sealed positive-split replenishment timing cache (`item_timing_4`, `cust_timing_4`, `priors`)."""
+    from .prepare_v2_full import load_prepared_metadata
+
     prepared_root = Path(prepared_root)
     shared_meta, tr_meta, va_meta = load_prepared_metadata(
         prepared_root, train_cutoff=train_cutoff, test_start=test_start

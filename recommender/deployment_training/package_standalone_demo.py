@@ -20,10 +20,11 @@ Included inside `b2b-recommender-demo/`:
 
 from __future__ import annotations
 
+import ast
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Set, Tuple
 import zipfile
 
 from .config import (
@@ -183,16 +184,13 @@ def _build_server_cmd(py_exe: Path, args: argparse.Namespace) -> list[str]:
     cmd = [
         str(py_exe),
         "-u",
-        "-m",
-        "recommender.deployment_training",
-        "serve",
+        str(ROOT_DIR / "demo_server.py"),
         "--host",
         str(args.host),
         "--port",
         str(args.port),
         "--device",
         str(args.device),
-        "--no-lazy-text",
         "--allow-web-shutdown",
         "--val-checkpoint-kind",
         str(args.val_checkpoint_kind),
@@ -409,6 +407,75 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
+DEMO_SERVER_PY = r'''#!/usr/bin/env python3
+"""Minimal demo-only HTTP server entrypoint (loads Production + Train-Split Validation models, zero training scripts)."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from recommender.deployment_training.live_inference import (  # noqa: E402
+    DeploymentLiveInferenceEngine,
+    create_deployment_server,
+    load_default_train_split_validation_engine,
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Standalone B2B Recommender Demo HTTP Server.")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8780)
+    parser.add_argument("--device", type=str, default="cpu", choices=("cpu", "mps", "cuda"))
+    parser.add_argument("--selection", type=str, default=None, choices=("ndcg", "discovery", "calibrated"))
+    parser.add_argument("--val-checkpoint-kind", type=str, default="ndcg", choices=("ndcg", "discovery"))
+    parser.add_argument("--no-validation-tab", action="store_true")
+    parser.add_argument("--allow-web-shutdown", action="store_true")
+    args = parser.parse_args()
+
+    engine = DeploymentLiveInferenceEngine(
+        selection=args.selection,
+        device=args.device,
+        verify_checksums=True,
+        lazy_text_encoder=False,
+    )
+    val_engine = None
+    if not args.no_validation_tab:
+        val_engine = load_default_train_split_validation_engine(
+            device=args.device,
+            checkpoint_kind=args.val_checkpoint_kind,
+        )
+    server = create_deployment_server(
+        engine,
+        validation_engine=val_engine,
+        host=args.host,
+        port=args.port,
+        allow_web_shutdown=bool(args.allow_web_shutdown),
+    )
+    val_note = f", val_cases={val_engine.n_cases:,}" if val_engine is not None else ", val_tab=off"
+    print(
+        f"[demo-server] Running at http://{args.host}:{args.port} "
+        f"(release={engine.release_id}, selection={engine.active_selection}{val_note}, Ctrl+C to stop)",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[demo-server] Stopped.", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
 START_SH = """#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -457,7 +524,7 @@ pause
 
 README_MD = """# B2B Product Demand & Replenishment Engine — Standalone Demo
 
-Self-contained interactive web application bundling **both** trained T2-1 5-Span ESMM model versions:
+Self-contained interactive web demo & documentation package bundling **only** the minimal demo runtime, **both** trained T2-1 5-Span ESMM model versions, and complete technical documentation (no training/research project bloat):
 
 1. **Production Model (`release/v2_full_202612/`)** — trained on **100% of paid sales** (`2023-01-03 .. 2026-11-20`, `cutoff < 2026-11-21`, `1,231` formulations, `1,781` SKUs, `43,830` searchable companies). Includes all three sealed checkpoints (`ndcg` ep 4, `discovery` ep 2, `calibrated` ep 1) switchable live from the top bar.
    - **Tab 1 — Live Inference:** Pick any of the 43,830 companies and any as-of date to score all 1,231 formulations across 5 horizons (`1d`, `1-7d`, `8-16d`, `17-30d`, `31-60d`) with pack-SKU resolution.
@@ -466,6 +533,11 @@ Self-contained interactive web application bundling **both** trained T2-1 5-Span
    - **Tab 3 — Historical Validation (Train -> Val Split):**
      - **Basket Ranking Validation (`16,623` Val Baskets):** Full Val benchmark summary (`Recall@10 82.09%`, `NDCG@10 0.6561`, `Pure Unseen@10 47.9%`, `Order Gate ROC-AUC 0.8803`) + live case-by-case ground-truth basket inspector.
      - **`p_purchase` Buy-Now Backtest (Val Dates):** Pick any validation date (`2026-02-02 .. 2026-06-30`), score all active buyers with the Train-Split model, verify against actual `BOUGHT 1D` / `BOUGHT 1-7D` outcomes with live ROC-AUC & Top-K hit counts, and jump directly into any buyer's actual validation basket.
+3. **Included Documentation & Interactive 3D Architecture (`docs/`):**
+   - **`docs/architecture_3d.html`** — Interactive 3D architecture viewer (also accessible via the **3D Architecture** button in the web demo top bar, or open directly in any browser offline!).
+   - **`docs/architecture_3d.svg`** — Crisp 3D isometric vector architecture diagram.
+   - **`docs/TECHNICAL_ARCHITECTURE.md`** — Full technical specification (feature schemas, v5 Log-Normal replenishment equations, exact 1.40M param breakdown, ESMM factorization, benchmarks, REST API).
+   - **`docs/PROJECT_OVERVIEW.md`** — High-level executive & engineering summary.
 
 ---
 
@@ -528,14 +600,98 @@ def _add_file_to_zip(
     return int(src_path.stat().st_size)
 
 
+def _collect_demo_runtime_python_files(root: Path) -> Tuple[List[Tuple[Path, str]], List[str]]:
+    """Trace strictly the Python modules required at demo runtime (zero training/CLI/experiment runners).
+
+    Returns `(real_module_pairs, package_init_stub_relpaths)` where every touched `recommender/...` package
+    gets a clean minimal empty `__init__.py` stub so barrel re-exports never pull in unused training code.
+    """
+    all_py: Set[str] = {
+        p.relative_to(root).as_posix()
+        for p in (root / "recommender").rglob("*.py")
+        if "__pycache__" not in p.parts
+    }
+
+    def _resolve_mod(cur_file: str, mod: str, level: int) -> List[str]:
+        cur_parts = cur_file.split("/")[:-1]
+        if level > 0:
+            base = cur_parts[: len(cur_parts) - (level - 1)]
+            parts = base + (mod.split(".") if mod else [])
+        else:
+            parts = mod.split(".")
+        cand = "/".join(parts) + ".py"
+        return [cand] if cand in all_py else []
+
+    def _is_main_guard(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+        )
+
+    seeds = [
+        "recommender/deployment_training/live_inference.py",
+        "recommender/deployment_training/dashboard_html.py",
+        "recommender/experiments/v2_full/demo_engine.py",
+    ]
+    visited: Set[str] = set()
+    queue: List[str] = list(seeds)
+    while queue:
+        f = queue.pop(0)
+        if f in visited or f not in all_py:
+            continue
+        visited.add(f)
+        tree = ast.parse((root / f).read_text(encoding="utf-8"))
+        # For live_inference, demo_engine, and wave2b_models also include local function-level imports
+        walk_full = f in (
+            "recommender/deployment_training/live_inference.py",
+            "recommender/experiments/v2_full/demo_engine.py",
+            "recommender/experiments/v2_full/wave2b_models.py",
+        )
+        top_nodes = list(ast.walk(tree)) if walk_full else tree.body
+        for node in top_nodes:
+            if not walk_full and _is_main_guard(node):
+                continue
+            sub_nodes = (
+                [node]
+                if walk_full
+                else (list(ast.walk(node)) if isinstance(node, (ast.If, ast.Try, ast.Import, ast.ImportFrom)) else [])
+            )
+            for sn in sub_nodes:
+                targets: List[str] = []
+                if isinstance(sn, ast.Import):
+                    for alias in sn.names:
+                        targets.extend(_resolve_mod(f, alias.name, 0))
+                elif isinstance(sn, ast.ImportFrom):
+                    mod = sn.module or ""
+                    targets.extend(_resolve_mod(f, mod, sn.level))
+                    for alias in sn.names:
+                        sub = f"{mod}.{alias.name}" if mod else alias.name
+                        targets.extend(_resolve_mod(f, sub, sn.level))
+                for t in targets:
+                    if t not in visited and not t.endswith("/__init__.py"):
+                        queue.append(t)
+
+    # Collect minimal empty __init__.py stubs for every parent package of visited modules
+    init_stubs: Set[str] = set()
+    for rel in visited:
+        parts = rel.split("/")
+        for i in range(1, len(parts)):
+            init_stubs.add("/".join(parts[:i]) + "/__init__.py")
+
+    pairs = [(root / rel, rel) for rel in sorted(visited)]
+    return pairs, sorted(init_stubs)
+
+
 def collect_standalone_demo_files(
     *,
     repo_root: Path = Path("."),
     release_root: Path = RELEASE_ROOT,
     val_ckpt_dir: Path = DEFAULT_VAL_CKPT_DIR,
     include_validation_model: bool = True,
-) -> List[Tuple[Path, str]]:
-    """Collect exact `(source_path, relative_bundle_path)` pairs required for a zero-dependency standalone demo."""
+) -> Tuple[List[Tuple[Path, str]], List[str]]:
+    """Collect strictly the demo-runtime `(source_path, relative_bundle_path)` pairs, documentation, and package stubs."""
     root = Path(repo_root)
     files: List[Tuple[Path, str]] = []
 
@@ -586,7 +742,6 @@ def collect_standalone_demo_files(
             if fp.is_file():
                 files.append((fp, f"data/v2_full/interim/prepared_v2_full/{fname}"))
 
-        # Exact verified val_extra_cand_5.npy + manifest
         extra_manifests = sorted(
             (PREPARED_ROOT / "extra_cand_5").glob("*/extra_cand_5_manifest.json"),
             key=lambda p: p.stat().st_mtime,
@@ -602,23 +757,25 @@ def collect_standalone_demo_files(
         files.append((em_path, f"{em_rel_dir}/extra_cand_5_manifest.json"))
         files.append((va_extra_path, f"{em_rel_dir}/val_extra_cand_5.npy"))
 
-    # 4. Config & Architecture Docs (`configs/product_scope.toml`, `docs/architecture_3d.html`, etc.)
-    for subdir in ("configs", "docs"):
-        sdir = root / subdir
-        if sdir.is_dir():
-            for p in sorted(sdir.iterdir()):
-                if p.is_file() and not p.name.startswith("."):
-                    files.append((p, f"{subdir}/{p.name}"))
+    # 4. Minimal Runtime Config & ALL Presentation Documentation
+    scope_toml = root / "configs" / "product_scope.toml"
+    if scope_toml.is_file():
+        files.append((scope_toml, "configs/product_scope.toml"))
 
-    # 5. Clean `recommender/` Python source code (zero __pycache__ / .pyc)
-    rec_dir = root / "recommender"
-    for p in sorted(rec_dir.rglob("*.py")):
-        if "__pycache__" in p.parts:
-            continue
-        rel = p.relative_to(root).as_posix()
-        files.append((p, rel))
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        for p in sorted(docs_dir.iterdir()):
+            if p.is_file() and not p.name.startswith("."):
+                files.append((p, f"docs/{p.name}"))
+    repo_readme = root / "README.md"
+    if repo_readme.is_file():
+        files.append((repo_readme, "docs/PROJECT_OVERVIEW.md"))
 
-    return files
+    # 5. Strictly runtime-only `recommender/` Python modules (zero training/CLI/experiment runners)
+    py_pairs, init_stubs = _collect_demo_runtime_python_files(root)
+    files.extend(py_pairs)
+
+    return files, init_stubs
 
 
 def build_standalone_demo_zip(
@@ -631,14 +788,14 @@ def build_standalone_demo_zip(
     include_validation_model: bool = True,
     compresslevel: int = 6,
 ) -> Dict[str, Any]:
-    """Build the self-contained standalone ZIP archive containing both models, runtime data, code, and launchers."""
+    """Build the self-contained standalone demo ZIP containing strictly demo runtime, both models, launchers, and all docs."""
     out_path = Path(output_zip)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(".zip.tmp")
     if tmp_path.exists():
         tmp_path.unlink()
 
-    file_pairs = collect_standalone_demo_files(
+    file_pairs, init_stubs = collect_standalone_demo_files(
         repo_root=repo_root,
         release_root=release_root,
         val_ckpt_dir=val_ckpt_dir,
@@ -656,8 +813,9 @@ def build_standalone_demo_zip(
         compresslevel=int(compresslevel),
         allowZip64=True,
     ) as zf:
-        # Launcher scripts & docs
+        # Launcher scripts, minimal server & docs
         _add_bytes_to_zip(zf, f"{prefix}/demo_app.py", DEMO_APP_PY.encode("utf-8"), executable=True)
+        _add_bytes_to_zip(zf, f"{prefix}/demo_server.py", DEMO_SERVER_PY.encode("utf-8"), executable=True)
         _add_bytes_to_zip(zf, f"{prefix}/start_demo.sh", START_SH.encode("utf-8"), executable=True)
         _add_bytes_to_zip(zf, f"{prefix}/stop_demo.sh", STOP_SH.encode("utf-8"), executable=True)
         _add_bytes_to_zip(zf, f"{prefix}/start_demo.command", START_COMMAND.encode("utf-8"), executable=True)
@@ -667,8 +825,12 @@ def build_standalone_demo_zip(
         _add_bytes_to_zip(zf, f"{prefix}/requirements.txt", RUNTIME_REQUIREMENTS_TXT.encode("utf-8"), executable=False)
         _add_bytes_to_zip(zf, f"{prefix}/README.md", README_MD.encode("utf-8"), executable=False)
 
+        # Minimal empty __init__.py stubs (avoids pulling in training/experiment barrel re-exports)
+        stub_bytes = b'"""Minimal standalone demo package marker."""\n'
+        for init_rel in init_stubs:
+            _add_bytes_to_zip(zf, f"{prefix}/{init_rel}", stub_bytes, executable=False)
+
         for idx, (src, rel_dst) in enumerate(file_pairs, 1):
-            # Already-compressed .parquet/.pt/.zip files still benefit slightly or moderately; keep DEFLATE
             raw_b = _add_file_to_zip(zf, src, f"{prefix}/{rel_dst}")
             total_raw_bytes += raw_b
             manifest_entries.append({"path": rel_dst, "bytes": raw_b})
@@ -678,14 +840,17 @@ def build_standalone_demo_zip(
                     flush=True,
                 )
 
+        total_files = len(manifest_entries) + len(init_stubs) + 11
         bundle_manifest = {
             "bundle_name": prefix,
             "created_utc": datetime.now(timezone.utc).isoformat(),
+            "demo_only_runtime": True,
             "models_included": {
                 "production_full_data": True,
                 "train_split_validation": bool(include_validation_model),
             },
-            "file_count": len(manifest_entries) + 10,
+            "runtime_python_modules": sum(1 for _, dst in file_pairs if dst.startswith("recommender/")),
+            "file_count": total_files,
             "uncompressed_data_and_code_bytes": total_raw_bytes,
             "files": manifest_entries,
         }
@@ -700,11 +865,13 @@ def build_standalone_demo_zip(
     summary = {
         "output_zip": str(out_path),
         "root_dir_name": prefix,
+        "demo_only_runtime": True,
         "models_included": {
             "production_full_data": True,
             "train_split_validation": bool(include_validation_model),
         },
-        "file_count": len(file_pairs) + 10,
+        "runtime_python_modules": sum(1 for _, dst in file_pairs if dst.startswith("recommender/")),
+        "file_count": total_files,
         "uncompressed_mb": round(total_raw_bytes / (1024.0 * 1024.0), 1),
         "compressed_zip_mb": round(zip_bytes / (1024.0 * 1024.0), 1),
         "compression_ratio": round(total_raw_bytes / max(1, zip_bytes), 2),

@@ -3219,3 +3219,140 @@ def fit_oof_affine_unseen_blend(
         },
     }
     return torch.from_numpy(oof_blended), meta
+
+
+def _infer_wave2_cfg_from_state(
+    state: Mapping[str, torch.Tensor],
+    base_cfg: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Auto-detect legacy 42D/7D, 43D/8D, or 43D/11D feature dims, heads, memory depth, seq_len, & unseen head."""
+    from .replenishment_timing import (
+        CUST_11_REPLENISHMENT_MLP_INDICES,
+        CUST_14_REPLENISHMENT_MLP_INDICES,
+        NUM_CAND_43_TIMING_FEATURES,
+        NUM_CAND_44_FEATURES,
+        NUM_CUST_11_TIMING_FEATURES,
+        NUM_CUST_14_TIMING_FEATURES,
+    )
+    num_cand_43_features = NUM_CAND_42_FEATURES + 1
+
+    eff_cfg = dict(base_cfg)
+    if any(k.startswith("esmm_order_head.") for k in state) and not any(k.startswith("esmm_order_gate_head.") for k in state):
+        raise ValueError(
+            "Legacy pre-split `esmm_order_head.*` checkpoint is incompatible with split-gate "
+            "`Wave2BE2ERanker` (`esmm_order_gate_head` + `esmm_unseen_gate_head`)."
+        )
+    if ("_span_one_hot_5d" in state) and ("main_span_out.weight" not in state):
+        raise ValueError(
+            "Legacy 5D-one-hot span checkpoint (without `main_span_out.weight`) is incompatible with "
+            "pure `PerSpanFiLM` + `PerSpanLinearOut` `Wave2BE2ERanker`."
+        )
+    eff_cfg["esmm_order_gate"] = any(k.startswith("esmm_order_gate_head.") for k in state)
+    eff_cfg["span_replenishment_enabled"] = "main_span_out.weight" in state
+    eff_cfg["top32_prm_reranker"] = any(
+        k.startswith("main_prm_reranker.") or k.startswith("unseen_prm_reranker.") for k in state
+    )
+    eff_cfg["self_attn_hist_bias"] = "self_attn_pair_weights" in state
+    eff_cfg["prm_decoupled"] = bool(eff_cfg["top32_prm_reranker"]) and (
+        any(k.endswith(".cop_edge_weights") for k in state)
+        or (
+            "main_prm_reranker.clone_beta_cos" in state
+            and int(state["main_prm_reranker.clone_beta_cos"].ndim) == 2
+        )
+    )
+    eff_cfg["prm_tower_grad"] = bool(eff_cfg["prm_decoupled"]) and (
+        "main_prm_reranker.clone_edge_weights" not in state
+    )
+    if "statistics_attention_weights" in state:
+        w_shape = state["statistics_attention_weights"].shape
+        inferred_heads = int(w_shape[0])
+        inferred_cand = int(w_shape[1]) - 1
+        hist_stats_dim = len(SEQ_5_ACTIVE_INDICES) + (
+            NUM_HIST_SPAN_STATUS_FEATURES if eff_cfg["span_replenishment_enabled"] else 0
+        )
+        inferred_token0_cust = int(w_shape[2]) - hist_stats_dim
+        if eff_cfg["esmm_order_gate"] and eff_cfg["span_replenishment_enabled"]:
+            if inferred_token0_cust == 9 and inferred_cand == NUM_CAND_44_FEATURES:
+                inferred_cust = NUM_CUST_14_TIMING_FEATURES
+            elif inferred_token0_cust == 8 and inferred_cand == NUM_CAND_43_TIMING_FEATURES:
+                inferred_cust = NUM_CUST_11_TIMING_FEATURES
+            else:
+                inferred_cust = inferred_token0_cust
+        else:
+            inferred_cust = inferred_token0_cust
+        eff_cfg["num_heads"] = inferred_heads
+        eff_cfg["num_candidate_features"] = inferred_cand
+        eff_cfg["num_pairwise_bias_features"] = inferred_cand
+        eff_cfg["num_customer_features"] = inferred_cust
+        eff_cfg["include_due_delta_features"] = inferred_cand in (num_cand_43_features, NUM_CAND_44_FEATURES)
+        eff_cfg["use_replenishment_timing_43"] = (
+            inferred_cand in (NUM_CAND_43_TIMING_FEATURES, NUM_CAND_44_FEATURES)
+            and inferred_cust in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES)
+        )
+        eff_cfg["use_repeat_rich_44"] = (
+            inferred_cand == NUM_CAND_44_FEATURES and inferred_cust == NUM_CUST_14_TIMING_FEATURES
+        )
+    if "type_embedding.weight" in state:
+        eff_cfg["d_model"] = int(state["type_embedding.weight"].shape[1])
+    if "pos_embedding" in state:
+        eff_cfg["seq_len"] = int(state["pos_embedding"].shape[1])
+    mem_layer_ids = {
+        int(k.split(".")[2])
+        for k in state
+        if k.startswith("memory_encoder.layers.") and len(k.split(".")) > 2 and k.split(".")[2].isdigit()
+    }
+    if mem_layer_ids:
+        eff_cfg["memory_layers"] = max(mem_layer_ids) + 1
+    if "memory_encoder.layers.0.linear1.weight" in state:
+        eff_cfg["memory_ffn_dim"] = int(state["memory_encoder.layers.0.linear1.weight"].shape[0])
+    eff_cfg["option_a_unseen_head"] = any(
+        k.startswith("option_a_head.") or k.startswith("unseen_head.") for k in state
+    )
+    if "item_horizon_head.weight" in state:
+        eff_cfg["num_item_future_horizons"] = int(state["item_horizon_head.weight"].shape[0])
+    elif eff_cfg["span_replenishment_enabled"]:
+        eff_cfg["num_item_future_horizons"] = int(state["main_span_out.weight"].shape[0]) - 1
+    else:
+        eff_cfg["num_item_future_horizons"] = 0
+    eff_cfg["num_cust_cycle_horizons"] = 0
+    mlp_layer_ids = sorted(
+        int(k.split(".")[1])
+        for k in state
+        if k.startswith("mlp_blocks.") and k.endswith(".0.weight") and len(k.split(".")) == 4 and k.split(".")[1].isdigit()
+    )
+    if mlp_layer_ids:
+        eff_cfg["mlp_widths"] = tuple(int(state[f"mlp_blocks.{i}.0.weight"].shape[0]) for i in mlp_layer_ids)
+    if "mlp_blocks.0.0.weight" in state:
+        mlp_in = int(state["mlp_blocks.0.0.weight"].shape[1])
+        d_m = int(eff_cfg.get("d_model", 128))
+        n_c = int(eff_cfg.get("num_candidate_features", NUM_CAND_42_FEATURES))
+        has_legacy_one_hot = eff_cfg["span_replenishment_enabled"] and ("main_span_out.weight" not in state)
+        span_extra = (
+            (
+                NUM_MAIN_STATIC_REL_FEATURES
+                + 1
+                + NUM_MAIN_SPAN_REL_FEATURES
+                + (0 if eff_cfg["esmm_order_gate"] else NUM_CUST_SPAN_FEATURES)
+                + (int(state["_span_one_hot_5d"].numel()) if has_legacy_one_hot else 0)
+            )
+            if eff_cfg["span_replenishment_enabled"]
+            else 0
+        )
+        extra_mlp = mlp_in - (3 * d_m + n_c + span_extra)
+        if extra_mlp <= 0:
+            eff_cfg["cust_mlp_feature_indices"] = ()
+        else:
+            existing = tuple(int(i) for i in eff_cfg.get("cust_mlp_feature_indices", ()))
+            if len(existing) != extra_mlp:
+                if extra_mlp == len(CUST_14_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_14_TIMING_FEATURES:
+                    eff_cfg["cust_mlp_feature_indices"] = CUST_14_REPLENISHMENT_MLP_INDICES
+                elif extra_mlp == len(CUST_11_REPLENISHMENT_MLP_INDICES) and int(eff_cfg.get("num_customer_features", 0)) == NUM_CUST_11_TIMING_FEATURES:
+                    eff_cfg["cust_mlp_feature_indices"] = CUST_11_REPLENISHMENT_MLP_INDICES
+                elif extra_mlp == 3 and int(eff_cfg.get("num_customer_features", 0)) in (NUM_CUST_11_TIMING_FEATURES, NUM_CUST_14_TIMING_FEATURES):
+                    eff_cfg["cust_mlp_feature_indices"] = (0, 1, 2)
+                else:
+                    raise ValueError(
+                        f"Cannot infer cust_mlp_feature_indices: mlp_in={mlp_in}, 3*d_model+n_cand={3 * d_m + n_c}, "
+                        f"extra_mlp={extra_mlp}, num_customer_features={eff_cfg.get('num_customer_features')}."
+                    )
+    return eff_cfg
