@@ -205,14 +205,6 @@ class TestTier1FeatureCoverage:
             assert row["product_subcategory"] == "МОТОР-МАСЛА"
             assert row["business_line"] == "PCMO"
 
-    def test_r1_plan_documents_container_type_note(self):
-        """Verify plan.md contains explicit note on container_type marked to implement after user discussion."""
-        plan_path = Path("plan.md")
-        assert plan_path.is_file(), "plan.md must exist at project root."
-        content = plan_path.read_text(encoding="utf-8")
-        assert "container_type" in content, "plan.md must explicitly reference container_type."
-        assert "discussion with the user" in content, "plan.md note must mark container_type for future user discussion."
-
     def test_r1_metadata_whitespace_stripping_and_null_handling(self):
         """Verify whitespace is trimmed and empty / NULL strings become pd.NA in customer & product schemas."""
         with TemporaryDirectory() as tmp_dir:

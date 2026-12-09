@@ -24,6 +24,17 @@ from .config import (
     extract_calibrators_from_validation_summary,
     get_deployment_recipe,
 )
+from .live_inference import (
+    DeploymentLiveInferenceEngine,
+    create_deployment_server,
+    load_default_train_split_validation_engine,
+    resolve_active_release_dir,
+)
+from .package_standalone_demo import (
+    DEFAULT_ROOT_DIR_NAME,
+    DEFAULT_STANDALONE_ZIP_PATH,
+    build_standalone_demo_zip,
+)
 from .prepare_full_data import (
     FullDeploymentDataset,
     load_full_deployment_dataset,
@@ -37,21 +48,28 @@ from .release_bundle import (
 from .train_deployment import train_deployment_model
 
 __all__ = [
+    "DEFAULT_ROOT_DIR_NAME",
+    "DEFAULT_STANDALONE_ZIP_PATH",
     "DEFAULT_T2_1_VALIDATION_CALIBRATORS",
     "DEPLOYMENT_CHECKPOINT_ROOT",
     "DEPLOYMENT_DATA_ROOT",
     "DEPLOYMENT_INTERIM_ROOT",
     "DEPLOYMENT_PREPARED_ROOT",
     "DEPLOYMENT_RECIPES",
+    "DeploymentLiveInferenceEngine",
     "FullDeploymentDataset",
     "RELEASE_ROOT",
     "T2_1_DEPLOYMENT_RECIPE",
     "activate_release_pointer",
     "build_release_bundle",
+    "build_standalone_demo_zip",
+    "create_deployment_server",
     "extract_calibrators_from_validation_summary",
     "get_deployment_recipe",
+    "load_default_train_split_validation_engine",
     "load_full_deployment_dataset",
     "prepare_full_deployment_dataset",
+    "resolve_active_release_dir",
     "train_deployment_model",
     "verify_release_bundle",
 ]

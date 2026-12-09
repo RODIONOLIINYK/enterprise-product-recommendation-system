@@ -12,6 +12,8 @@ Usage:
     python -m recommender.deployment_training train --allow-full-data-deployment --release-id v2_full_202612 ...
     python -m recommender.deployment_training bundle --release-id v2_full_202612 --activate
     python -m recommender.deployment_training verify --bundle-dir release/v2_full_202612
+    python -m recommender.deployment_training infer --customer-id <CID> [--as-of YYYY-MM-DD] [--selection ndcg]
+    python -m recommender.deployment_training serve [--release-root release] [--selection ndcg] [--port 8780]
 """
 
 from __future__ import annotations
@@ -35,6 +37,17 @@ from .config import (
     RAW_WORKBOOK_PATH,
     RELEASE_ROOT,
     SEED,
+)
+from .live_inference import (
+    DeploymentLiveInferenceEngine,
+    create_deployment_server,
+    load_default_train_split_validation_engine,
+)
+from .package_standalone_demo import (
+    DEFAULT_ROOT_DIR_NAME,
+    DEFAULT_STANDALONE_ZIP_PATH,
+    DEFAULT_VAL_CKPT_DIR,
+    build_standalone_demo_zip,
 )
 from .prepare_full_data import load_full_deployment_dataset, prepare_full_deployment_dataset
 from .release_bundle import activate_release_pointer, build_release_bundle, verify_release_bundle
@@ -110,6 +123,20 @@ def _add_bundle_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--activate", action="store_true", help="Atomically swap release/ACTIVE_RELEASE.json after smoke test.")
 
 
+def _add_live_inference_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--release-root", type=Path, default=RELEASE_ROOT, help="Directory holding ACTIVE_RELEASE.json and release bundles.")
+    p.add_argument("--bundle-dir", type=Path, default=None, help="Explicit release/<release_id> directory (overrides ACTIVE_RELEASE.json).")
+    p.add_argument("--selection", type=str, default=None, choices=("ndcg", "discovery", "calibrated"), help="Checkpoint selection role (default: primary_selection from ACTIVE_RELEASE.json).")
+    p.add_argument("--items-path", type=Path, default=RAW_ITEMS_PATH)
+    p.add_argument("--customers-path", type=Path, default=RAW_CUSTOMERS_PATH)
+    p.add_argument("--cleaned-csv-path", type=Path, default=None, help="Full cleaned purchases CSV (default: data/v2_full/deployment/interim/cleaned_full_purchases.csv).")
+    p.add_argument("--commercial-parquet-path", type=Path, default=None, help="Full commercial events parquet (default: data/v2_full/deployment/interim/commercial_full_events.parquet).")
+    p.add_argument("--company-text-parquet-path", type=Path, default=None, help="Optional cached BGE-M3 company text parquet.")
+    p.add_argument("--device", type=str, default=None)
+    p.add_argument("--skip-checksum-verify", action="store_true")
+    p.add_argument("--no-lazy-text", action="store_true", help="Disable lazy on-demand BGE-M3 company text encoding for uncached companies.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m recommender.deployment_training",
@@ -140,6 +167,55 @@ def build_parser() -> argparse.ArgumentParser:
     _add_prepare_args(p_run)
     _add_train_args(p_run)
     _add_bundle_args(p_run)
+
+    p_infer = sub.add_parser("infer", help="Run live causal 5-span ESMM inference from the active deployment release bundle.")
+    _add_live_inference_args(p_infer)
+    p_infer.add_argument("--customer-id", type=str, required=True, help="Customer ID to score.")
+    p_infer.add_argument("--as-of", type=str, default=None, help="As-of date YYYY-MM-DD (default: max_purchase_date + 1d).")
+    p_infer.add_argument("--mode", type=str, default="blended", choices=("blended", "pure_unseen", "repeat_only", "main_only"))
+    p_infer.add_argument("--sort-by", type=str, default="1d", choices=("1d", "1_7d", "8_16d", "17_30d", "31_60d"))
+    p_infer.add_argument("--top-k", type=int, default=20)
+
+    p_serve = sub.add_parser("serve", help="Start the live HTTP REST API & interactive dashboard for the active deployment release bundle.")
+    _add_live_inference_args(p_serve)
+    p_serve.add_argument("--host", type=str, default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8780)
+    p_serve.add_argument(
+        "--no-validation-tab",
+        action="store_true",
+        help="Skip loading the companion train-split T2-1 validation engine for Historical Validation tab.",
+    )
+    p_serve.add_argument(
+        "--val-checkpoint-kind",
+        type=str,
+        default="ndcg",
+        choices=("ndcg", "discovery"),
+        help="Train-split validation checkpoint kind for Historical Validation tab (default: ndcg).",
+    )
+    p_serve.add_argument(
+        "--allow-web-shutdown",
+        action="store_true",
+        help="Enable POST /api/shutdown and the in-browser Shut Down Server button (for local standalone demos).",
+    )
+
+    p_buy_now = sub.add_parser("buy-now", help="Fast separated p_purchase scan across all active buyers (esmm_order_gate_head only).")
+    _add_live_inference_args(p_buy_now)
+    p_buy_now.add_argument("--as-of", type=str, default=None, help="As-of date YYYY-MM-DD (default: max_purchase_date + 1d).")
+    p_buy_now.add_argument("--sort-by", type=str, default="1d", choices=("1d", "1_7d", "8_16d", "17_30d", "31_60d", "platt_1d"))
+    p_buy_now.add_argument("--active-days", type=int, default=90, help="Lookback window for active buyers (0 = all buyers ever).")
+    p_buy_now.add_argument("--query", type=str, default="", help="Optional company/city/industry filter.")
+    p_buy_now.add_argument("--limit", type=int, default=50)
+
+    p_pkg = sub.add_parser(
+        "package-demo",
+        help="Package both model versions (100%% full-data + train-split validation) into a standalone launchable ZIP.",
+    )
+    p_pkg.add_argument("--output-zip", type=Path, default=DEFAULT_STANDALONE_ZIP_PATH)
+    p_pkg.add_argument("--root-dir-name", type=str, default=DEFAULT_ROOT_DIR_NAME)
+    p_pkg.add_argument("--release-root", type=Path, default=RELEASE_ROOT)
+    p_pkg.add_argument("--val-ckpt-dir", type=Path, default=DEFAULT_VAL_CKPT_DIR)
+    p_pkg.add_argument("--no-validation-model", action="store_true")
+    p_pkg.add_argument("--compresslevel", type=int, default=6)
 
     return parser
 
@@ -303,6 +379,107 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if cmd == "infer":
+        engine = DeploymentLiveInferenceEngine(
+            release_root=args.release_root,
+            bundle_dir=args.bundle_dir,
+            selection=args.selection,
+            items_path=args.items_path,
+            customers_path=args.customers_path,
+            cleaned_csv_path=args.cleaned_csv_path,
+            commercial_parquet_path=args.commercial_parquet_path,
+            company_text_parquet_path=args.company_text_parquet_path,
+            device=args.device,
+            verify_checksums=(not args.skip_checksum_verify),
+            lazy_text_encoder=(not args.no_lazy_text),
+        )
+        out = engine.live_infer(
+            args.customer_id,
+            as_of_date=args.as_of,
+            mode=args.mode,
+            sort_by=args.sort_by,
+            top_k=args.top_k,
+        )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "serve":
+        engine = DeploymentLiveInferenceEngine(
+            release_root=args.release_root,
+            bundle_dir=args.bundle_dir,
+            selection=args.selection,
+            items_path=args.items_path,
+            customers_path=args.customers_path,
+            cleaned_csv_path=args.cleaned_csv_path,
+            commercial_parquet_path=args.commercial_parquet_path,
+            company_text_parquet_path=args.company_text_parquet_path,
+            device=args.device,
+            verify_checksums=(not args.skip_checksum_verify),
+            lazy_text_encoder=(not args.no_lazy_text),
+        )
+        val_engine = None
+        if not args.no_validation_tab:
+            val_engine = load_default_train_split_validation_engine(
+                device=args.device,
+                checkpoint_kind=args.val_checkpoint_kind,
+            )
+        server = create_deployment_server(
+            engine,
+            validation_engine=val_engine,
+            host=args.host,
+            port=args.port,
+            allow_web_shutdown=bool(args.allow_web_shutdown),
+        )
+        val_note = f", val_cases={val_engine.n_cases:,}" if val_engine is not None else ", val_tab=off"
+        print(
+            f"[deploy-live] Production live inference server running at http://{args.host}:{args.port} "
+            f"(release={engine.release_id}, selection={engine.active_selection}{val_note}, Ctrl+C to stop)",
+            flush=True,
+        )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n[deploy-live] Stopped.", flush=True)
+        finally:
+            server.server_close()
+        return 0
+
+    if cmd == "buy-now":
+        engine = DeploymentLiveInferenceEngine(
+            release_root=args.release_root,
+            bundle_dir=args.bundle_dir,
+            selection=args.selection,
+            items_path=args.items_path,
+            customers_path=args.customers_path,
+            cleaned_csv_path=args.cleaned_csv_path,
+            commercial_parquet_path=args.commercial_parquet_path,
+            company_text_parquet_path=args.company_text_parquet_path,
+            device=args.device,
+            verify_checksums=(not args.skip_checksum_verify),
+            lazy_text_encoder=(not args.no_lazy_text),
+        )
+        out = engine.rank_buyers_by_purchase_prob(
+            as_of_date=args.as_of,
+            sort_by=args.sort_by,
+            active_within_days=args.active_days,
+            query=args.query,
+            limit=args.limit,
+        )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "package-demo":
+        summary = build_standalone_demo_zip(
+            output_zip=args.output_zip,
+            root_dir_name=args.root_dir_name,
+            release_root=args.release_root,
+            val_ckpt_dir=args.val_ckpt_dir,
+            include_validation_model=(not args.no_validation_model),
+            compresslevel=args.compresslevel,
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
 
     raise ValueError(f"Unknown command: {cmd!r}")

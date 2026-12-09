@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Wave2BE2ERanker (T2-1 5-Span ESMM) — Interactive 3D Architecture</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --panel: rgba(15, 23, 42, 0.90);
+    --panel-border: rgba(148, 163, 184, 0.22);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --purple: #a78bfa;
+    --rose: #fb7185;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 38% 32%, #152238 0%, #0b101b 68%, #060911 100%);
+    color: var(--text); font-family: var(--sans); font-size: 13px;
+    user-select: none;
+  }
+  #scene { display: block; width: 100%; height: 100%; cursor: grab; }
+  #scene:active { cursor: grabbing; }
+
+  .hud-top {
+    position: fixed; top: 14px; left: 16px; right: 16px; z-index: 20;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px;
+    pointer-events: none;
+  }
+  .brand-card, .controls-card {
+    pointer-events: auto;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--panel-border); border-radius: 10px; padding: 11px 15px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.42);
+  }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .pill {
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.05em;
+    padding: 2px 7px; border-radius: 999px; background: rgba(56, 189, 248, 0.16);
+    color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .brand-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; font-family: var(--mono); }
+
+  .controls-card { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button.ctrl {
+    font-family: var(--sans); font-size: 11.5px; font-weight: 600;
+    color: var(--text); background: rgba(30, 41, 59, 0.85);
+    border: 1px solid var(--panel-border); border-radius: 6px; padding: 5px 10px;
+    cursor: pointer; transition: all 0.15s ease;
+  }
+  button.ctrl:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.15); }
+  button.ctrl.active {
+    background: linear-gradient(135deg, #0284c7, #2563eb);
+    border-color: #38bdf8; color: #ffffff;
+  }
+  button.ctrl.mode-buynow.active {
+    background: linear-gradient(135deg, #059669, #10b981);
+    border-color: #34d399;
+  }
+  button.ctrl.mode-offline.active {
+    background: linear-gradient(135deg, #7c3aed, #6d28d9);
+    border-color: #a78bfa;
+  }
+
+  .inspector {
+    position: fixed; right: 16px; bottom: 16px; width: 356px; max-height: calc(100vh - 150px);
+    overflow-y: auto; z-index: 20;
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--panel-border); border-radius: 10px; padding: 14px 16px;
+    box-shadow: 0 16px 40px rgba(0,0,0,0.48);
+  }
+  .insp-tier { font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
+  .insp-title { font-size: 15px; font-weight: 700; margin-top: 3px; }
+  .insp-desc { font-size: 12px; color: #cbd5e1; line-height: 1.5; margin-top: 7px; }
+  .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-top: 10px; }
+  .kv { background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 6px; padding: 7px 9px; }
+  .kv .k { font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .kv .v { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--text); margin-top: 2px; word-break: break-word; }
+  .insp-eq {
+    margin-top: 10px; padding: 8px 10px; border-radius: 6px;
+    background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(56, 189, 248, 0.22);
+    font-family: var(--mono); font-size: 11px; color: #bae6fd; line-height: 1.5; white-space: pre-wrap;
+  }
+  .insp-file { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 8px; }
+
+  .legend {
+    position: fixed; left: 16px; bottom: 16px; z-index: 20;
+    background: var(--panel); backdrop-filter: blur(12px);
+    border: 1px solid var(--panel-border); border-radius: 10px; padding: 10px 13px;
+    display: flex; flex-direction: column; gap: 6px; max-width: 370px;
+  }
+  .legend-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 11px; color: #cbd5e1; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 4px; vertical-align: -1px; }
+  .hint { font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+
+<div class="hud-top">
+  <div class="brand-card">
+    <div class="brand-title">
+      <span>Wave2BE2ERanker (T2-1 5-Span ESMM)</span>
+      <span class="pill">3D ARCHITECTURE</span>
+    </div>
+    <div class="brand-sub">1,399,353 Total Params · 1,157,241 Per-Request · 1,231 Formulations · 5 Horizons (1d..60d)</div>
+  </div>
+  <div class="controls-card">
+    <div class="btn-row">
+      <button class="ctrl active" id="mode-full" type="button">Full E2E Inference (1,231 SKUs)</button>
+      <button class="ctrl mode-buynow" id="mode-buynow" type="button">Separated Buy-Now Gate (K≈4 Seen)</button>
+      <button class="ctrl mode-offline" id="mode-offline" type="button">Offline ProductTower Cache</button>
+    </div>
+    <div class="btn-row">
+      <button class="ctrl" id="cam-iso" type="button">Isometric</button>
+      <button class="ctrl" id="cam-front" type="button">Front</button>
+      <button class="ctrl" id="cam-top" type="button">Top</button>
+      <button class="ctrl" id="cam-side" type="button">Side</button>
+      <button class="ctrl" id="btn-rotate" type="button">Auto-Rotate: OFF</button>
+      <button class="ctrl" id="btn-png" type="button">Save PNG</button>
+    </div>
+  </div>
+</div>
+
+<div class="legend">
+  <div class="legend-row">
+    <span><i class="swatch" style="background:#38bdf8"></i>Inputs &amp; Embeddings</span>
+    <span><i class="swatch" style="background:#6366f1"></i>Memory Transformer</span>
+    <span><i class="swatch" style="background:#10b981"></i>Main &amp; Order Gate (Buy Now)</span>
+    <span><i class="swatch" style="background:#f59e0b"></i>Unseen Cross-Sell (Option A)</span>
+    <span><i class="swatch" style="background:#ec4899"></i>ESMM Joint Output</span>
+  </div>
+  <div class="hint">Drag to orbit 360° · Scroll to zoom · Click any 3D block to inspect shapes &amp; math</div>
+</div>
+
+<div class="inspector" id="inspector">
+  <div class="insp-tier" id="i-tier">ARCHITECTURE OVERVIEW</div>
+  <div class="insp-title" id="i-title">Click any 3D module to inspect</div>
+  <div class="insp-desc" id="i-desc">
+    Single-stage End-to-End 5-Span ESMM neural ranker trained with All-Muon (2D/3D weights) + AdamW (1D/embeddings) on uniform-calendar negative dates. Scores all 1,231 active formulations in one pass (~15 ms CPU) or runs strictly over each buyer's K seen formulations for Buy-Now Radar (0.24 ms/user CPU, &lt;1e-5 parity).
+  </div>
+  <div class="kv-grid">
+    <div class="kv"><div class="k">Parameters</div><div class="v" id="i-params">1,399,353 total</div></div>
+    <div class="kv"><div class="k">Tensor Flow</div><div class="v" id="i-shape">(B, 1231, 5)</div></div>
+    <div class="kv"><div class="k">Optimizer</div><div class="v" id="i-opt">All-Muon + AdamW</div></div>
+    <div class="kv"><div class="k">Val Benchmark</div><div class="v" id="i-bench">R@10 82.09% · AUC 0.880</div></div>
+  </div>
+  <div class="insp-eq" id="i-eq">P(buy item i, span s) =
+  Seen:   σ(z_order[s]) · σ(z_cond_main[i,s])
+  Unseen: σ(z_order[s]) · σ(z_unseen_gate[s]) · σ(z_cond_unseen[i,s])</div>
+  <div class="insp-file" id="i-file">recommender/experiments/v2_full/wave2b_models.py</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+
+  // ---------------------------------------------------------------------------
+  // 3D Architecture Graph Definition (exact T2-1 5-Span ESMM Wave2BE2ERanker)
+  // Coordinate system: X = left->right (pipeline flow), Y = up (layers/branches), Z = depth (repeat vs unseen lane)
+  // ---------------------------------------------------------------------------
+  const NODES = [
+    {
+      id: 'prod_tower',
+      label: 'ProductTower (Offline)',
+      sub: 'BGE-M3 1024D + 65D Specs\n→ v_bn (1231×128)',
+      tier: 'OFFLINE CATALOGUE CACHE',
+      x: -4.2, y: 1.9, z: -2.0, w: 2.1, h: 1.05, d: 1.35,
+      color: '#8b5cf6',
+      modes: ['offline'],
+      params: '242,112 (17.3% · Cached)',
+      shape: '1024+65+6×16 → (1231, 128)',
+      opt: 'Muon (2D) + AdamW (Emb)',
+      bench: '0 ms per live request',
+      eq: 'v_bn = L2Norm(MLP([Proj(BGE_M3), Specs_65, AttrEmb_6]))\nPrecomputed & sealed in precomputed_v_bn_*.pt',
+      file: 'wave2b_models.py :: E2EProductTower',
+      desc: 'Encodes all 1,231 pack-free formulations from 1024D BGE-M3 text, 65D structured multi-hot specs (container, volume, application, viscosity), and 6 attribute embeddings. Precomputed once per release bundle so live inference spends 0 ms in ProductTower.'
+    },
+    {
+      id: 'v_bn_cache',
+      label: 'Precomputed v_bn',
+      sub: '1,231 × 128D L2-Norm\nZero Runtime Cost',
+      tier: 'SHARED EMBEDDING SPACE',
+      x: -4.2, y: 0.1, z: -2.0, w: 2.1, h: 0.95, d: 1.35,
+      color: '#38bdf8',
+      modes: ['full', 'buynow', 'offline'],
+      params: '0 active (616 KB tensor)',
+      shape: '(1231, 128) [Full] / (K, 128) [BuyNow]',
+      opt: 'Frozen at serving',
+      bench: 'Shared by Seq + Pure-Q',
+      eq: 'Pure-Q Candidate Queries: Q = v_bn\nBuy-Now slices strictly K seen indices (median K=4)',
+      file: 'live_inference.py :: self.v_bn',
+      desc: 'Shared 128D L2-normalized formulation manifold used simultaneously to embed the customer purchase sequence (Tokens 1..32) and as Pure-Q candidate queries (Q = v_bn) for both Main and Option A cross-attention.'
+    },
+    {
+      id: 'cust_token0',
+      label: 'Customer Token 0',
+      sub: 'BGE-M3 + City/Reg/Ind\n+ CUST_11 Timing → 128D',
+      tier: 'CUSTOMER ENCODER',
+      x: -4.2, y: 0.85, z: 0.65, w: 2.1, h: 1.15, d: 1.35,
+      color: '#0ea5e9',
+      modes: ['full', 'buynow'],
+      params: '210,784 (15.1%)',
+      shape: '(B, 1, 128)',
+      opt: 'Muon (Proj) + AdamW (Emb)',
+      bench: '43,830 searchable companies',
+      eq: 't_0 = Fusion([Proj(company_text_1024), TabProj(city, reg, ind, cust_11)])\n      + type_emb[0]',
+      file: 'wave2b_models.py :: token0_fusion',
+      desc: 'Fuses 1024D company text description with city/region/industry embeddings and 11 dynamic causal customer features (recency, 30d/90d activity, financial terms, and 4 replenishment timing stats) into Token 0.'
+    },
+    {
+      id: 'seq_tokens',
+      label: '32-Event History SEQ_10',
+      sub: 'v_bn[seq] + Pos/Type\n+ 5-Span Live Status',
+      tier: 'SEQUENCE ENCODER',
+      x: -4.2, y: -0.95, z: 0.65, w: 2.1, h: 1.05, d: 1.35,
+      color: '#0284c7',
+      modes: ['full', 'buynow'],
+      params: '4,352 (0.3%)',
+      shape: '(B, 32, 128) + (B, 32, 10) stats',
+      opt: 'AdamW (Pos/Type Emb)',
+      bench: 'Canonical L/kg volume scale',
+      eq: 't_hist = v_bn[seq_ids] + pos_emb + type_emb[1]\nseq_stats_10 = [qty, age, gap, log_cnt, vol_share, live_5span_status]',
+      file: 'wave2b_models.py :: t_hist & hist_curr_5',
+      desc: 'Last 32 strictly-prior (< as_of_date) purchase events projected directly into the shared v_bn manifold, paired with 10 dynamic sequence statistics including live v5 Log-Normal due/lapse status per historical item.'
+    },
+    {
+      id: 'span_engine',
+      label: 'v5 Log-Normal 5-Span',
+      sub: 'EWMA Fenton-Wilkinson\n1d · 1-7d · 8-16d · 17-30d · 31-60d',
+      tier: 'REPLENISHMENT PHYSICS',
+      x: -4.2, y: -1.65, z: -2.0, w: 2.1, h: 0.95, d: 1.35,
+      color: '#14b8a6',
+      modes: ['full', 'buynow'],
+      params: '0 (Analytic EB Priors)',
+      shape: 'cust:(B,5,4) · item:(B,C,5,3)',
+      opt: 'Train-only EB gap_priors.pt',
+      bench: 'Smooth — zero weekday cliffs',
+      eq: 'E[N_s] = Φ((ln(age+w_s) - μ_ewma)/σ_eb) - Φ((ln(age) - μ_ewma)/σ_eb)\ndue_z_s, lapse_prob_s injected into cand_43, SEQ_10 & FiLM gates',
+      file: 'span_replenishment.py :: compute_item_span_feats_from_params_torch',
+      desc: 'Closed-form Fenton-Wilkinson Log-Normal renewal model with EWMA (γ=0.92) & Empirical-Bayes dispersion priors. Computes exact expected purchases, due z-score, and lapse probability across all 5 future spans with zero calendar cliffs.'
+    },
+    {
+      id: 'mem_transformer',
+      label: '2-Layer Memory Transformer',
+      sub: '33 Tokens (Token 0 + 32 Hist)\nd=128 · 8 Heads · FFN=384',
+      tier: 'UNIFIED CUSTOMER MEMORY',
+      x: -1.1, y: 0.0, z: 0.0, w: 2.15, h: 2.1, d: 1.65,
+      color: '#6366f1',
+      modes: ['full', 'buynow'],
+      params: '330,752 (23.6%)',
+      shape: '(B, 33, 128) → (B, 33, 128)',
+      opt: 'All-Muon (Attn + FFN)',
+      bench: 'Self-attention over history',
+      eq: 'M = TransformerEncoder_2L(concat([t_0, t_hist]), mask=attn_mask)\nToken 0 is never masked (supports cold-start customers)',
+      file: 'wave2b_models.py :: memory_encoder',
+      desc: '2-layer, 8-head Transformer encoder contextualizing Customer Token 0 together with all 32 historical purchase tokens so every memory slot encodes basket cadence, brand loyalty, and portfolio trajectory.'
+    },
+    {
+      id: 'main_xattn',
+      label: '8-Head Biased Cross-Attn',
+      sub: 'Pure-Q (Q=v_bn) × Full-43\nBilinear Statistics Bias',
+      tier: 'MAIN REPEAT INTERACTION',
+      x: 1.9, y: 0.85, z: -1.35, w: 2.15, h: 1.2, d: 1.4,
+      color: '#10b981',
+      modes: ['full', 'buynow'],
+      params: '72,384 (5.2%)',
+      shape: 'Full: (B,1231,128) | BuyNow: (B,K,128)',
+      opt: 'All-Muon (QKV) + Muon (3D Bias)',
+      bench: 'O(K) in Buy-Now Radar',
+      eq: 'Attn_h = Softmax(Q_h K_h^T / √d_h + [1, cand_43] W_h [1, mem_stats])\n+ O(C) Seen-Only Repeat Competition Context',
+      file: 'wave2b_models.py :: _attend_candidates',
+      desc: '8-head cross-attention where candidate queries Q = v_bn attend to the 33 memory tokens with a learned bilinear bias over all 43 candidate features and 10 sequence stats. In Buy-Now mode, runs strictly on the buyer\'s K seen items (158× fewer queries).'
+    },
+    {
+      id: 'main_mlp',
+      label: 'Main 5-Span FiLM MLP',
+      sub: '[384 → 192 → 96] + 5-Span FiLM\nConditional Repeat Logits',
+      tier: 'MAIN REPEAT SCORER',
+      x: 4.8, y: 0.85, z: -1.35, w: 2.15, h: 1.2, d: 1.4,
+      color: '#059669',
+      modes: ['full', 'buynow'],
+      params: '268,037 (19.2%)',
+      shape: '(B, C, 5) [Full] / (B, K, 5) [BuyNow]',
+      opt: 'All-Muon (Linear) + AdamW (FiLM)',
+      bench: 'Val Recall@10: 82.09%',
+      eq: 'h = Trunk([v_bn, h_attn, v_bn ⊙ h_attn, cand_43, rcr_ctx])\nz_cond_main[i, s] = Out_s(FiLM_s(h, item_span_feats[i, s]))',
+      file: 'wave2b_models.py :: mlp_blocks & main_span_films',
+      desc: 'Scores conditional item purchase probabilities across all 5 spans via shared 3-layer trunk + span-conditioned FiLM modulation on exact Log-Normal item replenishment features.'
+    },
+    {
+      id: 'option_a',
+      label: 'OptionAUnseenHead',
+      sub: 'Dedicated 8-Head Unseen Attn\n+ 5-Span Cross-Sell MLP',
+      tier: 'SEPARATED CROSS-SELL HEAD',
+      x: 3.35, y: -1.25, z: 1.65, w: 2.6, h: 1.35, d: 1.45,
+      color: '#f59e0b',
+      modes: ['full'],
+      params: '266,501 (19.0%)',
+      shape: '(B, 1231, 5) Unseen Logits',
+      opt: 'All-Muon (Attn + Trunk)',
+      bench: 'Pure Unseen@10: 2,153/4,496 (47.9%)',
+      eq: 'Isolated from repeat gradients (detached memory / separate QKV)\nScores strictly unseen candidates via CF, manager, industry & equipment signals',
+      file: 'wave2b_models.py :: OptionAUnseenHead',
+      desc: 'Completely separated cross-sell branch preventing high-confidence repeat items from dominating gradients. Skipped 100% in Buy-Now Radar (forward_order_gate_only), saving ~50% of per-candidate compute.'
+    },
+    {
+      id: 'order_gate',
+      label: 'esmm_order_gate_head',
+      sub: 'p_purchase (5 Spans · 18D → 5)\nBuy-Now Radar Core',
+      tier: 'ESMM ORDER PROBABILITY GATE',
+      x: 7.75, y: 1.45, z: -1.35, w: 2.25, h: 1.15, d: 1.35,
+      color: '#22c55e',
+      modes: ['full', 'buynow'],
+      params: '2,309 (0.17%)',
+      shape: '(B, 5, 18) → (B, 5) logits',
+      opt: 'Muon (fc_in) + AdamW (FiLM)',
+      bench: 'Val ROC-AUC 0.8803 · ECE 0.0007',
+      eq: 'in_18 = [static_cust_8, seen_cnt, mean_qty, cust_span_4,\n         weighted_due, weighted_qty_due, Σp_seen, max(p_seen)]\nz_order[s] = OrderGate_s(in_18) + bayes_shift_1d',
+      file: 'wave2b_models.py :: esmm_order_gate_head',
+      desc: 'Predicts whether the customer will place ANY order in each of the 5 future spans. Depends strictly on customer state + seen-item summaries (zero unseen items!), enabling 0.24 ms/buyer CPU scans across all 8,723 buyers with 5.96e-7 parity.'
+    },
+    {
+      id: 'unseen_gate',
+      label: 'esmm_unseen_gate_head',
+      sub: 'p(any_unseen | order)\n5 Spans · 15D → 5',
+      tier: 'ESMM CROSS-SELL GATE',
+      x: 7.75, y: -0.9, z: 1.65, w: 2.25, h: 1.05, d: 1.35,
+      color: '#eab308',
+      modes: ['full'],
+      params: '2,117 (0.15%)',
+      shape: '(B, 5, 15) → (B, 5) logits',
+      opt: 'Muon (fc_in) + AdamW (FiLM)',
+      bench: 'Controls repeat vs new mix',
+      eq: 'P(unseen i | s) = P(order | s) · P(any_unseen | order, s) · P(i | unseen, s)\nSkipped completely in Buy-Now Radar',
+      file: 'wave2b_models.py :: esmm_unseen_gate_head',
+      desc: 'Calibrates the conditional probability that an order contains at least one new-to-customer formulation, harmonizing Main repeat probabilities and Option A unseen probabilities onto one unified probability scale.'
+    },
+    {
+      id: 'joint_out',
+      label: 'ESMM Joint & Pack Resolver',
+      sub: '5-Span Joint Probs + Platt 1d\n+ Causal SKU Pack-Size',
+      tier: 'PRODUCTION OUTPUT',
+      x: 10.6, y: 0.25, z: 0.0, w: 2.15, h: 1.75, d: 1.55,
+      color: '#ec4899',
+      modes: ['full', 'buynow'],
+      params: '0 (Analytic + OOF Calib)',
+      shape: '1,231 Formulations → Top-K SKUs',
+      opt: 'OOF Platt + Bayes log(q_-)',
+      bench: '15 ms/req (Full) · 0.24 ms (Gate)',
+      eq: 'logit_joint = log_sigmoid(z_order) + log_sigmoid(z_cond) - log(1 - p_joint)\nPack SKU resolved causally: customer freq > container > market pop',
+      file: 'live_inference.py :: DeploymentLiveInferenceEngine',
+      desc: 'Combines ESMM gates with conditional item logits in numerically stable log-probability space, applies analytic Bayes shift & carried-over OOF Platt returning-calendar calibration, and resolves each top formulation to the exact pack SKU.'
+    }
+  ];
+
+  const EDGES = [
+    { from: 'prod_tower', to: 'v_bn_cache', modes: ['offline'], color: '#a78bfa' },
+    { from: 'v_bn_cache', to: 'seq_tokens', modes: ['full', 'buynow'], color: '#38bdf8' },
+    { from: 'v_bn_cache', to: 'main_xattn', modes: ['full', 'buynow'], color: '#38bdf8' },
+    { from: 'v_bn_cache', to: 'option_a', modes: ['full'], color: '#f59e0b' },
+    { from: 'cust_token0', to: 'mem_transformer', modes: ['full', 'buynow'], color: '#38bdf8' },
+    { from: 'seq_tokens', to: 'mem_transformer', modes: ['full', 'buynow'], color: '#38bdf8' },
+    { from: 'span_engine', to: 'seq_tokens', modes: ['full', 'buynow'], color: '#2dd4bf' },
+    { from: 'span_engine', to: 'main_mlp', modes: ['full', 'buynow'], color: '#2dd4bf' },
+    { from: 'span_engine', to: 'order_gate', modes: ['full', 'buynow'], color: '#2dd4bf' },
+    { from: 'mem_transformer', to: 'main_xattn', modes: ['full', 'buynow'], color: '#818cf8' },
+    { from: 'mem_transformer', to: 'option_a', modes: ['full'], color: '#f59e0b' },
+    { from: 'main_xattn', to: 'main_mlp', modes: ['full', 'buynow'], color: '#34d399' },
+    { from: 'main_mlp', to: 'order_gate', modes: ['full', 'buynow'], color: '#34d399' },
+    { from: 'main_mlp', to: 'joint_out', modes: ['full'], color: '#34d399' },
+    { from: 'option_a', to: 'joint_out', modes: ['full'], color: '#fbbf24' },
+    { from: 'order_gate', to: 'joint_out', modes: ['full', 'buynow'], color: '#4ade80' },
+    { from: 'unseen_gate', to: 'joint_out', modes: ['full'], color: '#facc15' },
+    { from: 'mem_transformer', to: 'unseen_gate', modes: ['full'], color: '#eab308' }
+  ];
+
+  const NODE_MAP = Object.fromEntries(NODES.map(n => [n.id, n]));
+
+  // Camera state
+  let yaw = -0.46;
+  let pitch = 0.36;
+  let zoom = 1.05;
+  let autoRotate = false;
+  let activeMode = 'full';
+  let selectedId = 'order_gate';
+  let hoveredId = null;
+
+  let dragging = false;
+  let lastX = 0, lastY = 0, dragDist = 0;
+  let animT = 0;
+
+  // Screen hit regions for click/hover
+  let hitPolys = [];
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function hexToRgb(hex) {
+    const h = hex.replace('#', '');
+    return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
+  }
+  function shadeColor(hex, factor, alpha = 1.0) {
+    const [r, g, b] = hexToRgb(hex);
+    const rr = Math.max(0, Math.min(255, Math.round(r * factor)));
+    const gg = Math.max(0, Math.min(255, Math.round(g * factor)));
+    const bb = Math.max(0, Math.min(255, Math.round(b * factor)));
+    return `rgba(${rr},${gg},${bb},${alpha})`;
+  }
+
+  // Project world (x, y, z) -> screen (sx, sy, depth)
+  function project(x, y, z) {
+    // Center scene around X=2.5, Y=0.0, Z=0.0
+    const cx = x - 2.6;
+    const cy = y;
+    const cz = z;
+
+    const cosY = Math.cos(yaw), sinY = Math.sin(yaw);
+    const rx = cx * cosY - cz * sinY;
+    const rz0 = cx * sinY + cz * cosY;
+
+    const cosP = Math.cos(pitch), sinP = Math.sin(pitch);
+    const ry = cy * cosP - rz0 * sinP;
+    const rz = cy * sinP + rz0 * cosP;
+
+    const camDist = 20.5;
+    const depth = camDist + rz;
+    const fov = Math.min(window.innerWidth, window.innerHeight) * 1.15 * zoom;
+    const scale = fov / Math.max(2.0, depth);
+
+    const sx = window.innerWidth * 0.44 + rx * scale;
+    const sy = window.innerHeight * 0.52 - ry * scale;
+    return { x: sx, y: sy, z: depth, scale };
+  }
+
+  function drawGrid() {
+    ctx.save();
+    ctx.lineWidth = 1;
+    const yFloor = -2.85;
+    for (let gx = -7; gx <= 13; gx += 1.5) {
+      const a = project(gx, yFloor, -4.5);
+      const b = project(gx, yFloor, 4.5);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    for (let gz = -4.5; gz <= 4.5; gz += 1.5) {
+      const a = project(-7, yFloor, gz);
+      const b = project(13, yFloor, gz);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    // Tier labels on floor
+    const tiers = [
+      { x: -4.2, txt: '1. INPUTS & EMBEDDINGS' },
+      { x: -1.1, txt: '2. CUSTOMER MEMORY' },
+      { x: 3.35, txt: '3. DUAL CROSS-ATTN & HEADS' },
+      { x: 7.75, txt: '4. ESMM GATES' },
+      { x: 10.6, txt: '5. OUTPUT' }
+    ];
+    ctx.font = '600 10px ui-monospace, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+    for (const t of tiers) {
+      const p = project(t.x, yFloor, 4.1);
+      ctx.fillText(t.txt, p.x, p.y);
+    }
+    ctx.restore();
+  }
+
+  function pointInPoly(px, py, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i].x, yi = pts[i].y;
+      const xj = pts[j].x, yj = pts[j].y;
+      const intersect = ((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) || 1e-6) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function buildBoxDrawItems() {
+    const items = [];
+    for (const n of NODES) {
+      const active = n.modes.includes(activeMode);
+      const isSel = n.id === selectedId;
+      const isHov = n.id === hoveredId;
+      const hx = n.w / 2, hy = n.h / 2, hz = n.d / 2;
+
+      const corners = [
+        project(n.x - hx, n.y - hy, n.z - hz), // 0: L B Back
+        project(n.x + hx, n.y - hy, n.z - hz), // 1: R B Back
+        project(n.x + hx, n.y + hy, n.z - hz), // 2: R T Back
+        project(n.x - hx, n.y + hy, n.z - hz), // 3: L T Back
+        project(n.x - hx, n.y - hy, n.z + hz), // 4: L B Front
+        project(n.x + hx, n.y - hy, n.z + hz), // 5: R B Front
+        project(n.x + hx, n.y + hy, n.z + hz), // 6: R T Front
+        project(n.x - hx, n.y + hy, n.z + hz)  // 7: L T Front
+      ];
+      const center = project(n.x, n.y, n.z);
+
+      const faces = [
+        { idx: [4,5,6,7], shade: 0.92 }, // front
+        { idx: [1,0,3,2], shade: 0.65 }, // back
+        { idx: [3,7,6,2], shade: 1.22 }, // top
+        { idx: [0,1,5,4], shade: 0.50 }, // bottom
+        { idx: [5,1,2,6], shade: 0.78 }, // right
+        { idx: [0,4,7,3], shade: 0.85 }  // left
+      ];
+
+      // Cull back-facing faces via 2D signed area and sort visible faces
+      const visFaces = [];
+      for (const f of faces) {
+        const pts = f.idx.map(i => corners[i]);
+        const area = (pts[1].x - pts[0].x) * (pts[2].y - pts[0].y) - (pts[1].y - pts[0].y) * (pts[2].x - pts[0].x);
+        if (area < 0) {
+          const avgZ = pts.reduce((a, p) => a + p.z, 0) / 4;
+          visFaces.push({ pts, shade: f.shade, z: avgZ });
+        }
+      }
+      visFaces.sort((a, b) => b.z - a.z);
+      items.push({ type: 'node', node: n, active, isSel, isHov, visFaces, center, z: center.z });
+    }
+    return items;
+  }
+
+  function drawEdges() {
+    ctx.save();
+    for (const e of EDGES) {
+      const a = NODE_MAP[e.from];
+      const b = NODE_MAP[e.to];
+      const active = e.modes.includes(activeMode);
+      const p0 = project(a.x, a.y, a.z);
+      const p1 = project(b.x, b.y, b.z);
+      const mx = (a.x + b.x) / 2;
+      const my = (a.y + b.y) / 2 + 0.18;
+      const mz = (a.z + b.z) / 2;
+      const pm = project(mx, my, mz);
+
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.quadraticCurveTo(pm.x, pm.y, p1.x, p1.y);
+      ctx.lineWidth = active ? 2.2 : 1.0;
+      ctx.strokeStyle = active ? shadeColor(e.color, 1.1, 0.65) : 'rgba(148, 163, 184, 0.12)';
+      ctx.stroke();
+
+      if (active) {
+        // Animated light pulse traveling along the 3D Bezier curve
+        for (let k = 0; k < 2; k++) {
+          const t = (animT * 0.42 + k * 0.5) % 1;
+          const inv = 1 - t;
+          const px = inv * inv * p0.x + 2 * inv * t * pm.x + t * t * p1.x;
+          const py = inv * inv * p0.y + 2 * inv * t * pm.y + t * t * p1.y;
+          ctx.beginPath();
+          ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+          ctx.fillStyle = shadeColor(e.color, 1.25, 0.35);
+          ctx.fill();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    drawGrid();
+    drawEdges();
+
+    const boxes = buildBoxDrawItems();
+    boxes.sort((a, b) => b.z - a.z);
+    hitPolys = [];
+
+    for (const item of boxes) {
+      const { node, active, isSel, isHov, visFaces, center } = item;
+      const alpha = active ? (isSel || isHov ? 0.96 : 0.88) : 0.20;
+      const borderCol = isSel
+        ? '#ffffff'
+        : (isHov ? '#bae6fd' : (active ? shadeColor(node.color, 1.45, 0.85) : 'rgba(148,163,184,0.18)'));
+
+      ctx.save();
+      if (active && (isSel || isHov)) {
+        ctx.shadowColor = node.color;
+        ctx.shadowBlur = isSel ? 24 : 14;
+      }
+      for (const f of visFaces) {
+        ctx.beginPath();
+        ctx.moveTo(f.pts[0].x, f.pts[0].y);
+        for (let i = 1; i < f.pts.length; i++) ctx.lineTo(f.pts[i].x, f.pts[i].y);
+        ctx.closePath();
+        ctx.fillStyle = shadeColor(node.color, active ? f.shade * 0.78 : f.shade * 0.35, alpha);
+        ctx.fill();
+        ctx.lineWidth = isSel ? 1.8 : 1.0;
+        ctx.strokeStyle = borderCol;
+        ctx.stroke();
+        hitPolys.push({ id: node.id, pts: f.pts });
+      }
+      ctx.restore();
+
+      // Label above/on box
+      const topCenter = project(node.x, node.y + node.h / 2 + 0.14, node.z);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.font = `700 ${Math.max(10, Math.min(13, Math.round(center.scale * 0.21)))}px -apple-system, Inter, sans-serif`;
+      ctx.fillStyle = active ? '#f8fafc' : 'rgba(148, 163, 184, 0.35)';
+      ctx.fillText(node.label, topCenter.x, topCenter.y - 6);
+
+      if (active) {
+        const lines = node.sub.split('\n');
+        ctx.font = `500 ${Math.max(9, Math.min(10.5, Math.round(center.scale * 0.165)))}px ui-monospace, Menlo, monospace`;
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.86)';
+        lines.forEach((ln, idx) => {
+          ctx.fillText(ln, center.x, center.y + idx * 12 - (lines.length - 1) * 5);
+        });
+      }
+      ctx.restore();
+    }
+  }
+
+  function updateInspector(id) {
+    const n = NODE_MAP[id];
+    if (!n) return;
+    selectedId = id;
+    document.getElementById('i-tier').textContent = n.tier;
+    document.getElementById('i-title').textContent = n.label;
+    document.getElementById('i-desc').textContent = n.desc;
+    document.getElementById('i-params').textContent = n.params;
+    document.getElementById('i-shape').textContent = n.shape;
+    document.getElementById('i-opt').textContent = n.opt;
+    document.getElementById('i-bench').textContent = n.bench;
+    document.getElementById('i-eq').textContent = n.eq;
+    document.getElementById('i-file').textContent = n.file;
+  }
+
+  function setMode(m) {
+    activeMode = m;
+    document.getElementById('mode-full').classList.toggle('active', m === 'full');
+    document.getElementById('mode-buynow').classList.toggle('active', m === 'buynow');
+    document.getElementById('mode-offline').classList.toggle('active', m === 'offline');
+    if (m === 'buynow') updateInspector('order_gate');
+    else if (m === 'offline') updateInspector('prod_tower');
+    else updateInspector('mem_transformer');
+  }
+
+  canvas.addEventListener('mousedown', (ev) => {
+    dragging = true; lastX = ev.clientX; lastY = ev.clientY; dragDist = 0;
+  });
+  window.addEventListener('mouseup', (ev) => {
+    if (dragging && dragDist < 6) {
+      const rect = canvas.getBoundingClientRect();
+      const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+      for (let i = hitPolys.length - 1; i >= 0; i--) {
+        if (pointInPoly(px, py, hitPolys[i].pts)) {
+          updateInspector(hitPolys[i].id);
+          break;
+        }
+      }
+    }
+    dragging = false;
+  });
+  window.addEventListener('mousemove', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
+    if (dragging) {
+      const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+      dragDist += Math.hypot(dx, dy);
+      yaw += dx * 0.008;
+      pitch = Math.max(-1.25, Math.min(1.25, pitch + dy * 0.008));
+      lastX = ev.clientX; lastY = ev.clientY;
+    } else {
+      let found = null;
+      for (let i = hitPolys.length - 1; i >= 0; i--) {
+        if (pointInPoly(px, py, hitPolys[i].pts)) { found = hitPolys[i].id; break; }
+      }
+      hoveredId = found;
+      canvas.style.cursor = found ? 'pointer' : 'grab';
+    }
+  });
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    zoom = Math.max(0.55, Math.min(2.2, zoom * (ev.deltaY > 0 ? 0.92 : 1.08)));
+  }, { passive: false });
+
+  document.getElementById('mode-full').addEventListener('click', () => setMode('full'));
+  document.getElementById('mode-buynow').addEventListener('click', () => setMode('buynow'));
+  document.getElementById('mode-offline').addEventListener('click', () => setMode('offline'));
+
+  document.getElementById('cam-iso').addEventListener('click', () => { yaw = -0.46; pitch = 0.36; zoom = 1.05; });
+  document.getElementById('cam-front').addEventListener('click', () => { yaw = 0.0; pitch = 0.05; zoom = 1.0; });
+  document.getElementById('cam-top').addEventListener('click', () => { yaw = -0.15; pitch = 1.18; zoom = 0.95; });
+  document.getElementById('cam-side').addEventListener('click', () => { yaw = -1.42; pitch = 0.18; zoom = 1.1; });
+  document.getElementById('btn-rotate').addEventListener('click', (ev) => {
+    autoRotate = !autoRotate;
+    ev.target.textContent = `Auto-Rotate: ${autoRotate ? 'ON' : 'OFF'}`;
+    ev.target.classList.toggle('active', autoRotate);
+  });
+  document.getElementById('btn-png').addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.download = 'wave2b_esmm_3d_architecture.png';
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+  });
+
+  updateInspector('mem_transformer');
+  function loop() {
+    animT += 0.016;
+    if (autoRotate && !dragging) yaw += 0.005;
+    render();
+    requestAnimationFrame(loop);
+  }
+  loop();
+})();
+</script>
+</body>
+</html>

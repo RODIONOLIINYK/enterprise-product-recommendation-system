@@ -313,6 +313,7 @@ def test_wait_indicators_and_survival_math() -> None:
 def test_http_endpoints_for_both_servers(tmp_path: Path) -> None:
     ckpt_path, bundle_path = _build_synthetic_bundle_and_ckpt(tmp_path, num_item_future_horizons=4)
     engine = LiveTestInferenceEngine(checkpoint_path=ckpt_path, bundle_path=bundle_path)
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # 1. Test standalone live_demo_server HTTP routes
     srv_live = create_live_server(engine, docs_dir=tmp_path, host="127.0.0.1", port=0)
@@ -320,20 +321,20 @@ def test_http_endpoints_for_both_servers(tmp_path: Path) -> None:
     t_live = threading.Thread(target=srv_live.serve_forever, daemon=True)
     t_live.start()
     try:
-        html = urllib.request.urlopen(f"http://127.0.0.1:{port_live}/").read().decode("utf-8")
+        html = direct_opener.open(f"http://127.0.0.1:{port_live}/").read().decode("utf-8")
         assert "Живий прогноз" in html
-        meta = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port_live}/api/meta").read().decode("utf-8"))
+        meta = json.loads(direct_opener.open(f"http://127.0.0.1:{port_live}/api/meta").read().decode("utf-8"))
         assert meta["supports_live_inference"] is True
         assert meta["has_multi_horizon"] is True
 
         comps = json.loads(
-            urllib.request.urlopen(f"http://127.0.0.1:{port_live}/api/companies?q=beta").read().decode("utf-8")
+            direct_opener.open(f"http://127.0.0.1:{port_live}/api/companies?q=beta").read().decode("utf-8")
         )
         assert comps["total"] == 1
         assert comps["companies"][0]["customer_id"] == "C002"
 
         live_r = json.loads(
-            urllib.request.urlopen(
+            direct_opener.open(
                 f"http://127.0.0.1:{port_live}/api/live_infer?customer_id=C001&as_of=2026-03-10&sort_by=1_7d"
             )
             .read()
@@ -344,7 +345,7 @@ def test_http_endpoints_for_both_servers(tmp_path: Path) -> None:
         assert len(live_r["preds"]) > 0
 
         with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(f"http://127.0.0.1:{port_live}/api/live_infer")
+            direct_opener.open(f"http://127.0.0.1:{port_live}/api/live_infer")
         assert exc.value.code == 400
     finally:
         srv_live.shutdown()
@@ -372,12 +373,12 @@ def test_http_endpoints_for_both_servers(tmp_path: Path) -> None:
     t_repo = threading.Thread(target=srv_repo.serve_forever, daemon=True)
     t_repo.start()
     try:
-        html_en = urllib.request.urlopen(f"http://127.0.0.1:{port_repo}/").read().decode("utf-8")
+        html_en = direct_opener.open(f"http://127.0.0.1:{port_repo}/").read().decode("utf-8")
         assert "Live Inference" in html_en
-        c_en = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port_repo}/api/companies?q=a").read().decode("utf-8"))
+        c_en = json.loads(direct_opener.open(f"http://127.0.0.1:{port_repo}/api/companies?q=a").read().decode("utf-8"))
         assert c_en["total"] == 1
         li_en = json.loads(
-            urllib.request.urlopen(f"http://127.0.0.1:{port_repo}/api/live_infer?customer_id=C001&as_of=2026-03-10")
+            direct_opener.open(f"http://127.0.0.1:{port_repo}/api/live_infer?customer_id=C001&as_of=2026-03-10")
             .read()
             .decode("utf-8")
         )
@@ -1177,7 +1178,7 @@ def test_standalone_live_demo_esmm_strict_load_and_parity(tmp_path: Path):
     assert np.allclose(s_coldus[valid], s_coldu0[valid], atol=1e-6)
 
 
-def test_standalone_t2_5span_esmm_strict_load_and_parity(tmp_path: Path):
+def test_standalone_t2_5span_esmm_strict_load_and_parity(tmp_path: Path, request: pytest.FixtureRequest):
     """Verify StandaloneWave2BE2ERanker & LiveTestInferenceEngine mirror T2-1 (`span_esmm`: cand_43 + CUST_11 +
     5-span PerSpanFiLM + PerSpanLinearOut + SEQ_10 + O(C) relative competition + v5 EWMA Log-Normal + Dual-Gate ESMM)
     with strict=True loading and <1e-5 forward parity against Wave2BE2ERanker (both warm & cold-start)."""
@@ -1370,11 +1371,11 @@ def test_standalone_t2_5span_esmm_strict_load_and_parity(tmp_path: Path):
     assert len(live_out["preds"]) == 5
     assert live_out["customer_readiness"]["probs_disjoint"]["1d"] is not None
 
-    # If the real downloaded T2-1 checkpoint is present locally, verify strict=True standalone loading on it!
+    # If the real downloaded T2-1 checkpoint is present locally (and not in --synthetic-only mode), verify strict=True loading!
     real_t2_ckpt = Path(
         "checkpoints/v2_full/neg_dates_w2_2mem_neg50_mh_rcr_muon_ep7_all_muon_span_esmm-seed42/best_discovery.pt"
     )
-    if real_t2_ckpt.is_file():
+    if (not request.config.getoption("--synthetic-only", default=False)) and real_t2_ckpt.is_file():
         ck_real = torch.load(real_t2_ckpt, map_location="cpu", weights_only=False)
         st_real = _strip_training_aux(ck_real["model_state_dict"])
         base_a = {

@@ -1,0 +1,168 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 840" width="1440" height="840">
+<defs>
+  <radialGradient id="bg" cx="42%" cy="35%" r="72%">
+    <stop offset="0%" stop-color="#17263f"/>
+    <stop offset="65%" stop-color="#0c1220"/>
+    <stop offset="100%" stop-color="#060a12"/>
+  </radialGradient>
+  <filter id="glow" x="-25%" y="-25%" width="150%" height="150%">
+    <feGaussianBlur stdDeviation="4" result="b"/>
+    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+</defs>
+<rect width="1440" height="840" fill="url(#bg)"/>
+<line x1="133.2" y1="606.9" x2="440.0" y2="669.3" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="191.5" y1="599.7" x2="488.8" y2="665.6" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="253.8" y1="592.1" x2="539.9" y2="661.7" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="320.2" y1="583.9" x2="593.4" y2="657.7" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="391.3" y1="575.2" x2="649.5" y2="653.4" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="467.6" y1="565.9" x2="708.5" y2="648.9" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="549.6" y1="555.8" x2="770.4" y2="644.2" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="638.0" y1="545.0" x2="835.7" y2="639.3" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="733.7" y1="533.3" x2="904.5" y2="634.1" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="837.5" y1="520.5" x2="977.0" y2="628.6" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="950.6" y1="506.7" x2="1053.8" y2="622.7" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="1074.1" y1="491.6" x2="1135.1" y2="616.6" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="1209.8" y1="474.9" x2="1221.3" y2="610.0" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="1359.3" y1="456.6" x2="1312.8" y2="603.1" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="133.2" y1="606.9" x2="1359.3" y2="456.6" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="199.4" y1="620.3" x2="1347.9" y2="492.6" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="258.1" y1="632.3" x2="1338.4" y2="522.3" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="310.5" y1="643.0" x2="1330.5" y2="547.3" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="357.7" y1="652.6" x2="1323.8" y2="568.5" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="400.3" y1="661.3" x2="1318.0" y2="586.8" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<line x1="438.9" y1="669.1" x2="1313.0" y2="602.7" stroke="#94a3b8" stroke-opacity="0.10" stroke-width="1"/>
+<text x="511.0" y="662.5" text-anchor="middle" fill="#94a3b8" fill-opacity="0.65" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700">1. INPUTS &amp; EMBEDDINGS</text>
+<text x="626.3" y="653.6" text-anchor="middle" fill="#94a3b8" fill-opacity="0.65" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700">2. MEMORY</text>
+<text x="812.6" y="639.4" text-anchor="middle" fill="#94a3b8" fill-opacity="0.65" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700">3. DUAL CROSS-ATTN &amp; HEADS</text>
+<text x="1026.0" y="623.0" text-anchor="middle" fill="#94a3b8" fill-opacity="0.65" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700">4. ESMM GATES</text>
+<text x="1188.6" y="610.6" text-anchor="middle" fill="#94a3b8" fill-opacity="0.65" font-family="ui-monospace,Menlo,monospace" font-size="11" font-weight="700">5. OUTPUT</text>
+<rect x="24" y="20" width="690" height="62" rx="10" fill="#0f172a" fill-opacity="0.88" stroke="#334155"/>
+<text x="42" y="47" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="18" font-weight="700">Wave2BE2ERanker (T2-1 5-Span ESMM) — 3D Architecture</text>
+<text x="42" y="68" fill="#94a3b8" font-family="ui-monospace,Menlo,monospace" font-size="12">1,399,353 Total Params · 1,157,241 Per-Request · 1,231 Formulations · 5 Horizons (1d..60d)</text>
+<rect x="980" y="20" width="436" height="62" rx="10" fill="#0f172a" fill-opacity="0.88" stroke="#334155"/>
+<text x="998" y="46" fill="#34d399" font-family="ui-monospace,Menlo,monospace" font-size="12.5" font-weight="700">Val (16,623): Recall@10 82.09% · NDCG@10 0.6561</text>
+<text x="998" y="68" fill="#38bdf8" font-family="ui-monospace,Menlo,monospace" font-size="12">Pure Unseen@10 47.9% · Gate ROC-AUC 0.8803 · 0.24ms/u</text>
+<path d="M 352.8 383.4 Q 349.1 414.8 342.8 467.3" fill="none" stroke="#a78bfa" stroke-opacity="0.62" stroke-width="2.3" stroke-dasharray="6,5"/>
+<circle cx="348.4" cy="420.1" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 342.8 467.3 Q 387.2 500.7 426.0 550.4" fill="none" stroke="#38bdf8" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="385.8" cy="504.8" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 342.8 467.3 Q 480.9 420.3 629.0 391.2" fill="none" stroke="#38bdf8" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="483.4" cy="424.8" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 342.8 467.3 Q 553.2 492.6 767.1 539.5" fill="none" stroke="#f59e0b" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="554.1" cy="498.0" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 433.2 469.1 Q 480.2 465.2 530.3 481.1" fill="none" stroke="#38bdf8" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="481.0" cy="470.2" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 426.0 550.4 Q 477.1 507.1 530.3 481.1" fill="none" stroke="#38bdf8" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="477.6" cy="511.4" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 331.9 558.6 Q 382.7 544.0 426.0 550.4" fill="none" stroke="#2dd4bf" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="380.8" cy="549.3" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 331.9 558.6 Q 542.0 455.4 775.7 363.5" fill="none" stroke="#2dd4bf" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="547.9" cy="458.2" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 331.9 558.6 Q 612.0 429.6 942.5 301.7" fill="none" stroke="#2dd4bf" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="624.6" cy="429.9" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 530.3 481.1 Q 577.7 427.9 629.0 391.2" fill="none" stroke="#818cf8" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="578.7" cy="432.0" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 530.3 481.1 Q 646.6 499.4 767.1 539.5" fill="none" stroke="#f59e0b" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="647.7" cy="504.8" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 530.3 481.1 Q 747.2 475.4 991.9 491.7" fill="none" stroke="#eab308" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="754.2" cy="480.9" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 629.0 391.2 Q 700.1 366.7 775.7 363.5" fill="none" stroke="#34d399" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="701.2" cy="372.0" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 775.7 363.5 Q 856.2 321.9 942.5 301.7" fill="none" stroke="#34d399" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="857.6" cy="327.3" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 775.7 363.5 Q 953.4 354.6 1148.3 369.6" fill="none" stroke="#34d399" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="957.7" cy="360.6" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 767.1 539.5 Q 937.7 451.6 1148.3 369.6" fill="none" stroke="#fbbf24" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="947.7" cy="453.1" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 942.5 301.7 Q 1042.7 323.1 1148.3 369.6" fill="none" stroke="#4ade80" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="1044.1" cy="329.4" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<path d="M 991.9 491.7 Q 1064.0 422.4 1148.3 369.6" fill="none" stroke="#facc15" stroke-opacity="0.62" stroke-width="2.3"/>
+<circle cx="1067.0" cy="426.5" r="3.4" fill="#ffffff" filter="url(#glow)"/>
+<polygon points="412.1,507.0 489.1,495.2 492.5,447.5 416.5,460.8" fill="rgb(10,118,167)" fill-opacity="0.90" stroke="rgb(20,239,255)" stroke-width="1.2"/>
+<polygon points="372.4,491.4 412.1,507.0 416.5,460.8 377.6,443.2" fill="rgb(9,109,154)" fill-opacity="0.90" stroke="rgb(20,239,255)" stroke-width="1.2"/>
+<polygon points="377.6,443.2 416.5,460.8 492.5,447.5 455.9,428.6" fill="rgb(14,160,225)" fill-opacity="0.90" stroke="rgb(20,239,255)" stroke-width="1.2"/>
+<text x="435.9" y="433.8" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">Customer Token 0</text>
+<text x="433.2" y="465.1" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">BGE-M3 + City/Reg/Ind</text>
+<text x="433.2" y="479.1" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">+ CUST_11 · 211K</text>
+<polygon points="404.7,584.4 483.5,575.1 486.7,529.2 408.9,540.0" fill="rgb(1,95,143)" fill-opacity="0.90" stroke="rgb(3,191,255)" stroke-width="1.2"/>
+<polygon points="363.6,572.2 404.7,584.4 408.9,540.0 368.6,525.8" fill="rgb(1,88,132)" fill-opacity="0.90" stroke="rgb(3,191,255)" stroke-width="1.2"/>
+<polygon points="368.6,525.8 408.9,540.0 486.7,529.2 448.8,514.0" fill="rgb(2,128,192)" fill-opacity="0.90" stroke="rgb(3,191,255)" stroke-width="1.2"/>
+<text x="428.6" y="515.6" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">32-Event SEQ_10</text>
+<text x="426.0" y="546.4" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">v_bn[seq] + Pos/Type</text>
+<text x="426.0" y="560.4" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">+ Live 5-Span Status</text>
+<polygon points="333.0,425.4 413.7,409.3 418.2,363.2 338.5,380.8" fill="rgb(100,66,177)" fill-opacity="0.90" stroke="rgb(202,133,255)" stroke-width="1.2"/>
+<polygon points="285.6,404.1 333.0,425.4 338.5,380.8 292.1,357.6" fill="rgb(92,61,163)" fill-opacity="0.90" stroke="rgb(202,133,255)" stroke-width="1.2"/>
+<polygon points="292.1,357.6 338.5,380.8 418.2,363.2 374.2,338.1" fill="rgb(134,89,238)" fill-opacity="0.90" stroke="rgb(202,133,255)" stroke-width="1.2"/>
+<text x="356.4" y="348.5" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">ProductTower (Offline)</text>
+<text x="352.8" y="379.4" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">BGE-M3 1024D + 65D Specs</text>
+<text x="352.8" y="393.4" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">242K params · Cached</text>
+<polygon points="504.3,546.8 597.2,534.8 600.6,436.6 510.4,452.1" fill="rgb(71,73,173)" fill-opacity="0.90" stroke="rgb(144,148,255)" stroke-width="1.2"/>
+<polygon points="456.2,528.1 504.3,546.8 510.4,452.1 464.2,428.0" fill="rgb(66,68,160)" fill-opacity="0.90" stroke="rgb(144,148,255)" stroke-width="1.2"/>
+<polygon points="464.2,428.0 510.4,452.1 600.6,436.6 558.3,410.5" fill="rgb(96,99,233)" fill-opacity="0.90" stroke="rgb(144,148,255)" stroke-width="1.2"/>
+<text x="533.6" y="420.3" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">2-Layer Memory Transformer</text>
+<text x="530.3" y="477.1" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">33 Tokens (T0 + 32 Hist)</text>
+<text x="530.3" y="491.1" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">d=128 · 8H · FFN=384 · 331K</text>
+<polygon points="323.1,505.0 405.6,491.7 410.0,447.6 328.4,462.5" fill="rgb(40,136,178)" fill-opacity="0.90" stroke="rgb(81,255,255)" stroke-width="1.2"/>
+<polygon points="273.8,487.5 323.1,505.0 328.4,462.5 280.1,442.9" fill="rgb(37,125,164)" fill-opacity="0.90" stroke="rgb(81,255,255)" stroke-width="1.2"/>
+<polygon points="280.1,442.9 328.4,462.5 410.0,447.6 364.2,426.4" fill="rgb(54,183,240)" fill-opacity="0.90" stroke="rgb(81,255,255)" stroke-width="1.2"/>
+<text x="346.3" y="433.0" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">Precomputed v_bn</text>
+<text x="342.8" y="463.3" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">1,231 × 128D L2-Norm</text>
+<text x="342.8" y="477.3" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">0 ms per live request</text>
+<polygon points="720.5,586.3 845.0,573.7 842.1,508.1 720.2,523.6" fill="rgb(176,113,8)" fill-opacity="0.90" stroke="rgb(255,229,16)" stroke-width="1.2"/>
+<polygon points="689.9,571.8 720.5,586.3 720.2,523.6 690.2,505.8" fill="rgb(162,105,7)" fill-opacity="0.90" stroke="rgb(255,229,16)" stroke-width="1.2"/>
+<polygon points="690.2,505.8 720.2,523.6 842.1,508.1 817.9,488.4" fill="rgb(237,153,11)" fill-opacity="0.90" stroke="rgb(255,229,16)" stroke-width="1.2"/>
+<text x="766.3" y="494.3" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">OptionAUnseenHead</text>
+<text x="767.1" y="535.5" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">Dedicated 8H Unseen Attn</text>
+<text x="767.1" y="549.5" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">+ 5-Span MLP · 267K (47.9%)</text>
+<polygon points="312.0,593.8 396.6,583.8 401.2,537.1 317.6,548.8" fill="rgb(14,132,119)" fill-opacity="0.90" stroke="rgb(29,255,241)" stroke-width="1.2"/>
+<polygon points="260.7,580.6 312.0,593.8 317.6,548.8 267.3,533.4" fill="rgb(13,122,110)" fill-opacity="0.90" stroke="rgb(29,255,241)" stroke-width="1.2"/>
+<polygon points="267.3,533.4 317.6,548.8 401.2,537.1 353.5,520.3" fill="rgb(19,178,161)" fill-opacity="0.90" stroke="rgb(29,255,241)" stroke-width="1.2"/>
+<text x="335.6" y="522.5" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">v5 Log-Normal 5-Span</text>
+<text x="331.9" y="554.6" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">EWMA Fenton-Wilkinson</text>
+<text x="331.9" y="568.6" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">1d..60d · EB Priors</text>
+<polygon points="595.2,441.7 699.3,424.1 699.4,365.3 597.3,385.1" fill="rgb(11,133,93)" fill-opacity="0.90" stroke="rgb(23,255,187)" stroke-width="1.2"/>
+<polygon points="556.1,418.1 595.2,441.7 597.3,385.1 559.1,358.5" fill="rgb(11,123,86)" fill-opacity="0.90" stroke="rgb(23,255,187)" stroke-width="1.2"/>
+<polygon points="559.1,358.5 597.3,385.1 699.4,365.3 665.7,336.2" fill="rgb(15,179,125)" fill-opacity="0.90" stroke="rgb(23,255,187)" stroke-width="1.2"/>
+<text x="630.0" y="349.2" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">8-Head Biased Cross-Attn</text>
+<text x="629.0" y="387.2" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">Pure-Q (Q=v_bn) × Full-43</text>
+<text x="629.0" y="401.2" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">+ O(C) RCR · 72K</text>
+<polygon points="939.2,535.3 1066.8,520.9 1060.5,466.5 935.2,483.1" fill="rgb(168,128,6)" fill-opacity="0.90" stroke="rgb(255,255,12)" stroke-width="1.2"/>
+<polygon points="921.2,517.6 939.2,535.3 935.2,483.1 917.4,462.7" fill="rgb(155,119,5)" fill-opacity="0.90" stroke="rgb(255,255,12)" stroke-width="1.2"/>
+<polygon points="917.4,462.7 935.2,483.1 1060.5,466.5 1049.4,444.1" fill="rgb(226,173,8)" fill-opacity="0.90" stroke="rgb(255,255,12)" stroke-width="1.2"/>
+<text x="988.6" y="451.4" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">esmm_unseen_gate_head</text>
+<text x="991.9" y="487.7" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">p(any_unseen | order)</text>
+<text x="991.9" y="501.7" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">5 Spans · 15D→5 · 2.1K</text>
+<polygon points="733.6,418.3 850.8,398.4 847.7,336.5 733.0,358.8" fill="rgb(4,108,75)" fill-opacity="0.90" stroke="rgb(7,218,152)" stroke-width="1.2"/>
+<polygon points="700.9,391.6 733.6,418.3 733.0,358.8 701.0,328.9" fill="rgb(3,99,70)" fill-opacity="0.90" stroke="rgb(7,218,152)" stroke-width="1.2"/>
+<polygon points="701.0,328.9 733.0,358.8 847.7,336.5 821.7,303.6" fill="rgb(5,145,102)" fill-opacity="0.90" stroke="rgb(7,218,152)" stroke-width="1.2"/>
+<text x="774.7" y="319.6" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">Main 5-Span FiLM MLP</text>
+<text x="775.7" y="359.5" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">[384→192→96] + 5-Span FiLM</text>
+<text x="775.7" y="373.5" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">268K · Val R@10 82.09%</text>
+<polygon points="887.3,360.9 1025.1,335.8 1018.4,274.3 883.6,301.9" fill="rgb(24,141,67)" fill-opacity="0.90" stroke="rgb(49,255,136)" stroke-width="1.2"/>
+<polygon points="864.1,330.0 887.3,360.9 883.6,301.9 860.7,267.9" fill="rgb(23,131,62)" fill-opacity="0.90" stroke="rgb(49,255,136)" stroke-width="1.2"/>
+<polygon points="860.7,267.9 883.6,301.9 1018.4,274.3 1003.4,236.5" fill="rgb(33,191,91)" fill-opacity="0.90" stroke="rgb(49,255,136)" stroke-width="1.2"/>
+<text x="939.3" y="257.7" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">esmm_order_gate_head</text>
+<text x="942.5" y="297.7" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">p_purchase (5 Spans · 18D→5)</text>
+<text x="942.5" y="311.7" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">2.3K · AUC 0.880 · 0.24ms/u</text>
+<polygon points="1088.1,446.4 1234.1,426.2 1216.4,325.7 1075.9,350.0" fill="rgb(169,52,110)" fill-opacity="0.90" stroke="rgb(255,104,222)" stroke-width="1.2"/>
+<polygon points="1076.2,416.2 1088.1,446.4 1075.9,350.0 1063.5,313.5" fill="rgb(156,48,101)" fill-opacity="0.90" stroke="rgb(255,104,222)" stroke-width="1.2"/>
+<polygon points="1063.5,313.5 1075.9,350.0 1216.4,325.7 1214.5,285.3" fill="rgb(228,70,148)" fill-opacity="0.90" stroke="rgb(255,104,222)" stroke-width="1.2"/>
+<polygon points="1234.1,426.2 1233.6,392.6 1214.5,285.3 1216.4,325.7" fill="rgb(144,44,93)" fill-opacity="0.90" stroke="rgb(255,104,222)" stroke-width="1.2"/>
+<text x="1139.5" y="306.0" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,Inter,sans-serif" font-size="13" font-weight="700">ESMM Joint &amp; Pack Resolver</text>
+<text x="1148.3" y="365.6" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">5-Span Joint + Platt 1d</text>
+<text x="1148.3" y="379.6" text-anchor="middle" fill="#e2e8f0" fill-opacity="0.92" font-family="ui-monospace,Menlo,monospace" font-size="10.5">+ Causal SKU · 15 ms CPU</text>
+<rect x="24" y="778" width="1392" height="42" rx="8" fill="#0f172a" fill-opacity="0.88" stroke="#334155"/>
+<rect x="44" y="793" width="11" height="11" rx="2" fill="#8b5cf6"/>
+<text x="61" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">Offline ProductTower (242K, 0 ms live)</text>
+<rect x="272" y="793" width="11" height="11" rx="2" fill="#38bdf8"/>
+<text x="289" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">Inputs &amp; Shared v_bn (128D)</text>
+<rect x="500" y="793" width="11" height="11" rx="2" fill="#6366f1"/>
+<text x="517" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">2-Layer Memory Transformer (331K)</text>
+<rect x="728" y="793" width="11" height="11" rx="2" fill="#10b981"/>
+<text x="745" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">Main Repeat + Buy-Now Order Gate (343K)</text>
+<rect x="956" y="793" width="11" height="11" rx="2" fill="#f59e0b"/>
+<text x="973" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">Option A Cross-Sell Unseen (269K)</text>
+<rect x="1184" y="793" width="11" height="11" rx="2" fill="#ec4899"/>
+<text x="1201" y="803" fill="#cbd5e1" font-family="-apple-system,Inter,sans-serif" font-size="11.5">5-Span ESMM Joint + Pack SKU</text>
+</svg>

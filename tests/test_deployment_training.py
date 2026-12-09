@@ -714,3 +714,460 @@ def test_full_size_t2_1_model_checkpoint_bundle_and_smoke_verify(tmp_path: Path)
     )
     assert manifest["smoke_test"]["passed"] is True
     assert manifest["precomputed_v_bn"]["calibrated"]["shape"] == [104, 128]
+
+
+def test_deployment_live_inference_engine_parity_hot_reload_cli_and_http(tmp_path: Path) -> None:
+    """End-to-end synthetic test of `DeploymentLiveInferenceEngine`, `_LiveExtraCand5Engine` exact parity,
+    selection switching, hot-reload across releases, CLI `infer`, and REST HTTP endpoints."""
+    import http.client
+    import threading
+
+    from recommender.deployment_training import (
+        DeploymentLiveInferenceEngine,
+        create_deployment_server,
+    )
+    from recommender.experiments.v2_full.extra_features import compute_extra_cand_5_arrays
+
+    fx = _build_synthetic_erp_fixture(tmp_path)
+    prepared_root = tmp_path / "deploy_prepared"
+    ckpt_dir = tmp_path / "deploy_ckpts" / "v2_full_202612"
+    release_root = tmp_path / "release"
+    enc = _CountingFakeEncoder()
+
+    prepare_full_deployment_dataset(
+        allow_full_data_deployment=True,
+        items_path=fx["items"],
+        customers_path=fx["customers"],
+        cleaned_csv_path=fx["cleaned"],
+        commercial_parquet_path=fx["commercial"],
+        interim_root=tmp_path / "deploy_interim",
+        prepared_root=prepared_root,
+        seed_company_text_parquet=None,
+        cutoff_date=None,
+        neg_to_pos_ratio=1.0,
+        min_pool_size=100,
+        seed=42,
+        max_workers=1,
+        encoder_loader=lambda: enc,
+        bn_static_builder=_fake_bn_static_builder,
+    )
+    ds = load_full_deployment_dataset(prepared_root, verify_checksums=True)
+    train_deployment_model(
+        ds,
+        allow_full_data_deployment=True,
+        release_id="v2_full_202612",
+        recipe_name="t2_1",
+        out_dir=ckpt_dir,
+        device="cpu",
+        amp=False,
+        compile_model=False,
+        gpu_resident_data="off",
+        epochs_override=4,
+        batch_size_override=32,
+        save_epochs_override={1: "best_calibrated.pt", 2: "best_discovery.pt", 4: "best_ndcg.pt"},
+        stop_after_last_save=True,
+        num_workers=0,
+        model_cfg_overrides={
+            "d_model": 32,
+            "num_heads": 4,
+            "memory_layers": 1,
+            "memory_ffn_dim": 64,
+            "mlp_widths": [64, 32],
+            "attr_emb_dim": 8,
+        },
+    )
+    build_release_bundle(
+        release_id="v2_full_202612",
+        checkpoint_dir=ckpt_dir,
+        prepared_root=prepared_root,
+        release_root=release_root,
+        primary_selection="ndcg",
+        overwrite=False,
+        verify=True,
+    )
+    activate_release_pointer(release_root=release_root, release_id="v2_full_202612", primary_selection="ndcg")
+
+    live_enc = _CountingFakeEncoder()
+    engine = DeploymentLiveInferenceEngine(
+        release_root=release_root,
+        items_path=fx["items"],
+        customers_path=fx["customers"],
+        cleaned_csv_path=fx["cleaned"],
+        commercial_parquet_path=fx["commercial"],
+        device="cpu",
+        verify_checksums=True,
+        lazy_text_encoder=True,
+        encoder_loader=lambda: live_enc,
+    )
+    assert engine.release_id == "v2_full_202612"
+    assert engine.active_selection == "ndcg"
+    assert engine.active_epoch == 4
+    assert engine.n_bn == 104
+    assert engine.health_payload()["status"] == "ok"
+
+    # 1. Exact parity check: _LiveExtraCand5Engine vs batch compute_extra_cand_5_arrays
+    from recommender.sequences import PURCHASE_DATE_ORIGIN
+
+    q_day = int((pd.Timestamp("2026-09-01") - PURCHASE_DATE_ORIGIN).days)
+    live_e5 = engine._extra5_engine.build_for_customer("CUST_000", q_day)
+    reg_map = {str(cid): int(engine._profiles.get(cid, {}).get("region_id", 0)) for cid in engine._profiles}
+    ind_map = {str(cid): int(engine._profiles.get(cid, {}).get("industry_id", 0)) for cid in engine._profiles}
+    ref_e5 = compute_extra_cand_5_arrays(
+        commercial_events=engine.commercial_raw,
+        universe=engine.universe,
+        customer_region_map=reg_map,
+        customer_industry_map=ind_map,
+        splits={"probe": {"customer_ids": ["CUST_000"], "prediction_days": torch.tensor([float(q_day)])}},
+        test_start=pd.Timestamp("2027-01-01"),
+    )["probe"][0].astype(np.float32)
+    assert np.allclose(live_e5, ref_e5, atol=1e-3)
+
+    # 2. Live inference on future date (> cutoff), backward historical date, cold-start customer, and all modes
+    res_future = engine.live_infer("CUST_000", as_of_date="2026-12-09", mode="blended", sort_by="1d", top_k=10)
+    assert res_future["release_info"]["release_id"] == "v2_full_202612"
+    assert res_future["release_info"]["selection"] == "ndcg"
+    assert len(res_future["predictions"]) == 10
+    assert res_future["customer_readiness"]["platt_calibrated_1d_order_prob"] is not None
+    assert all(0.0 <= float(v) <= 1.0 for v in res_future["customer_readiness"]["probs_disjoint"].values() if v is not None)
+    assert len(live_enc.encoded_texts) == 1  # encoded CUST_000 once and cached!
+
+    res_back = engine.live_infer("CUST_000", as_of_date="2026-05-01", mode="pure_unseen", sort_by="1_7d", top_k=8)
+    assert len(res_back["predictions"]) == 8
+    assert all(not p["is_repeat_candidate"] for p in res_back["predictions"])
+    assert all(h["date"] < "2026-05-01" for h in res_back["prior_history"])
+    assert len(live_enc.encoded_texts) == 1  # cache hit!
+
+    res_cold = engine.live_infer("BRAND_NEW_CO_999", as_of_date="2026-12-09", mode="blended", top_k=5)
+    assert res_cold["customer"]["is_first_observed"] is True
+    assert len(res_cold["predictions"]) == 5
+
+    # 3. Selection switching + batch inference + hot-reload on ACTIVE_RELEASE swap
+    sw = engine.switch_selection("discovery")
+    assert sw["selection"] == "discovery" and sw["epoch"] == 2
+    batch_out = engine.predict_batch([{"customer_id": "CUST_000", "top_k": 3}, {"customer_id": "CUST_001", "top_k": 3}])
+    assert len(batch_out) == 2 and all(len(r["predictions"]) == 3 for r in batch_out)
+
+    build_release_bundle(
+        release_id="v2_full_202702",
+        checkpoint_dir=ckpt_dir,
+        prepared_root=prepared_root,
+        release_root=release_root,
+        primary_selection="ndcg",
+        overwrite=False,
+        verify=True,
+    )
+    activate_release_pointer(release_root=release_root, release_id="v2_full_202702", primary_selection="ndcg")
+    rel_info = engine.reload_if_changed(selection="ndcg")
+    assert rel_info["reloaded"] is True
+    assert rel_info["previous_release_id"] == "v2_full_202612"
+    assert engine.release_id == "v2_full_202702"
+
+    # 4. REST API HTTP server verification (direct loopback via http.client, bypassing proxies)
+    srv = create_deployment_server(engine, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/health")
+        r_health = conn.getresponse()
+        assert r_health.status == 200
+        assert json.loads(r_health.read())["release_id"] == "v2_full_202702"
+
+        conn.request("GET", "/api/meta")
+        r_meta = conn.getresponse()
+        assert r_meta.status == 200
+        meta = json.loads(r_meta.read())
+        assert meta["supports_live_inference"] is True and meta["test_baskets_total"] == 0
+        assert meta["supports_buy_now_radar"] is True
+
+        conn.request("GET", "/api/companies?q=CUST_000&limit=5")
+        r_comp = conn.getresponse()
+        assert r_comp.status == 200
+        comp_body = json.loads(r_comp.read())
+        assert comp_body["total"] >= 1 and comp_body["active_buyers"] >= 1
+
+        conn.request("GET", "/api/live_infer?customer_id=CUST_000&as_of=2026-12-09&top_k=5")
+        r_inf = conn.getresponse()
+        assert r_inf.status == 200
+        inf_body = json.loads(r_inf.read())
+        assert len(inf_body["predictions"]) == 5
+
+        conn.request("GET", "/api/buy_now?as_of=2026-12-09&active_days=0&sort_by=1d&limit=20")
+        r_bn = conn.getresponse()
+        assert r_bn.status == 200
+        bn_body = json.loads(r_bn.read())
+        assert bn_body["cache_hit"] is False
+        assert bn_body["summary"]["scored_buyers"] >= 1
+        assert len(bn_body["buyers"]) >= 1
+        # Exact bit-parity between separated forward_order_gate_only and full live_infer for CUST_000
+        c0_rows = [b for b in bn_body["buyers"] if b["customer_id"] == "CUST_000"]
+        assert len(c0_rows) == 1
+        assert c0_rows[0]["probs_disjoint"] == inf_body["customer_readiness"]["probs_disjoint"]
+        assert c0_rows[0]["probs_cumulative"] == inf_body["customer_readiness"]["probs_cumulative"]
+        assert c0_rows[0]["platt_1d_prob"] == inf_body["customer_readiness"]["platt_calibrated_1d_order_prob"]
+
+        # Second call with different sort & search query hits the cache
+        conn.request("GET", "/api/buy_now?as_of=2026-12-09&active_days=0&sort_by=1_7d&q=CUST_000&limit=5")
+        r_bn2 = conn.getresponse()
+        assert r_bn2.status == 200
+        bn_body2 = json.loads(r_bn2.read())
+        assert bn_body2["cache_hit"] is True
+        assert bn_body2["total_matched"] == 1 and bn_body2["buyers"][0]["customer_id"] == "CUST_000"
+
+        payload = json.dumps({"requests": [{"customer_id": "CUST_000", "top_k": 4}]}).encode("utf-8")
+        conn.request("POST", "/api/live_infer", body=payload, headers={"Content-Type": "application/json"})
+        r_post = conn.getresponse()
+        assert r_post.status == 200
+        assert len(json.loads(r_post.read())["results"][0]["predictions"]) == 4
+
+        conn.request("POST", "/api/shutdown", body=b"{}", headers={"Content-Type": "application/json"})
+        assert conn.getresponse().status == 403
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4b. Verify companion train-split validation_engine integration (/api/meta merge, /api/case, /api/val_buy_now)
+    class _StubValEngine:
+        n_cases = 3
+        esmm_order_gate = True
+        filter_indices = {"any": [0, 1, 2], "returning": [0, 2], "first_observed": [1], "has_new": [0], "multi_item": [2]}
+
+        def metadata_payload(self) -> dict:
+            return {
+                "active_variant": "t2_1_train_split_stub",
+                "active_epoch": 4,
+                "checkpoint_kind": "ndcg",
+                "num_base_names": 104,
+                "test_date_range": ["2026-02-02", "2026-06-30"],
+                "filter_counts": {k: len(v) for k, v in self.filter_indices.items()},
+                "cohort_counts": {"returning_baskets": 2, "first_observed_baskets": 1},
+                "supports_ranking_modes": True,
+                "ranking_modes": [{"value": "blended", "label": "Blended"}],
+                "val_metrics": {"bn_recall@10": 0.8209, "bn_ndcg@10": 0.6561, "true_new_bn_hits@10": 10, "true_new_bn_targets": 20},
+            }
+
+        def evaluate_case(self, idx: int, mode: str = "blended") -> dict:
+            return {"case_idx": idx, "ranking_mode": mode, "prediction_date": "2026-05-14"}
+
+        def backtest_buy_now_on_val_date(self, *, as_of_date=None, active_within_days=90, sort_by="1d", query="", limit=100) -> dict:
+            return {"as_of_date": as_of_date or "2026-05-14", "backtest_metrics": {"roc_auc_1d": 0.81}, "buyers": []}
+
+    srv_v = create_deployment_server(
+        engine, validation_engine=_StubValEngine(), host="127.0.0.1", port=0, allow_web_shutdown=True
+    )
+    port_v = srv_v.server_address[1]
+    t_v = threading.Thread(target=srv_v.serve_forever, daemon=True)
+    t_v.start()
+    try:
+        conn_v = http.client.HTTPConnection("127.0.0.1", port_v, timeout=10)
+        conn_v.request("GET", "/api/meta")
+        meta_v = json.loads(conn_v.getresponse().read())
+        assert meta_v["test_baskets_total"] == 3
+        assert meta_v["supports_web_shutdown"] is True
+        assert meta_v["validation_model_info"]["train_cutoff"] == "2026-02-01"
+        assert meta_v["validation_model_info"]["supports_val_buy_now_backtest"] is True
+        conn_v.request("GET", "/api/case?idx=2&mode=blended")
+        assert json.loads(conn_v.getresponse().read())["case_idx"] == 2
+        conn_v.request("GET", "/api/val_buy_now?as_of=2026-05-14&active_days=90&limit=10")
+        assert json.loads(conn_v.getresponse().read())["backtest_metrics"]["roc_auc_1d"] == 0.81
+        conn_v.request("POST", "/api/shutdown", body=b"{}", headers={"Content-Type": "application/json"})
+        r_sd = conn_v.getresponse()
+        assert r_sd.status == 200
+        assert json.loads(r_sd.read())["status"] == "shutting_down"
+        conn_v.close()
+        t_v.join(timeout=5.0)
+        assert not t_v.is_alive()
+    finally:
+        srv_v.shutdown()
+        srv_v.server_close()
+
+    # 5. CLI `infer` and `buy-now` smoke tests
+    assert (
+        cli_main(
+            [
+                "infer",
+                "--release-root",
+                str(release_root),
+                "--items-path",
+                str(fx["items"]),
+                "--customers-path",
+                str(fx["customers"]),
+                "--cleaned-csv-path",
+                str(fx["cleaned"]),
+                "--commercial-parquet-path",
+                str(fx["commercial"]),
+                "--device",
+                "cpu",
+                "--no-lazy-text",
+                "--customer-id",
+                "CUST_000",
+                "--as-of",
+                "2026-12-09",
+                "--top-k",
+                "5",
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli_main(
+            [
+                "buy-now",
+                "--release-root",
+                str(release_root),
+                "--items-path",
+                str(fx["items"]),
+                "--customers-path",
+                str(fx["customers"]),
+                "--cleaned-csv-path",
+                str(fx["cleaned"]),
+                "--commercial-parquet-path",
+                str(fx["commercial"]),
+                "--device",
+                "cpu",
+                "--no-lazy-text",
+                "--as-of",
+                "2026-12-09",
+                "--active-days",
+                "0",
+                "--limit",
+                "5",
+            ]
+        )
+        == 0
+    )
+
+
+def test_forward_order_gate_only_exact_parity() -> None:
+    """Verify `Wave2BE2ERanker.forward_order_gate_only` matches full `forward()` `< 1e-5`
+    even with heterogeneous seen counts `K`, padding, and blocked historical SKUs."""
+    from recommender.experiments.v2_full.wave2b_models import Wave2BE2ERanker
+
+    torch.manual_seed(7)
+    n_bn = 48
+    bsz = 4
+    seq_len = 16
+    model = Wave2BE2ERanker(
+        product_attr_vocab_sizes={
+            "category": 8,
+            "subcategory": 10,
+            "business_line": 6,
+            "tier": 4,
+            "unit": 4,
+            "country_of_origin": 4,
+        },
+        num_cities=8,
+        num_regions=4,
+        num_industries=6,
+        num_demand_features=16,
+        num_customer_features=11,
+        num_candidate_features=43,
+        num_pairwise_bias_features=43,
+        pure_v_query=True,
+        option_a_unseen_head=True,
+        text_dim=32,
+        d_model=32,
+        num_heads=4,
+        memory_layers=2,
+        memory_ffn_dim=64,
+        mlp_widths=(64, 32),
+        attr_emb_dim=8,
+        max_seq_len=seq_len,
+        num_item_future_horizons=4,
+        num_cust_cycle_horizons=0,
+        cust_mlp_feature_indices=(7, 8, 9, 10),
+        span_replenishment_enabled=True,
+        esmm_order_gate=True,
+        seed=7,
+    )
+    model.eval()
+
+    v_bn = torch.nn.functional.normalize(torch.randn(n_bn, 32), dim=-1)
+    company_text = torch.randn(bsz, 32)
+    city_id = torch.randint(0, 8, (bsz,))
+    region_id = torch.randint(0, 4, (bsz,))
+    industry_id = torch.randint(0, 6, (bsz,))
+    cust_f = torch.rand(bsz, 11)
+    cust_span = torch.rand(bsz, 5, 4)
+
+    cand_f = torch.rand(bsz, n_bn, 43)
+    cand_f[:, :, 0] = 0.0  # mark all unseen first
+    cand_mask = torch.ones(bsz, n_bn, dtype=torch.bool)
+    item_repl = torch.zeros(bsz, n_bn, 4)
+
+    seq = torch.zeros(bsz, seq_len, 9)
+    att = torch.zeros(bsz, seq_len, dtype=torch.long)
+    spids = torch.zeros(bsz, seq_len, dtype=torch.long)
+    sdates = torch.zeros(bsz, seq_len)
+    pred_day = torch.full((bsz,), 1000.0)
+
+    seen_lists = [[2, 5, 11], [0, 3, 7, 14, 29, 41], [9], [4, 10, 15, 22]]
+    k_max = max(len(x) for x in seen_lists)
+    sidx = torch.zeros(bsz, k_max, dtype=torch.long)
+    smask = torch.zeros(bsz, k_max, dtype=torch.bool)
+    scand = torch.zeros(bsz, k_max, 43)
+    srepl = torch.zeros(bsz, k_max, 4)
+    slocal = torch.zeros(bsz, seq_len, dtype=torch.long)
+
+    for b, sl in enumerate(seen_lists):
+        # Block the first seen SKU for b==1 to test blocked historical SKU parity!
+        for j, bn_i in enumerate(sl):
+            cand_f[b, bn_i, 0] = 1.0
+            rp = torch.tensor([15.0 + j, 20.0 + j, 0.7, 1.1])
+            item_repl[b, bn_i] = rp
+            is_elig = not (b == 1 and j == 0)
+            cand_mask[b, bn_i] = is_elig
+            sidx[b, j] = bn_i
+            smask[b, j] = is_elig
+            scand[b, j] = cand_f[b, bn_i]
+            srepl[b, j] = rp
+        for t_i, bn_i in enumerate(sl):
+            att[b, t_i] = 1
+            spids[b, t_i] = bn_i + 1
+            slocal[b, t_i] = t_i + 1
+            sdates[b, t_i] = (950.0 + t_i * 5.0) / 365.25
+            seq[b, t_i, :8] = torch.rand(8)
+            seq[b, t_i, 8] = 1.0
+
+    with torch.no_grad():
+        full_out = model(
+            company_text_embedding=company_text,
+            city_id=city_id,
+            region_id=region_id,
+            industry_id=industry_id,
+            customer_features=cust_f,
+            sequence=seq,
+            attention_mask=att,
+            seq_product_ids=spids,
+            seq_purchase_dates=sdates,
+            prediction_day=pred_day,
+            candidate_features=cand_f,
+            candidate_mask=cand_mask,
+            cust_span_feats=cust_span,
+            item_repl_params=item_repl,
+            precomputed_v_bn=v_bn,
+            return_aux=False,
+        )
+        gate_out = model.forward_order_gate_only(
+            company_text_embedding=company_text,
+            city_id=city_id,
+            region_id=region_id,
+            industry_id=industry_id,
+            customer_features=cust_f,
+            sequence=seq,
+            attention_mask=att,
+            seq_product_ids=spids,
+            seq_seen_local_ids=slocal,
+            seq_purchase_dates=sdates,
+            prediction_day=pred_day,
+            seen_bn_indices=sidx,
+            seen_candidate_features=scand,
+            seen_candidate_mask=smask,
+            cust_span_feats=cust_span,
+            seen_item_repl_params=srepl,
+            precomputed_v_bn=v_bn,
+        )
+    diff = (full_out["esmm_order_logits"] - gate_out["esmm_order_logits"]).abs().max().item()
+    assert diff < 1e-5, f"forward_order_gate_only diverged from full forward by {diff}"

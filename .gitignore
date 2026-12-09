@@ -17,6 +17,7 @@ private/
 runs/
 artifacts/
 checkpoints/
+dist/
 exports/
 release/
 config.local.yaml

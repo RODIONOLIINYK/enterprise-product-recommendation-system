@@ -2587,6 +2587,284 @@ class Wave2BE2ERanker(_Wave2BCandidateAttention):
             "prm_base_unseen_horizon_logits": prm_base_unseen_horizon_logits if return_aux else None,
         }
 
+    @torch.no_grad()
+    def forward_order_gate_only(
+        self,
+        *,
+        company_text_embedding: torch.Tensor,
+        city_id: torch.Tensor,
+        region_id: torch.Tensor,
+        industry_id: torch.Tensor,
+        customer_features: torch.Tensor,
+        sequence: torch.Tensor,
+        attention_mask: torch.Tensor,
+        seq_product_ids: torch.Tensor,
+        seq_seen_local_ids: torch.Tensor,
+        seq_purchase_dates: torch.Tensor,
+        prediction_day: torch.Tensor,
+        seen_bn_indices: torch.Tensor,
+        seen_candidate_features: torch.Tensor,
+        seen_candidate_mask: torch.Tensor,
+        cust_span_feats: torch.Tensor,
+        seen_item_repl_params: torch.Tensor,
+        precomputed_v_bn: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Fast exact separated `p_purchase` inference (`esmm_order_gate_head`) strictly over each buyer's `K` seen items.
+
+        Mathematically identical (`< 1e-5`) to `forward(...)["esmm_order_logits"]` because `esmm_order_gate_head`
+        depends strictly on customer state + seen-item repeat summaries (zero unseen items, zero `OptionAUnseenHead`,
+        zero `esmm_unseen_gate_head`). Reduces candidate slate size from `C = 1,231` to `K ~ 4..19` (~150x smaller).
+        """
+        if not self.esmm_order_gate or self.esmm_order_gate_head is None:
+            raise ValueError("forward_order_gate_only requires esmm_order_gate=True.")
+        if self.main_prm_reranker is not None or self.self_attn_hist_bias:
+            raise ValueError("forward_order_gate_only supports non-PRM / non-hist-bias ESMM rankers (T2-1).")
+
+        b_size = company_text_embedding.size(0)
+        seq_len = attention_mask.size(1)
+        k_slate = seen_candidate_features.size(1)
+        c_total = precomputed_v_bn.size(0)
+        dev = seen_candidate_features.device
+        n_spans = self.num_esmm_spans
+
+        elig_mask = seen_candidate_mask.bool()
+        seen_flag = seen_candidate_features[..., 0] > 0.5
+        seen_active = seen_flag & elig_mask
+
+        item_span_feats: Optional[torch.Tensor] = None
+        item_raw_e: Optional[torch.Tensor] = None
+        cand_f = seen_candidate_features
+        if self.span_replenishment_enabled:
+            item_span_feats, item_raw_e = compute_item_span_feats_from_params_torch(
+                seen_item_repl_params, active_mask=seen_active, return_raw_expected=True
+            )
+            if cand_f.size(-1) >= 43:
+                col4 = item_span_feats[..., 0, 1:2].to(dtype=cand_f.dtype)
+                col42 = item_span_feats[..., 0, 2:3].to(dtype=cand_f.dtype)
+                cf_parts = [cand_f[..., :4], col4, cand_f[..., 5:42], col42]
+                if cand_f.size(-1) > 43:
+                    cf_parts.append(cand_f[..., 43:])
+                cand_f = torch.cat(cf_parts, dim=-1)
+
+        token0_cust = (
+            customer_features.index_select(-1, self._token0_cust_idx)
+            if len(self.token0_cust_indices) != self.num_customer_features
+            else customer_features
+        )
+
+        v_bn = precomputed_v_bn
+        purchase_days = (seq_purchase_dates * DAYS_PER_YEAR).round()
+        age_days = (prediction_day[:, None] - purchase_days).clamp_min(0)
+        age = age_days / (age_days + 90.0)
+
+        z_text = self.cust_text_proj(company_text_embedding)
+        z_tab = self.cust_tab_proj(
+            torch.cat(
+                [
+                    self.city_embedding(city_id),
+                    self.region_embedding(region_id),
+                    self.industry_embedding(industry_id),
+                    token0_cust,
+                ],
+                dim=-1,
+            )
+        )
+        t_0 = (self.token0_fusion(torch.cat([z_text, z_tab], dim=-1)) + self.type_embedding.weight[0]).unsqueeze(1)
+
+        safe_seq_pids = torch.where(
+            (seq_product_ids >= 0) & (seq_product_ids <= c_total),
+            seq_product_ids,
+            torch.zeros_like(seq_product_ids),
+        )
+        v_padded = F.pad(v_bn, (0, 0, 1, 0))
+        t_hist = F.embedding(safe_seq_pids, v_padded, padding_idx=0)
+        t_hist = t_hist + self.pos_embedding[:, :seq_len, :] + self.type_embedding.weight[1]
+
+        m_raw = torch.cat([t_0, t_hist], dim=1)
+        k_mask = F.pad(attention_mask == 0, (1, 0), value=False)
+
+        hist_curr_5: Optional[torch.Tensor] = None
+        if self.span_replenishment_enabled and self.num_hist_extra_status > 0:
+            assert item_span_feats is not None and item_raw_e is not None
+            item_exp_0_60d = (torch.log1p(item_raw_e.sum(dim=-1)) / _LOG1P_10).clamp(0.0, 1.0)
+            item_lapse_now = item_span_feats[..., 0, 2].float()
+            item_due_now = item_span_feats[..., 0, 1].float()
+            item_last10_now = (
+                cand_f[..., 43].float()
+                if cand_f.size(-1) >= 44
+                else torch.zeros((b_size, k_slate), dtype=torch.float32, device=dev)
+            )
+            item_cat_share_now = (
+                cand_f[..., 5].float()
+                if cand_f.size(-1) > 5
+                else torch.zeros((b_size, k_slate), dtype=torch.float32, device=dev)
+            )
+            bn_status_5 = torch.stack(
+                [item_exp_0_60d, item_lapse_now, item_due_now, item_last10_now, item_cat_share_now], dim=-1
+            )  # (B, K, 5)
+            bn_status_pad = F.pad(bn_status_5, (0, 0, 1, 0))  # (B, K+1, 5)
+            safe_local_ids = torch.where(
+                (seq_seen_local_ids >= 0) & (seq_seen_local_ids <= k_slate),
+                seq_seen_local_ids,
+                torch.zeros_like(seq_seen_local_ids),
+            )
+            idx_g = safe_local_ids.unsqueeze(-1).expand(-1, -1, NUM_HIST_SPAN_STATUS_FEATURES)
+            hist_curr_5 = torch.gather(bn_status_pad, 1, idx_g)
+            hist_curr_5 = hist_curr_5 * (attention_mask > 0).unsqueeze(-1).float()
+
+        memory = torch.nan_to_num(self.memory_encoder(m_raw, src_key_padding_mask=k_mask), nan=0.0)
+
+        seq_clean = torch.cat(
+            [
+                sequence[..., :HISTORY_AGE_INDEX],
+                age.to(dtype=sequence.dtype).unsqueeze(-1),
+                sequence[..., HISTORY_AGE_INDEX + 1 :],
+            ],
+            dim=-1,
+        )
+        active_hist_stats = seq_clean.index_select(-1, self._active_seq_stat_idx)
+        if self.span_replenishment_enabled and self.num_hist_extra_status > 0:
+            assert hist_curr_5 is not None
+            active_hist_stats = torch.cat(
+                [active_hist_stats, hist_curr_5.to(dtype=active_hist_stats.dtype)], dim=-1
+            )
+
+        key_statistics = torch.cat(
+            (
+                F.pad(token0_cust[:, None, :], (self.num_hist_key_stats, 0)),
+                F.pad(active_hist_stats, (0, self.num_token0_cust_features)),
+            ),
+            dim=1,
+        )
+
+        # Attend ONLY over each customer's K seen items (zero unseen compute!)
+        safe_seen_idx = seen_bn_indices.clamp(0, max(0, c_total - 1))
+        v_seen = F.embedding(safe_seen_idx, v_bn)  # (B, K, D)
+        z_cand, h_att, _ = self._attend_candidates(
+            v_seen, cand_f, memory, k_mask, key_statistics, return_diagnostics=False, v_shared=None
+        )
+
+        m_dtype = h_att.dtype
+        z_cand_in = z_cand.to(dtype=m_dtype)
+        main_parts = [z_cand_in, h_att, z_cand_in * h_att, cand_f.to(dtype=m_dtype)]
+        if self.num_cust_mlp_features > 0:
+            cust_mlp = (
+                customer_features.index_select(-1, self._cust_mlp_idx)
+                .to(dtype=m_dtype)
+                .unsqueeze(1)
+                .expand(-1, k_slate, -1)
+            )
+            main_parts.append(cust_mlp)
+        if self.span_replenishment_enabled and self.main_static_rel_dim > 0:
+            s_main = (z_cand.float() * h_att.float()).sum(dim=-1) / math.sqrt(float(self.d_model))
+            main_neural_2 = _compute_pool_z_and_gap_max(s_main, seen_active).to(dtype=m_dtype)
+            main_l10_2 = torch.zeros((b_size, k_slate, 2), dtype=m_dtype, device=dev)
+            main_parts.append(main_neural_2)
+            main_parts.append(main_l10_2)
+        static_main = torch.cat(main_parts, dim=-1)
+
+        if self.span_replenishment_enabled:
+            assert item_span_feats is not None and item_raw_e is not None
+            sum_e_h = item_raw_e.sum(dim=1, keepdim=True)
+            max_e_h = item_raw_e.max(dim=1, keepdim=True).values
+            item_expected_share_h = torch.where(
+                sum_e_h > 1e-6, (item_raw_e / sum_e_h.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(item_raw_e)
+            )
+            item_expected_vs_max_h = torch.where(
+                max_e_h > 1e-6, (item_raw_e / max_e_h.clamp_min(1e-6)).clamp(0.0, 1.0), torch.zeros_like(item_raw_e)
+            )
+            item_span_3 = torch.cat(
+                [
+                    item_span_feats[..., 0:1].to(dtype=static_main.dtype),
+                    item_expected_share_h.unsqueeze(-1).to(dtype=static_main.dtype),
+                    item_expected_vs_max_h.unsqueeze(-1).to(dtype=static_main.dtype),
+                ],
+                dim=-1,
+            )
+            hidden_s = _run_span_mlp(
+                self.mlp_blocks,
+                static_main,
+                item_span_in=item_span_3,
+                cust_span_in=None,
+                num_spans=NUM_SPANS_5,
+                include_span_eye=False,
+                span_films=self.main_span_films,
+            )
+            assert self.main_span_out is not None
+            all_main_s = self.main_span_out(hidden_s)  # (B, K, 5)
+        else:
+            hidden = static_main
+            for block in self.mlp_blocks:
+                hidden = block(hidden)
+            assert self.main_head is not None
+            logits_1d = self.main_head(hidden).squeeze(-1)
+            if self.item_horizon_head is not None:
+                all_main_s = torch.cat([logits_1d.unsqueeze(-1), self.item_horizon_head(hidden)], dim=-1)
+            else:
+                all_main_s = logits_1d.unsqueeze(-1)
+
+        # Compute exact order-gate inputs strictly from seen summaries + customer timing/profile
+        seen_count = seen_active.sum(dim=-1, keepdim=True).float()
+        has_seen = seen_active.any(dim=-1)
+        seen_sku_count_norm = (torch.log1p(seen_count) / ESMM_SEEN_COUNT_LOG_CAP).clamp(0.0, 1.0)
+
+        valid_seq = attention_mask.bool()
+        n_valid = valid_seq.sum(dim=-1, keepdim=True).float()
+        mean_hist_qty = torch.where(
+            n_valid > 0.0,
+            (sequence[..., 0].float() * valid_seq.float()).sum(dim=-1, keepdim=True) / n_valid.clamp_min(1.0),
+            torch.zeros_like(n_valid),
+        ).clamp(0.0, 1.0)
+
+        main_all_s = all_main_s.float().permute(0, 2, 1)  # (B, S, K)
+        p_m = torch.where(
+            seen_active[:, None, :],
+            torch.sigmoid(main_all_s.clamp(-40.0, 40.0)),
+            torch.zeros_like(main_all_s),
+        )
+        if self.span_replenishment_enabled and item_span_feats is not None:
+            item_peak = item_span_feats[..., 0].float().permute(0, 2, 1).clamp(0.0, 1.0)
+            item_qty_z = item_span_feats[..., 1].float().permute(0, 2, 1).clamp(-1.0, 1.0)
+        elif cand_f.size(-1) >= 43:
+            item_peak = cand_f[..., 42].float().clamp(0.0, 1.0)[:, None, :]
+            item_qty_z = cand_f[..., 4].float().clamp(-1.0, 1.0)[:, None, :]
+        else:
+            item_peak = torch.zeros((b_size, 1, k_slate), dtype=torch.float32, device=dev)
+            item_qty_z = torch.zeros((b_size, 1, k_slate), dtype=torch.float32, device=dev)
+
+        weighted_due_count = (
+            torch.log1p((p_m * item_peak).sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP
+        ).clamp(0.0, 1.0)
+        qty_due_sum = (p_m * item_qty_z).sum(dim=-1)
+        weighted_qty_due = (
+            torch.sign(qty_due_sum) * torch.log1p(qty_due_sum.abs()) / ESMM_LOG_NORM_CAP
+        ).clamp(-1.0, 1.0)
+        seen_prob_sum = (torch.log1p(p_m.sum(dim=-1).clamp_min(0.0)) / ESMM_LOG_NORM_CAP).clamp(0.0, 1.0)
+        seen_prob_max = p_m.max(dim=-1).values.clamp(0.0, 1.0)
+
+        order_seen_summaries = torch.stack(
+            [weighted_due_count, weighted_qty_due, seen_prob_sum, seen_prob_max], dim=-1
+        )  # (B, S, 4)
+
+        static_cust = (
+            customer_features.index_select(-1, self._esmm_static_cust_idx).float()
+            if len(self.esmm_static_cust_indices) != self.num_customer_features
+            else customer_features.float()
+        )
+        order_base = torch.cat([static_cust, seen_sku_count_norm, mean_hist_qty], dim=-1)
+        order_parts = [order_base.unsqueeze(1).expand(-1, n_spans, -1)]
+        if self.span_replenishment_enabled:
+            order_parts.append(cust_span_feats.float())
+        order_parts.append(order_seen_summaries)
+        order_in = torch.cat(order_parts, dim=-1).float()
+
+        with _autocast_disabled_ctx(dev):
+            ord_logits = self.esmm_order_gate_head(order_in).float()  # (B, S)
+        return {
+            "esmm_order_logits": ord_logits,
+            "has_seen": has_seen,
+        }
+
 
 def strip_wave2b_training_aux(state_dict: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     """Strip training-only aux heads while PRESERVING inference `option_a_head` & `item_horizon_head`."""

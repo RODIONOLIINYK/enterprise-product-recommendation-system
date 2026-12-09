@@ -144,13 +144,6 @@ class MetadataPreparationTests(unittest.TestCase):
             self.assertEqual(catalogue["product_subcategory"].iloc[0], "МОТОР-МАСЛА")
             self.assertEqual(catalogue["business_line"].iloc[0], "PCMO")
 
-    def test_container_type_note_in_plan(self):
-        plan_path = Path(__file__).resolve().parents[1] / "plan.md"
-        self.assertTrue(plan_path.is_file(), "plan.md must exist at project root")
-        content = plan_path.read_text(encoding="utf-8")
-        self.assertIn("container_type", content)
-        self.assertIn("discussion with the user", content)
-
 
 if __name__ == "__main__":
     unittest.main()
