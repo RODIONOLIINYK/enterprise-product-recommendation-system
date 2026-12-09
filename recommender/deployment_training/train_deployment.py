@@ -18,9 +18,11 @@ strictly `< cutoff_date` with zero validation holdout:
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -93,6 +95,41 @@ def _resolve_device(device_str: str) -> torch.device:
     return torch.device(device_str)
 
 
+def _atomic_sync_file(src: Path, dst_dir: Path) -> Path:
+    """Copy a file to `dst_dir` atomically via a temporary sibling file (safe on Drive FUSE)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / src.name
+    tmp = dst_dir / f".{src.name}.tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return dst
+
+
+def _format_gpu_banner(
+    *,
+    on_cuda: bool,
+    gpu_profile: Any,
+    gpu_train_store: Any,
+    compiled_loss_active: bool,
+) -> str:
+    if not on_cuda:
+        return ""
+    store_str = (
+        f"gpu_train={gpu_train_store.mode}({gpu_train_store.vram_gib:.1f}GiB,{gpu_train_store.stage_seconds:.1f}s)"
+        if gpu_train_store is not None
+        else "gpu_train=off"
+    )
+    return (
+        f" | gpu={gpu_profile.name}({gpu_profile.total_vram_gib:.0f}GiB,"
+        f"sm_{gpu_profile.sm_major}{gpu_profile.sm_minor},"
+        f"{store_str},compile_loss={compiled_loss_active})"
+    )
+
+
 def train_deployment_model(
     dataset: FullDeploymentDataset,
     *,
@@ -100,6 +137,7 @@ def train_deployment_model(
     release_id: str,
     recipe_name: str = "t2_1",
     out_dir: Optional[Path] = None,
+    checkpoint_sync_dir: Optional[Path] = None,
     val_summary_json: Optional[Path] = None,
     device: str = "auto",
     amp: bool = True,
@@ -109,6 +147,7 @@ def train_deployment_model(
     epochs_override: Optional[int] = None,
     batch_size_override: Optional[int] = None,
     save_epochs_override: Optional[Mapping[int, str]] = None,
+    stop_after_last_save: bool = True,
     seed_override: Optional[int] = None,
     num_workers: Optional[int] = None,
     prefetch_batches: int = 6,
@@ -135,11 +174,15 @@ def train_deployment_model(
     for ep_k in save_epochs:
         if ep_k < 1 or ep_k > epochs:
             raise ValueError(f"Requested save epoch {ep_k} outside training range 1..{epochs}.")
+    stop_epoch = max(save_epochs) if (stop_after_last_save and save_epochs) else epochs
 
     calibrators = resolve_deployment_calibrators(val_summary_json)
 
     ckpt_dir = Path(out_dir) if out_dir is not None else (DEPLOYMENT_CHECKPOINT_ROOT / str(release_id))
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    sync_dir = Path(checkpoint_sync_dir) if checkpoint_sync_dir is not None else None
+    if sync_dir is not None:
+        sync_dir.mkdir(parents=True, exist_ok=True)
 
     dev = _resolve_device(device)
     on_cuda = dev.type == "cuda"
@@ -495,18 +538,16 @@ def train_deployment_model(
             print(f"[deploy-train] step-loss torch.compile unavailable ({type(exc).__name__}: {exc}); eager loss.", flush=True)
             step_loss_fn = _compute_step_loss_core
 
-    gpu_banner = (
-        f" | gpu={gpu_profile.name}({gpu_profile.total_vram_gib:.0f}GiB,sm_{gpu_profile.sm_major}{gpu_profile.sm_minor},"
-        f"gpu_train={gpu_train_store.mode if gpu_train_store is not None else 'off'}"
-        f"{f'({gpu_train_store.resident_bytes / 1024**3:.1f}GiB,{gpu_train_store.load_seconds:.1f}s)' if gpu_train_store is not None else ''},"
-        f"compile_loss={compiled_loss_active})"
-        if on_cuda
-        else ""
+    gpu_banner = _format_gpu_banner(
+        on_cuda=on_cuda,
+        gpu_profile=gpu_profile,
+        gpu_train_store=gpu_train_store,
+        compiled_loss_active=compiled_loss_active,
     )
     print(
         f"\n[deploy-train] release={release_id} recipe={recipe['recipe_id']} cutoff=<{cutoff_ts.date()} | "
         f"pos={n_pos:,} + neg={n_neg:,} (q_-={eff_train_neg_keep_rate:.6f}, shift_1d={bayes_logit_shift_1d:.4f}) | "
-        f"n_bn={n_bn_total:,} (trained={n_train_bn:,}) | epochs={epochs} save_epochs={save_epochs} | "
+        f"n_bn={n_bn_total:,} (trained={n_train_bn:,}) | schedule_epochs={epochs} stop_epoch={stop_epoch} save_epochs={save_epochs} | "
         f"opt={optimizer_cfg['optimizer']}(muon_frac={optimizer_cfg.get('muon_param_fraction', 0.0):.4f}) | "
         f"dev={dev}, bf16={use_bf16}, compile={compiled_active}{gpu_banner}",
         flush=True,
@@ -588,7 +629,8 @@ def train_deployment_model(
         "train_cutoff": str(cutoff_ts),
     }
 
-    for ep in range(1, epochs + 1):
+    est_steps_per_epoch = math.ceil((n_pos + n_neg) / max(1, int(batch_size)))
+    for ep in range(1, stop_epoch + 1):
         ep_t0 = time.perf_counter()
         if on_cuda:
             torch.cuda.reset_peak_memory_stats(dev)
@@ -608,9 +650,9 @@ def train_deployment_model(
 
         batch_iter = iter_mixed_pos_neg_indices(n_pos, n_neg, batch_size, gen)
 
-        def _iter_dev_batches():
-            if gpu_train_store is not None:
-                yield from gpu_train_store.iter_epoch_batches(
+        def _iter_dev_batches(store=gpu_train_store):
+            if store is not None:
+                yield from store.iter_epoch_batches(
                     batch_iter,
                     batch_size=int(batch_size),
                     pad_tail_batch=pad_tail_batch,
@@ -693,8 +735,16 @@ def train_deployment_model(
                 if un_gn is not None:
                     nf = nf | (~torch.isfinite(un_gn.detach()))
                 dev_nonfinite = dev_nonfinite | nf
-                if dev_steps % 500 == 0 and bool(dev_nonfinite.item()):
-                    raise FloatingPointError(f"Non-finite loss or grad_norm at epoch {ep} step {dev_steps}.")
+                if dev_steps % 500 == 0:
+                    if bool(dev_nonfinite.item()):
+                        raise FloatingPointError(f"Non-finite loss or grad_norm at epoch {ep} step {dev_steps}.")
+                    step_avg = float((dev_loss_sum / max(dev_steps, 1)).item())
+                    print(
+                        f"[deploy-train:{release_id}] ep={ep:02d}/{stop_epoch:02d} "
+                        f"step={dev_steps:,}/{est_steps_per_epoch:,} loss={step_avg:.4f} "
+                        f"elapsed={time.perf_counter() - ep_t0:.1f}s",
+                        flush=True,
+                    )
             else:
                 if not bool(torch.isfinite(loss)):
                     raise FloatingPointError(f"Non-finite loss at epoch {ep}: {loss.item()}")
@@ -760,6 +810,9 @@ def train_deployment_model(
             }
             dst_ckpt = ckpt_dir / saved_name
             atomic_torch_save(ckpt_payload, dst_ckpt)
+            if sync_dir is not None:
+                _atomic_sync_file(dst_ckpt, sync_dir)
+                print(f"[deploy-train:{release_id}] Synced {saved_name} -> {sync_dir}", flush=True)
             saved_checkpoints[sel_name] = {
                 "epoch": ep,
                 "filename": saved_name,
@@ -781,7 +834,7 @@ def train_deployment_model(
         }
         epoch_history.append(ep_rec)
         print(
-            f"[deploy-train:{release_id}] ep={ep:02d}/{epochs} loss={mean_loss:.4f} "
+            f"[deploy-train:{release_id}] ep={ep:02d}/{stop_epoch:02d} (sched={epochs}) loss={mean_loss:.4f} "
             f"(main={mean_main:.3f} optA={mean_opt_a:.3f}) | rows={train_rows:,} steps={optimizer_steps:,} | "
             f"{train_sec:.1f}s"
             + (f" | peak={cuda_peak_bytes / 1024**3:.2f}GiB" if on_cuda else "")
@@ -789,6 +842,7 @@ def train_deployment_model(
             flush=True,
         )
 
+    gpu_resident_mode = gpu_train_store.mode if gpu_train_store is not None else "off"
     summary = {
         "release_id": str(release_id),
         "recipe_id": recipe["recipe_id"],
@@ -799,12 +853,13 @@ def train_deployment_model(
         "prepared_manifest_identity": dataset.manifest.get("identity"),
         "seed": seed,
         "epochs": epochs,
+        "executed_epochs": stop_epoch,
         "batch_size": batch_size,
         "device": gpu_profile.name if on_cuda else str(dev),
         "bf16": use_bf16,
         "compiled_model": compiled_active,
         "compiled_loss": compiled_loss_active,
-        "gpu_resident_mode": gpu_train_store.mode if gpu_train_store is not None else "off",
+        "gpu_resident_mode": gpu_resident_mode,
         "num_base_names": n_bn_total,
         "trained_base_names": n_train_bn,
         "pos_baskets": n_pos,
@@ -819,10 +874,21 @@ def train_deployment_model(
         "epoch_history": epoch_history,
         "training_seconds": float(time.perf_counter() - t_total),
     }
-    atomic_json(summary, ckpt_dir / "deployment_training_summary.json", overwrite=True)
+    summary_dst = ckpt_dir / "deployment_training_summary.json"
+    atomic_json(summary, summary_dst, overwrite=True)
+    if sync_dir is not None:
+        _atomic_sync_file(summary_dst, sync_dir)
     print(
-        f"[deploy-train] Completed {epochs} epochs in {summary['training_seconds'] / 60:.1f}m -> "
-        f"{ckpt_dir / 'deployment_training_summary.json'}",
+        f"[deploy-train] Completed {stop_epoch}/{epochs} epochs in {summary['training_seconds'] / 60:.1f}m -> "
+        f"{summary_dst}",
         flush=True,
     )
+    gpu_train_store = None
+    train_model = None
+    model = None
+    opt = None
+    prod_inputs_dev = None
+    gc.collect()
+    if on_cuda:
+        torch.cuda.empty_cache()
     return summary

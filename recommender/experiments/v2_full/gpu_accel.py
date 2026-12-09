@@ -463,11 +463,14 @@ class PinnedCandRingBuffer:
         self._events: List[Optional[torch.cuda.Event]] = [None] * self.n_slots
         self._free_queue: Deque[int] = deque(range(self.n_slots))
         self._cond = threading.Condition()
+        self._aborted = False
 
     def acquire(self) -> Tuple[int, torch.Tensor]:
         with self._cond:
-            while not self._free_queue:
+            while not self._free_queue and not self._aborted:
                 self._cond.wait()
+            if self._aborted:
+                raise RuntimeError("PinnedCandRingBuffer aborted.")
             slot = self._free_queue.popleft()
         ev = self._events[slot]
         if ev is not None:
@@ -480,6 +483,12 @@ class PinnedCandRingBuffer:
             self._events[slot] = event
             self._free_queue.append(slot)
             self._cond.notify()
+
+    def abort(self) -> None:
+        """Unblock any worker threads waiting in `acquire()` during exception/interrupt teardown."""
+        with self._cond:
+            self._aborted = True
+            self._cond.notify_all()
 
 
 class GPUResidentTrainStore:
@@ -1029,34 +1038,39 @@ class GPUResidentTrainStore:
         with ThreadPoolExecutor(max_workers=n_w) as pool:
             pending: Deque[Any] = deque()
             exhausted = False
-            while len(pending) < n_pf:
-                try:
-                    pending.append(pool.submit(_prep_cpu, next(index_iter)))
-                except StopIteration:
-                    exhausted = True
-                    break
-            staged_next = None
-            if pending:
-                staged_next = _stage_to_gpu(pending.popleft().result())
-                if not exhausted:
+            try:
+                while len(pending) < n_pf:
                     try:
                         pending.append(pool.submit(_prep_cpu, next(index_iter)))
                     except StopIteration:
                         exhausted = True
-            while staged_next is not None:
-                cur_staged = staged_next
-                # Overlap copy_stream H2D of the NEXT batch while finalizing/yielding CURRENT batch!
+                        break
+                staged_next = None
                 if pending:
-                    nxt_item = pending.popleft().result()
+                    staged_next = _stage_to_gpu(pending.popleft().result())
                     if not exhausted:
                         try:
                             pending.append(pool.submit(_prep_cpu, next(index_iter)))
                         except StopIteration:
                             exhausted = True
-                    staged_next = _stage_to_gpu(nxt_item)
-                else:
-                    staged_next = None
-                yield _finalize_on_compute(cur_staged)
+                while staged_next is not None:
+                    cur_staged = staged_next
+                    # Overlap copy_stream H2D of the NEXT batch while finalizing/yielding CURRENT batch!
+                    if pending:
+                        nxt_item = pending.popleft().result()
+                        if not exhausted:
+                            try:
+                                pending.append(pool.submit(_prep_cpu, next(index_iter)))
+                            except StopIteration:
+                                exhausted = True
+                        staged_next = _stage_to_gpu(nxt_item)
+                    else:
+                        staged_next = None
+                    yield _finalize_on_compute(cur_staged)
+            except BaseException:
+                if ring is not None:
+                    ring.abort()
+                raise
 
 
 class GPUResidentValSplit:

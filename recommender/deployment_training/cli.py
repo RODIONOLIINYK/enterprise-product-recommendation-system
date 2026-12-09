@@ -86,6 +86,7 @@ def _add_train_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--release-id", type=str, default=_default_release_id())
     p.add_argument("--recipe", type=str, default="t2_1")
     p.add_argument("--checkpoint-dir", type=Path, default=None)
+    p.add_argument("--checkpoint-sync-dir", type=Path, default=None, help="Optional durable dir (e.g. Drive) to atomically mirror each saved epoch checkpoint immediately.")
     p.add_argument("--val-summary-json", type=Path, default=None, help="Optional T2-1 validation summary JSON for OOF calibrators.")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--amp", action="store_true", default=True)
@@ -97,6 +98,7 @@ def _add_train_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--save-epochs", type=str, default=None, help="e.g. '1:best_calibrated.pt,2:best_discovery.pt,4:best_ndcg.pt'")
+    p.add_argument("--run-all-epochs", action="store_true", help="Run trailing epochs after max(save_epochs) even though no further checkpoints are saved.")
     p.add_argument("--num-workers", type=int, default=None)
     p.add_argument("--prefetch-batches", type=int, default=6)
 
@@ -177,6 +179,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_id=args.release_id,
             recipe_name=args.recipe,
             out_dir=ckpt_dir,
+            checkpoint_sync_dir=args.checkpoint_sync_dir,
             val_summary_json=args.val_summary_json,
             device=args.device,
             amp=args.amp,
@@ -186,6 +189,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             epochs_override=args.epochs,
             batch_size_override=args.batch_size,
             save_epochs_override=_parse_save_epochs(args.save_epochs),
+            stop_after_last_save=(not args.run_all_epochs),
             seed_override=args.seed,
             num_workers=args.num_workers,
             prefetch_batches=args.prefetch_batches,
@@ -249,6 +253,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             release_id=args.release_id,
             recipe_name=args.recipe,
             out_dir=ckpt_dir,
+            checkpoint_sync_dir=args.checkpoint_sync_dir,
             val_summary_json=args.val_summary_json,
             device=args.device,
             amp=args.amp,
@@ -258,10 +263,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             epochs_override=args.epochs,
             batch_size_override=args.batch_size,
             save_epochs_override=_parse_save_epochs(args.save_epochs),
+            stop_after_last_save=(not args.run_all_epochs),
             seed_override=args.seed,
             num_workers=args.num_workers,
             prefetch_batches=args.prefetch_batches,
         )
+        del ds
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         manifest = build_release_bundle(
             release_id=args.release_id,
             checkpoint_dir=ckpt_dir,

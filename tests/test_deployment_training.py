@@ -511,7 +511,206 @@ def test_colab_deployment_notebook_streams_output_and_installs_zstd() -> None:
     assert "DRIVE_LOG_DIR" in full_src
     assert "DRIVE_CKPT_DIR" in full_src
     assert 'shutil.which("zstd")' in full_src
+    assert "has_drive_prepared_cache" in full_src
+    assert "--checkpoint-sync-dir" in full_src
     assert "subprocess.Popen(" in cells[3]
     assert 'env["PYTHONUNBUFFERED"] = "1"' in cells[3]
     assert "stderr=subprocess.STDOUT" in cells[3]
     assert "finally:" in cells[3]
+
+
+def test_gpu_resident_store_modes_banner_sync_and_stop_after_last_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise GPUResidentTrainStore (`full` + `meta`), GPU banner formatting, early stop after Ep 4 on 7-ep cosine,
+    immediate checkpoint syncing, and PinnedCandRingBuffer abort safety on exception."""
+    from recommender.deployment_training import train_deployment as td_mod
+    from recommender.experiments.v2_full.gpu_accel import (
+        CudaGpuProfile,
+        GPUResidentTrainStore,
+        PinnedCandRingBuffer,
+    )
+
+    fx = _build_synthetic_erp_fixture(tmp_path)
+    prepared_root = tmp_path / "deploy_prepared"
+    prepare_full_deployment_dataset(
+        allow_full_data_deployment=True,
+        items_path=fx["items"],
+        customers_path=fx["customers"],
+        cleaned_csv_path=fx["cleaned"],
+        commercial_parquet_path=fx["commercial"],
+        interim_root=tmp_path / "deploy_interim",
+        prepared_root=prepared_root,
+        seed_company_text_parquet=None,
+        cutoff_date=None,
+        neg_to_pos_ratio=1.0,
+        min_pool_size=100,
+        seed=42,
+        max_workers=1,
+        encoder_loader=lambda: _CountingFakeEncoder(),
+        bn_static_builder=_fake_bn_static_builder,
+    )
+    ds = load_full_deployment_dataset(prepared_root, verify_checksums=True)
+
+    # 1. Verify GPUResidentTrainStore (`full` and `meta`) + exact `_format_gpu_banner` (regression for Dec 8 crash)
+    fake_profile = CudaGpuProfile(
+        is_cuda=True,
+        name="NVIDIA A100-SXM4-80GB",
+        total_vram_gib=80.0,
+        free_vram_gib=78.0,
+        sm_major=8,
+        sm_minor=0,
+        recommended_5span_eval_cap=1024,
+    )
+    for store_mode in ("full", "meta"):
+        built_stores: List[GPUResidentTrainStore] = []
+
+        def _make_cpu_store(**kwargs):
+            st = GPUResidentTrainStore(
+                mode=store_mode,
+                dev=torch.device("cpu"),
+                pos_meta=kwargs["pos_meta"],
+                neg_meta=kwargs["neg_meta"],
+                pos_cand38_mm=kwargs["pos_cand38_mm"],
+                pos_extra5_mm=kwargs["pos_extra5_mm"],
+                neg_cand38_mm=kwargs["neg_cand38_mm"],
+                neg_extra5_mm=kwargs["neg_extra5_mm"],
+                pos_item_timing2_mm=kwargs["pos_item_timing2_mm"],
+                neg_item_timing2_mm=kwargs["neg_item_timing2_mm"],
+                pos_cust_timing4=kwargs["pos_cust_timing4"],
+                neg_cust_timing4=kwargs["neg_cust_timing4"],
+                pos_item_last10_mm=kwargs["pos_item_last10_mm"],
+                neg_item_last10_mm=kwargs["neg_item_last10_mm"],
+                pos_cust_extra3=kwargs["pos_cust_extra3"],
+                neg_cust_extra3=kwargs["neg_cust_extra3"],
+                include_due_delta_features=kwargs["include_due_delta_features"],
+                use_replenishment_timing_43=kwargs["use_replenishment_timing_43"],
+                use_repeat_rich_44=kwargs["use_repeat_rich_44"],
+                product_prior_median_gap_days=kwargs["product_prior_median_gap_days"],
+                product_prior_std_gap_days=kwargs["product_prior_std_gap_days"],
+                fallback_cust_median_gap_days=kwargs["fallback_cust_median_gap_days"],
+                fallback_cust_std_gap_days=kwargs["fallback_cust_std_gap_days"],
+                pos_sample_weights=kwargs["pos_sample_weights"],
+                neg_sample_weights=kwargs["neg_sample_weights"],
+                need_aux_60d=kwargs["need_aux_60d"],
+                multi_horizon_data=kwargs["multi_horizon_data"],
+                span_replenishment_data=kwargs["span_replenishment_data"],
+            )
+            banner = td_mod._format_gpu_banner(
+                on_cuda=True,
+                gpu_profile=fake_profile,
+                gpu_train_store=st,
+                compiled_loss_active=True,
+            )
+            assert f"gpu_train={store_mode}(" in banner
+            assert "GiB," in banner
+            assert "s),compile_loss=True)" in banner
+            built_stores.append(st)
+            return st
+
+        monkeypatch.setattr(td_mod, "try_build_gpu_resident_train_store", _make_cpu_store)
+        sync_dir = tmp_path / f"drive_sync_{store_mode}"
+        summary = train_deployment_model(
+            ds,
+            allow_full_data_deployment=True,
+            release_id=f"v2_full_test_{store_mode}",
+            recipe_name="t2_1",
+            out_dir=tmp_path / f"ckpt_{store_mode}",
+            checkpoint_sync_dir=sync_dir,
+            device="cpu",
+            amp=False,
+            compile_model=False,
+            gpu_resident_data=store_mode,
+            epochs_override=7,
+            batch_size_override=32,
+            save_epochs_override={1: "best_calibrated.pt", 2: "best_discovery.pt", 4: "best_ndcg.pt"},
+            stop_after_last_save=True,
+            num_workers=2,
+            prefetch_batches=2,
+            model_cfg_overrides={
+                "d_model": 32,
+                "num_heads": 4,
+                "memory_layers": 1,
+                "memory_ffn_dim": 64,
+                "mlp_widths": [64, 32],
+                "attr_emb_dim": 8,
+            },
+        )
+        assert len(built_stores) == 1
+        assert summary["gpu_resident_mode"] == store_mode
+        assert summary["epochs"] == 7
+        assert summary["executed_epochs"] == 4
+        assert len(summary["epoch_history"]) == 4
+        # Verify exact 7-epoch cosine trajectory at epoch 4 (not collapsed to eta_min as in a 4-epoch schedule)
+        lr_ep1 = summary["epoch_history"][0]["lrs"][-1]
+        lr_ep4 = summary["epoch_history"][3]["lrs"][-1]
+        expected_ep4_ratio = 0.5 * (1.0 + math.cos(math.pi * 3.0 / 7.0))
+        assert lr_ep4 == pytest.approx(1e-5 + (lr_ep1 - 1e-5) * expected_ep4_ratio, rel=1e-4)
+        for fname in ("best_calibrated.pt", "best_discovery.pt", "best_ndcg.pt", "deployment_training_summary.json"):
+            assert (sync_dir / fname).is_file()
+
+    # 2. Verify PinnedCandRingBuffer.abort() unblocks cleanly when iter_epoch_batches breaks on exception
+    ring = PinnedCandRingBuffer(n_slots=2, shape=(2, 4, 3), use_pin_memory=False)
+    s0, _ = ring.acquire()
+    s1, _ = ring.acquire()
+    ring.abort()
+    with pytest.raises(RuntimeError, match="aborted"):
+        ring.acquire()
+    ring.release(s0)
+    ring.release(s1)
+
+
+def test_full_size_t2_1_model_checkpoint_bundle_and_smoke_verify(tmp_path: Path) -> None:
+    """Verify full un-shrunk production T2-1 `model_cfg` (d=128, 8 heads, 2 mem layers, [384,192,96] MLP, All-Muon)
+    trains, saves, bundles precomputed v_bn, and passes strict live 5-span ESMM smoke verification."""
+    fx = _build_synthetic_erp_fixture(tmp_path)
+    prepared_root = tmp_path / "deploy_prepared"
+    prepare_full_deployment_dataset(
+        allow_full_data_deployment=True,
+        items_path=fx["items"],
+        customers_path=fx["customers"],
+        cleaned_csv_path=fx["cleaned"],
+        commercial_parquet_path=fx["commercial"],
+        interim_root=tmp_path / "deploy_interim",
+        prepared_root=prepared_root,
+        seed_company_text_parquet=None,
+        cutoff_date=None,
+        neg_to_pos_ratio=1.0,
+        min_pool_size=100,
+        seed=42,
+        max_workers=1,
+        encoder_loader=lambda: _CountingFakeEncoder(),
+        bn_static_builder=_fake_bn_static_builder,
+    )
+    ds = load_full_deployment_dataset(prepared_root, verify_checksums=True)
+    ckpt_dir = tmp_path / "ckpt_full_t2_1"
+    summary = train_deployment_model(
+        ds,
+        allow_full_data_deployment=True,
+        release_id="v2_full_fullsize",
+        recipe_name="t2_1",
+        out_dir=ckpt_dir,
+        device="cpu",
+        amp=False,
+        compile_model=False,
+        gpu_resident_data="off",
+        epochs_override=7,
+        batch_size_override=64,
+        save_epochs_override={1: "best_ndcg.pt"},
+        stop_after_last_save=True,
+        num_workers=0,
+    )
+    assert summary["executed_epochs"] == 1
+    assert summary["optimizer_config"]["optimizer"] == "muon"
+    assert summary["optimizer_config"]["muon_param_fraction"] > 0.90
+    manifest = build_release_bundle(
+        release_id="v2_full_fullsize",
+        checkpoint_dir=ckpt_dir,
+        prepared_root=prepared_root,
+        release_root=tmp_path / "release",
+        primary_selection="calibrated",
+        overwrite=False,
+        verify=True,
+    )
+    assert manifest["smoke_test"]["passed"] is True
+    assert manifest["precomputed_v_bn"]["calibrated"]["shape"] == [104, 128]
