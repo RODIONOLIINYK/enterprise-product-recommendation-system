@@ -2,7 +2,9 @@
 
 ![Wave2BE2ERanker 3D Architecture](architecture_3d.svg)
 
-> **Interactive 3D Explorer:** Open [`docs/architecture_3d.html`](architecture_3d.html) in any browser (100% offline, zero CDN dependencies) to orbit the 3D architecture 360°, switch between **Full E2E Inference (1,231 SKUs)**, **Separated Buy-Now Gate (`K≈4` Seen)**, and **Offline ProductTower Cache**, and click any module to inspect exact tensor shapes, equations, and parameter counts.
+> **Interactive 3D Explorer:** Open [`docs/architecture_3d.html`](architecture_3d.html) in any browser (100% offline, zero CDN dependencies) to orbit the 3D architecture 360°, switch between **Full E2E Inference (1,231 SKUs)**, **Separated Buy-Now Gate (`K≈4` Seen)**, and **Offline ProductTower Cache**, and click any module to inspect exact tensor shapes, equations, parameter counts, and technology stack tags.
+>
+> **Project History & Achieved Gains:** See [`docs/PROJECT_EVOLUTION.md`](PROJECT_EVOLUTION.md) for the complete Phase 0 → Phase 9 progression (`17.88% → 82.26%` Recall@10, `0.0925 → 0.65614` NDCG@10, `0.8803` Order Gate AUC, `0.0007` ECE, `0.24 ms/buyer` Buy-Now Radar).
 
 ---
 
@@ -20,6 +22,14 @@ The final system is a **single-stage End-to-End 5-Span ESMM neural recommender (
 | **Production 100%-Data Release** | `< 2026-11-21` (100% paid sales `2023-01-03 .. 2026-11-20`) | Live serving over all `43,830` ERP companies (`8,771` active buyers), `1,781` SKUs. Sealed SHA-256 immutable bundle with 3 checkpoints (`ndcg` ep 4, `discovery` ep 2, `calibrated` ep 1). | `1,231` | `release/ACTIVE_RELEASE.json` → `release/v2_full_202612/` |
 
 All features, sequences, replenishment statistics, and catalogue eligibility masks are computed **strictly causally (`< as_of_date`)** with zero future leakage.
+
+### Technology Stack Summary
+| Layer | Stack | Purpose |
+| :--- | :--- | :--- |
+| **Deep Learning** | `PyTorch` (`torch.nn`, `BF16 AMP`), **`All-Muon + AdamW`** | Single-stage `Wave2BE2ERanker` (`1.40M` params); Newton-Schulz orthogonalization on `>90%` of matrix weights. |
+| **Compute** | **Google Colab (NVIDIA L4 24GB GPU)**, `MPS` / `CPU` | `42.8 min` 100%-data training via pinned GPU-resident ring buffer; deterministic commodity CPU live serving (`~15 ms` full slate, `0.24 ms/buyer` Buy-Now). |
+| **NLP & Data** | **`BAAI/bge-m3`** (`1024D`), `Pandas`, `PyArrow / Parquet`, `NumPy`, `SciPy` | Multilingual formulation/company embeddings, causal `< t` feature engines, v5 EWMA Fenton-Wilkinson Log-Normal renewal, OOF Platt calibration. |
+| **Serving & QA** | Python `ThreadingHTTPServer`, Zero-CDN HTML5 Canvas/SVG, `SHA-256`, `pytest` (`595` CI tests), `Ruff` | Offline standalone demo bundle, live REST API + 3-tab dashboard, cryptographic release verification. |
 
 ---
 
@@ -153,3 +163,4 @@ Strictly out-of-time evaluation of the **Train-Split model (`< 2026-02-01`, Ep 4
 | `POST /api/selection` | Instant in-memory switch between `ndcg` (ep 4), `discovery` (ep 2), and `calibrated` (ep 1). |
 | `POST /api/reload` | Hot-reload if `release/ACTIVE_RELEASE.json` changed on disk. |
 | `POST /api/shutdown` | Clean server shutdown (strictly gated behind `--allow-web-shutdown` for local standalone demos). |
+| `GET /docs/*` | Serves local offline documentation (`architecture_3d.html`, `architecture_3d.svg`, `TECHNICAL_ARCHITECTURE.md`, `PROJECT_EVOLUTION.md`). |

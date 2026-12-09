@@ -534,9 +534,10 @@ Self-contained interactive web demo & documentation package bundling **only** th
      - **Basket Ranking Validation (`16,623` Val Baskets):** Full Val benchmark summary (`Recall@10 82.09%`, `NDCG@10 0.6561`, `Pure Unseen@10 47.9%`, `Order Gate ROC-AUC 0.8803`) + live case-by-case ground-truth basket inspector.
      - **`p_purchase` Buy-Now Backtest (Val Dates):** Pick any validation date (`2026-02-02 .. 2026-06-30`), score all active buyers with the Train-Split model, verify against actual `BOUGHT 1D` / `BOUGHT 1-7D` outcomes with live ROC-AUC & Top-K hit counts, and jump directly into any buyer's actual validation basket.
 3. **Included Documentation & Interactive 3D Architecture (`docs/`):**
-   - **`docs/architecture_3d.html`** — Interactive 3D architecture viewer (also accessible via the **3D Architecture** button in the web demo top bar, or open directly in any browser offline!).
-   - **`docs/architecture_3d.svg`** — Crisp 3D isometric vector architecture diagram.
+   - **`docs/architecture_3d.html`** — Interactive 3D architecture viewer with per-module tech stack tags (also accessible via the **3D Architecture** button in the web demo top bar, or open directly in any browser offline!).
+   - **`docs/architecture_3d.svg`** — Crisp 5-stage 3D vector architecture diagram with embedded technology stack badges and fast-path highlighting.
    - **`docs/TECHNICAL_ARCHITECTURE.md`** — Full technical specification (feature schemas, v5 Log-Normal replenishment equations, exact 1.40M param breakdown, ESMM factorization, benchmarks, REST API).
+   - **`docs/PROJECT_EVOLUTION.md`** — Complete Phase 0 → Phase 9 engineering evolution, verified benchmark progression (`17.88% → 82.26%` Recall@10, `0.8803` Order Gate AUC, `87×` Buy-Now neural speedup), and technology stack rationale.
    - **`docs/PROJECT_OVERVIEW.md`** — High-level executive & engineering summary.
 
 ---

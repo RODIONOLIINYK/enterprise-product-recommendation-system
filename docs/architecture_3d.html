@@ -90,6 +90,13 @@
     font-family: var(--mono); font-size: 11px; color: #bae6fd; line-height: 1.5; white-space: pre-wrap;
   }
   .insp-file { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 8px; }
+  .stack-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .stack-chip {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 7px; border-radius: 4px;
+    background: rgba(56, 189, 248, 0.14); color: #bae6fd;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
 
   .legend {
     position: fixed; left: 16px; bottom: 16px; z-index: 20;
@@ -138,7 +145,8 @@
     <span><i class="swatch" style="background:#f59e0b"></i>Unseen Cross-Sell (Option A)</span>
     <span><i class="swatch" style="background:#ec4899"></i>ESMM Joint Output</span>
   </div>
-  <div class="hint">Drag to orbit 360° · Scroll to zoom · Click any 3D block to inspect shapes &amp; math</div>
+  <div class="hint">Stack: Google Colab L4 GPU · PyTorch 2.14 · BF16 AMP · All-Muon · BAAI/bge-m3 · Pandas/PyArrow/NumPy · SciPy · Python HTTP</div>
+  <div class="hint">Drag to orbit 360° · Scroll to zoom · Click any 3D block to inspect shapes, tech stack &amp; math</div>
 </div>
 
 <div class="inspector" id="inspector">
@@ -153,6 +161,7 @@
     <div class="kv"><div class="k">Optimizer</div><div class="v" id="i-opt">All-Muon + AdamW</div></div>
     <div class="kv"><div class="k">Val Benchmark</div><div class="v" id="i-bench">R@10 82.09% · AUC 0.880</div></div>
   </div>
+  <div class="stack-chips" id="i-stack"></div>
   <div class="insp-eq" id="i-eq">P(buy item i, span s) =
   Seen:   σ(z_order[s]) · σ(z_cond_main[i,s])
   Unseen: σ(z_order[s]) · σ(z_unseen_gate[s]) · σ(z_cond_unseen[i,s])</div>
@@ -172,7 +181,8 @@
     {
       id: 'prod_tower',
       label: 'ProductTower (Offline)',
-      sub: 'BGE-M3 1024D + 65D Specs\n→ v_bn (1231×128)',
+      sub: 'BGE-M3 1024D + 65D Specs\n[PyTorch · BGE-M3 · Colab L4]',
+      stack: ['PyTorch 2.14', 'BAAI/bge-m3', 'Colab L4 GPU', 'BF16 AMP'],
       tier: 'OFFLINE CATALOGUE CACHE',
       x: -4.2, y: 1.9, z: -2.0, w: 2.1, h: 1.05, d: 1.35,
       color: '#8b5cf6',
@@ -188,7 +198,8 @@
     {
       id: 'v_bn_cache',
       label: 'Precomputed v_bn',
-      sub: '1,231 × 128D L2-Norm\nZero Runtime Cost',
+      sub: '1,231 × 128D L2-Norm\n[torch.save · SHA-256 · 0ms]',
+      stack: ['torch.save', 'SHA-256 Sealed', 'Zero Live Compute'],
       tier: 'SHARED EMBEDDING SPACE',
       x: -4.2, y: 0.1, z: -2.0, w: 2.1, h: 0.95, d: 1.35,
       color: '#38bdf8',
@@ -204,7 +215,8 @@
     {
       id: 'cust_token0',
       label: 'Customer Token 0',
-      sub: 'BGE-M3 + City/Reg/Ind\n+ CUST_11 Timing → 128D',
+      sub: 'BGE-M3 + CUST_11 → 128D\n[PyTorch · BGE-M3 · Pandas]',
+      stack: ['PyTorch 2.14', 'BAAI/bge-m3', 'Pandas 3.0', 'NumPy 2.4'],
       tier: 'CUSTOMER ENCODER',
       x: -4.2, y: 0.85, z: 0.65, w: 2.1, h: 1.15, d: 1.35,
       color: '#0ea5e9',
@@ -220,7 +232,8 @@
     {
       id: 'seq_tokens',
       label: '32-Event History SEQ_10',
-      sub: 'v_bn[seq] + Pos/Type\n+ 5-Span Live Status',
+      sub: 'v_bn[seq] + 5-Span Status\n[PyTorch · NumPy · Causal<t]',
+      stack: ['PyTorch 2.14', 'NumPy 2.4', 'Canonical L/kg', 'Causal < t'],
       tier: 'SEQUENCE ENCODER',
       x: -4.2, y: -0.95, z: 0.65, w: 2.1, h: 1.05, d: 1.35,
       color: '#0284c7',
@@ -236,7 +249,8 @@
     {
       id: 'span_engine',
       label: 'v5 Log-Normal 5-Span',
-      sub: 'EWMA Fenton-Wilkinson\n1d · 1-7d · 8-16d · 17-30d · 31-60d',
+      sub: 'EWMA Fenton-Wilkinson\n[SciPy · EB Priors · 1d..60d]',
+      stack: ['SciPy / Math', 'EWMA γ=0.92', 'EB gap_priors.pt', 'PyTorch'],
       tier: 'REPLENISHMENT PHYSICS',
       x: -4.2, y: -1.65, z: -2.0, w: 2.1, h: 0.95, d: 1.35,
       color: '#14b8a6',
@@ -252,7 +266,8 @@
     {
       id: 'mem_transformer',
       label: '2-Layer Memory Transformer',
-      sub: '33 Tokens (Token 0 + 32 Hist)\nd=128 · 8 Heads · FFN=384',
+      sub: '33 Tokens · d=128 · 8H\n[PyTorch · All-Muon · Colab L4]',
+      stack: ['PyTorch 2.14', 'All-Muon Optimizer', 'Colab L4 · BF16 AMP'],
       tier: 'UNIFIED CUSTOMER MEMORY',
       x: -1.1, y: 0.0, z: 0.0, w: 2.15, h: 2.1, d: 1.65,
       color: '#6366f1',
@@ -268,7 +283,8 @@
     {
       id: 'main_xattn',
       label: '8-Head Biased Cross-Attn',
-      sub: 'Pure-Q (Q=v_bn) × Full-43\nBilinear Statistics Bias',
+      sub: 'Pure-Q × Full-43 + RCR\n[PyTorch · PyArrow · All-Muon]',
+      stack: ['PyTorch 2.14', 'All-Muon', 'PyArrow 25', 'NumPy Feature Engine'],
       tier: 'MAIN REPEAT INTERACTION',
       x: 1.9, y: 0.85, z: -1.35, w: 2.15, h: 1.2, d: 1.4,
       color: '#10b981',
@@ -284,7 +300,8 @@
     {
       id: 'main_mlp',
       label: 'Main 5-Span FiLM MLP',
-      sub: '[384 → 192 → 96] + 5-Span FiLM\nConditional Repeat Logits',
+      sub: '[384→192→96] + 5-Span FiLM\n[PyTorch · All-Muon · BF16]',
+      stack: ['PyTorch 2.14', 'All-Muon + AdamW', 'PerSpanFiLM', 'BF16 AMP'],
       tier: 'MAIN REPEAT SCORER',
       x: 4.8, y: 0.85, z: -1.35, w: 2.15, h: 1.2, d: 1.4,
       color: '#059669',
@@ -300,7 +317,8 @@
     {
       id: 'option_a',
       label: 'OptionAUnseenHead',
-      sub: 'Dedicated 8-Head Unseen Attn\n+ 5-Span Cross-Sell MLP',
+      sub: 'Dedicated 8H Cross-Sell\n[PyTorch · All-Muon · Grad-Iso]',
+      stack: ['PyTorch 2.14', 'All-Muon', 'Gradient-Isolated', 'Colab L4'],
       tier: 'SEPARATED CROSS-SELL HEAD',
       x: 3.35, y: -1.25, z: 1.65, w: 2.6, h: 1.35, d: 1.45,
       color: '#f59e0b',
@@ -316,7 +334,8 @@
     {
       id: 'order_gate',
       label: 'esmm_order_gate_head',
-      sub: 'p_purchase (5 Spans · 18D → 5)\nBuy-Now Radar Core',
+      sub: 'p_purchase (18D→5 · 0.24ms)\n[PyTorch · ESMM · Bayes Shift]',
+      stack: ['PyTorch 2.14', '5-Span ESMM', 'Bayes log(q_-)', 'OOF Platt'],
       tier: 'ESMM ORDER PROBABILITY GATE',
       x: 7.75, y: 1.45, z: -1.35, w: 2.25, h: 1.15, d: 1.35,
       color: '#22c55e',
@@ -332,7 +351,8 @@
     {
       id: 'unseen_gate',
       label: 'esmm_unseen_gate_head',
-      sub: 'p(any_unseen | order)\n5 Spans · 15D → 5',
+      sub: 'p(any_unseen | order)\n[PyTorch · ESMM · 15D→5]',
+      stack: ['PyTorch 2.14', '5-Span ESMM', 'All-Muon + AdamW'],
       tier: 'ESMM CROSS-SELL GATE',
       x: 7.75, y: -0.9, z: 1.65, w: 2.25, h: 1.05, d: 1.35,
       color: '#eab308',
@@ -347,8 +367,9 @@
     },
     {
       id: 'joint_out',
-      label: 'ESMM Joint & Pack Resolver',
-      sub: '5-Span Joint Probs + Platt 1d\n+ Causal SKU Pack-Size',
+      label: 'ESMM Joint & Live Serving',
+      sub: 'OOF Platt + Pack SKU\n[Python HTTP · HTML/JS · ZIP]',
+      stack: ['ThreadingHTTPServer', 'OOF Platt', 'REST JSON', 'Standalone ZIP'],
       tier: 'PRODUCTION OUTPUT',
       x: 10.6, y: 0.25, z: 0.0, w: 2.15, h: 1.75, d: 1.55,
       color: '#ec4899',
@@ -645,6 +666,7 @@
     document.getElementById('i-shape').textContent = n.shape;
     document.getElementById('i-opt').textContent = n.opt;
     document.getElementById('i-bench').textContent = n.bench;
+    document.getElementById('i-stack').innerHTML = (n.stack || []).map(s => `<span class="stack-chip">${s}</span>`).join('');
     document.getElementById('i-eq').textContent = n.eq;
     document.getElementById('i-file').textContent = n.file;
   }

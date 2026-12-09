@@ -2162,6 +2162,7 @@ def create_deployment_server(
                 "/docs/architecture_3d.html",
                 "/docs/architecture_3d.svg",
                 "/docs/TECHNICAL_ARCHITECTURE.md",
+                "/docs/PROJECT_EVOLUTION.md",
             ):
                 doc_file = docs_dir / Path(parsed.path).name
                 if not doc_file.is_file():

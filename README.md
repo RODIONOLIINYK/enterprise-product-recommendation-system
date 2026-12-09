@@ -4,7 +4,7 @@ Production-ready **Single-Stage 5-Span ESMM Neural Recommender (`Wave2BE2ERanker
 
 ![Wave2BE2ERanker 3D Architecture](docs/architecture_3d.svg)
 
-> **[Open Interactive 3D Architecture Explorer (`docs/architecture_3d.html`)](docs/architecture_3d.html)** · **[Full Technical Architecture Spec (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md)**
+> **[Open Interactive 3D Architecture Explorer (`docs/architecture_3d.html`)](docs/architecture_3d.html)** · **[Full Technical Architecture Spec (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md)** · **[Project Evolution & Achieved Improvements (`docs/PROJECT_EVOLUTION.md`)](docs/PROJECT_EVOLUTION.md)**
 
 ---
 
@@ -30,6 +30,32 @@ Production-ready **Single-Stage 5-Span ESMM Neural Recommender (`Wave2BE2ERanker
 | **Returning Calendar Calibration** | OOF Platt ECE-15 / Brier Score | **`0.0007`** / **`0.0111`** |
 | **Future Horizons (`1–7d` .. `31–60d`)** | Window Recall@10 / Any-Buy ROC-AUC | **`78.5% – 80.3%`** / **`0.863 – 0.875`** |
 | **Model Footprint** | Total / Per-Request Parameters | **`1,399,353`** / **`1,157,241`** |
+
+---
+
+## Project Evolution & Achieved Improvements
+
+Full phase-by-phase history with verified ground-truth numbers is documented in [`docs/PROJECT_EVOLUTION.md`](docs/PROJECT_EVOLUTION.md):
+
+| Stage | Milestone | Recall@10 | NDCG@10 | Key Win |
+| :--- | :--- | :---: | :---: | :--- |
+| **Phase 1** | Popularity Baseline (strict temporal split) | `17.88%` | `0.0925` | Zero-leakage benchmark floor |
+| **Phase 2** | First Two-Tower (`BAAI/bge-m3` + History Transformer) | `47.60%` | `0.3007` | **`+29.72 pp`** Recall@10 |
+| **Phase 3–4** | `UPS-CANR` Cross-Attn + Rolling Pool + Bilinear Stats Attn | `76.15%` | `0.5924` | **`+28.55 pp`** Recall@10, `11.25%` New@10 |
+| **Phase 5** | Rolling Causality (`< t`) + 100-Slates | `77.10%` | `0.6022` | Beat CatBoost (`75.82%`) by **`+1.28 pp`** & **`+53`** new hits |
+| **Phase 6** | Canonical `base_name` Unification + Full-Pool Stage 5 | `80.89%` | `0.6346` | **`400×`** speedup (`1,845 ms → 4.6 ms`), `21.62%` New@10 |
+| **Phase 7** | 3-Year `v2_full` Single-Stage E2E (`Wave2BE2ERanker`) | `82.26%` | `0.65476` | Beat `v2_full` CatBoost (`81.61%`), **`52.27%`** Pure Unseen@10, **`83.03%`** 7.4-mo Test |
+| **Phase 8** | **T2-1 5-Span ESMM + v5 Log-Normal + All-Muon** | `82.09%` | **`0.65614`** | **Order Gate AUC `0.8803`**, **OOF ECE `0.0007`**, 4 future horizons `78.5%–80.3%` |
+| **Phase 9** | **100%-Data Colab L4 Refit + Separated Buy-Now Gate + Demo ZIP** | `~15 ms` live | `5.96e-7` parity | **`0.24 ms/buyer`** Buy-Now (`87×` neural / `38×` E2E speedup), **`12.4×`** Top-20 Val-date lift |
+
+---
+
+## Technology Stack
+
+- **Modeling & Optimization:** `PyTorch` (`BF16 AMP`, SDPA/einsum), custom **`All-Muon + AdamW`** optimizer (`>90%` params orthogonalized via Newton-Schulz), `Wave2BE2ERanker` (`1.40M` params).
+- **Training & Compute:** **Google Colab (NVIDIA L4 24GB GPU)** with pinned GPU-resident ring buffer (`42.8 min` full 100%-data refit); Apple Silicon `MPS` / deterministic `CPU` serving.
+- **Embeddings & Data Pipeline:** **`BAAI/bge-m3`** (`1024D` multilingual text), **Python 3.11+**, **Pandas**, **PyArrow / Parquet**, **NumPy**, **SciPy** (v5 EWMA Fenton-Wilkinson Log-Normal renewal + OOF Platt calibration).
+- **Serving, UI & QA:** Python `ThreadingHTTPServer` REST API, Zero-CDN interactive **HTML5 Canvas 3D + SVG** docs, **SHA-256** sealed release manifests, `pytest` (`595` synthetic CI tests), `Ruff`, AST-traced standalone demo ZIP packager.
 
 ---
 
@@ -89,7 +115,8 @@ PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training run \
 | Path | Purpose |
 | :--- | :--- |
 | [`docs/TECHNICAL_ARCHITECTURE.md`](docs/TECHNICAL_ARCHITECTURE.md) | Complete technical spec: feature schemas, v5 Log-Normal replenishment equations, `Wave2BE2ERanker` param breakdown, ESMM factorization, training & serving API. |
-| [`docs/architecture_3d.html`](docs/architecture_3d.html) / [`docs/architecture_3d.svg`](docs/architecture_3d.svg) | Interactive offline 3D architecture viewer + vector 3D diagram. |
+| [`docs/PROJECT_EVOLUTION.md`](docs/PROJECT_EVOLUTION.md) | Complete Phase 0 → Phase 9 engineering evolution, verified benchmark progression, turning points, and technology stack rationale. |
+| [`docs/architecture_3d.html`](docs/architecture_3d.html) / [`docs/architecture_3d.svg`](docs/architecture_3d.svg) | Interactive offline 3D architecture viewer + 5-stage 3D vector diagram with embedded tech stack badges. |
 | [`recommender/deployment_training/`](recommender/deployment_training/) | Production 100%-data preparation, training, immutable SHA-256 release bundling, `DeploymentLiveInferenceEngine`, HTTP server, CLI, and standalone ZIP packager. |
 | [`recommender/experiments/v2_full/`](recommender/experiments/v2_full/) | Core T2-1 5-Span ESMM architecture (`wave2b_models.py`, `span_replenishment.py`, `replenishment_timing.py`, `extra_features.py`, `multi_horizon.py`, `muon.py`, `demo_engine.py`, `run_v2_full_neg_dates.py`). |
 | [`recommender/experiments/roadmap_v2/`](recommender/experiments/roadmap_v2/) | Base-name feature engine (`native_base_name.py`), commercial & parsed-spec features, dated baskets, and the unified web dashboard (`demo_dashboard.py`). |
