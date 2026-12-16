@@ -1,4 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1780 1060" width="1780" height="1060">
+<title>T2-1 five-window Transformer and serving architecture</title>
+<desc>A profile MLP and 32 history slots feed two Transformer encoder layers. Product embeddings query the resulting memory via shared cross-attention. Repeat and discovery scores feed ESMM gates. Order-only inference skips discovery.</desc>
 <defs>
   <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
     <stop offset="0%" stop-color="#070b14"/>
@@ -58,13 +60,13 @@
 
 <!-- Header Banner -->
 <rect x="24" y="16" width="1060" height="72" rx="11" fill="#0d1526" stroke="#1e3a5f" stroke-width="1.3"/>
-<text x="44" y="45" class="title">Wave2BE2ERanker (T2-1 5-Span ESMM) — End-to-End Architecture &amp; Tech Stack</text>
-<text x="44" y="70" class="subtitle">Single-Stage Neural Replenishment &amp; Cross-Sell  ·  1,399,353 Total Params (1,157,241 Live)  ·  1,231 Formulations  ·  43,830 Companies</text>
+<text x="44" y="45" class="title">Wave2BE2ERanker  ·  T2-1 five-window ESMM</text>
+<text x="44" y="70" class="subtitle">~1.40M parameters  ·  ~1.16M online  ·  1,231 formulations across 1,781 SKUs  ·  43,830 companies</text>
 
 <!-- Verified Val KPI Card -->
 <rect x="1104" y="16" width="652" height="72" rx="11" fill="#0c1a24" stroke="#10b981" stroke-width="1.2" stroke-opacity="0.65"/>
-<text x="1124" y="43" class="kpi-lbl">Out-of-Time Val (16,623 Baskets):  <tspan class="kpi-val">Recall@10 82.09%</tspan>  ·  <tspan class="kpi-val">NDCG@10 0.6561</tspan>  ·  <tspan class="kpi-val">Unseen@10 47.9%</tspan></text>
-<text x="1124" y="67" class="kpi-lbl">Returning Calendar (24,878 Days):  <tspan fill="#67e8f9" font-weight="700">Order Gate AUC 0.8803</tspan>  ·  <tspan fill="#67e8f9" font-weight="700">OOF ECE 0.0007</tspan>  ·  <tspan fill="#fbbf24" font-weight="700">Buy-Now 0.24 ms/user</tspan></text>
+<text x="1124" y="43" class="kpi-lbl">Validation · 16,623 orders ·   <tspan class="kpi-val">Recall@10 82.09%</tspan>  ·  <tspan class="kpi-val">NDCG@10 0.65614</tspan>  ·  <tspan class="kpi-val">Unseen@10 47.9%</tspan></text>
+<text x="1124" y="67" class="kpi-lbl">24,878 buyer-days ·   <tspan fill="#67e8f9" font-weight="700">Next-day ROC-AUC 0.8803</tspan>  ·  <tspan fill="#67e8f9" font-weight="700">OOF ECE 0.0007</tspan>  ·  <tspan fill="#fbbf24" font-weight="700">Active batch 0.24 ms/buyer</tspan></text>
 
 <!-- Stage Column Headers -->
 <text x="187" y="114" text-anchor="middle" class="stage-hdr" fill="#94a3b8">STAGE 1 · CAUSAL INPUTS &amp; CACHE</text>
@@ -81,12 +83,12 @@
 <!-- Green Buy-Now Fast Path Zone (wraps Stage 2 Memory + Stage 3 Main + Stage 4 Order Gate) -->
 <rect x="404" y="126" width="1076" height="398" rx="14" fill="#064e3b" fill-opacity="0.14" stroke="#10b981" stroke-width="1.4" stroke-dasharray="7,4" stroke-opacity="0.75"/>
 <rect x="418" y="135" width="568" height="22" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
-<text x="430" y="150" class="zone-lbl" fill="#6ee7b7">SEPARATED BUY-NOW RADAR PATH  (K≈4 SEEN ITEMS ONLY · 0.24 ms/user CPU · 5.96e-7 PARITY)</text>
+<text x="430" y="150" class="zone-lbl" fill="#6ee7b7">ORDER-ONLY INFERENCE  ·  MEDIAN 4 FORMULATIONS  ·  0.24 ms / BUYER ON CPU</text>
 
 <!-- Amber Unseen Cross-Sell Zone (wraps Stage 3 Unseen + Stage 4 Unseen Gate) -->
 <rect x="788" y="576" width="692" height="232" rx="14" fill="#78350f" fill-opacity="0.14" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="6,4" stroke-opacity="0.75"/>
 <rect x="802" y="585" width="545" height="22" rx="6" fill="#451a03" stroke="#f59e0b" stroke-width="1"/>
-<text x="814" y="600" class="zone-lbl" fill="#fcd34d">CROSS-SELL UNSEEN BRANCH  (1,231 SKUs · SKIPPED 100% IN BUY-NOW RADAR)</text>
+<text x="814" y="600" class="zone-lbl" fill="#fcd34d">DISCOVERY  ·  1,231 FORMULATIONS  ·  SKIPPED IN ORDER-ONLY MODE</text>
 
   <rect x="36" y="162" width="310" height="92" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="40,156 340,156 351,147 49,147" fill="#4c1d95" stroke="#8b5cf6" stroke-width="1" stroke-opacity="0.75"/>
@@ -96,12 +98,10 @@
   <text x="47" y="179" class="card-title">E2EProductTower (Offline)</text>
   <text x="47" y="196" class="card-sub">Pack-free text + 65D specs + 6×16D attrs</text>
   <text x="47" y="213" class="card-hi-p">242,112 params · 1024+65+96 → 128D</text>
-  <rect x="47" y="221" width="61" height="18" rx="4" fill="#2e1065" stroke="#c4b5fd" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="77.5" y="233.3" text-anchor="middle" class="pill" fill="#c4b5fd">PyTorch</text>
-  <rect x="114" y="221" width="87" height="18" rx="4" fill="#1e1b4b" stroke="#a5b4fc" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="157.5" y="233.3" text-anchor="middle" class="pill" fill="#a5b4fc">BAAI/bge-m3</text>
-  <rect x="207" y="221" width="68" height="18" rx="4" fill="#172554" stroke="#93c5fd" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="241.0" y="233.3" text-anchor="middle" class="pill" fill="#93c5fd">Colab L4</text>
+  <rect x="47" y="221" width="87" height="18" rx="4" fill="#1e1b4b" stroke="#a5b4fc" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="90.5" y="233.3" text-anchor="middle" class="pill" fill="#a5b4fc">BAAI/bge-m3</text>
+  <rect x="140" y="221" width="68" height="18" rx="4" fill="#172554" stroke="#93c5fd" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="174" y="233.3" text-anchor="middle" class="pill" fill="#93c5fd">Colab L4</text>
   <rect x="36" y="268" width="310" height="90" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="40,262 340,262 351,253 49,253" fill="#5b21b6" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="342,262 351,253 351,341 342,350" fill="#3b0764" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.6"/>
@@ -115,28 +115,26 @@
   <rect x="134" y="326" width="61" height="18" rx="4" fill="#1e293b" stroke="#e2e8f0" stroke-width="0.85" stroke-opacity="0.65"/>
   <text x="164.5" y="338.3" text-anchor="middle" class="pill" fill="#e2e8f0">SHA-256</text>
   <rect x="201" y="326" width="94" height="18" rx="4" fill="#064e3b" stroke="#6ee7b7" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="248.0" y="338.3" text-anchor="middle" class="pill" fill="#6ee7b7">Zero Runtime</text>
+  <text x="248.0" y="338.3" text-anchor="middle" class="pill" fill="#6ee7b7">Cached</text>
   <rect x="36" y="382" width="310" height="96" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="40,376 340,376 351,367 49,367" fill="#1d4ed8" stroke="#3b82f6" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="342,376 351,367 351,461 342,470" fill="#1e3a8a" stroke="#3b82f6" stroke-width="1" stroke-opacity="0.6"/>
   <rect x="32" y="376" width="310" height="96" rx="8" fill="#0d1526" stroke="#3b82f6" stroke-width="1.6"/>
   <rect x="32" y="386" width="4" height="76" rx="2" fill="#3b82f6"/>
-  <text x="47" y="399" class="card-title">Customer Token 0 Encoder</text>
+  <text x="47" y="399" class="card-title">Buyer profile MLP  ·  Token 0</text>
   <text x="47" y="416" class="card-sub">Company text + city/region/industry + CUST_11</text>
   <text x="47" y="433" class="card-hi">210,784 params → Token 0 (B, 1, 128)</text>
-  <rect x="47" y="445" width="61" height="18" rx="4" fill="#172554" stroke="#93c5fd" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="77.5" y="457.3" text-anchor="middle" class="pill" fill="#93c5fd">PyTorch</text>
-  <rect x="114" y="445" width="87" height="18" rx="4" fill="#1e1b4b" stroke="#a5b4fc" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="157.5" y="457.3" text-anchor="middle" class="pill" fill="#a5b4fc">BAAI/bge-m3</text>
-  <rect x="207" y="445" width="55" height="18" rx="4" fill="#083344" stroke="#67e8f9" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="234.5" y="457.3" text-anchor="middle" class="pill" fill="#67e8f9">Pandas</text>
+  <rect x="47" y="445" width="87" height="18" rx="4" fill="#1e1b4b" stroke="#a5b4fc" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="90.5" y="457.3" text-anchor="middle" class="pill" fill="#a5b4fc">BAAI/bge-m3</text>
+  <rect x="140" y="445" width="55" height="18" rx="4" fill="#083344" stroke="#67e8f9" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="167.5" y="457.3" text-anchor="middle" class="pill" fill="#67e8f9">Pandas</text>
   <rect x="36" y="500" width="310" height="96" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="40,494 340,494 351,485 49,485" fill="#0369a1" stroke="#38bdf8" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="342,494 351,485 351,579 342,588" fill="#0c4a6e" stroke="#38bdf8" stroke-width="1" stroke-opacity="0.6"/>
   <rect x="32" y="494" width="310" height="96" rx="8" fill="#0d1526" stroke="#38bdf8" stroke-width="1.6"/>
   <rect x="32" y="504" width="4" height="76" rx="2" fill="#38bdf8"/>
   <text x="47" y="517" class="card-title">32-Event History SEQ_10</text>
-  <text x="47" y="534" class="card-sub">Last 32 strictly-prior orders + live 5-span flags</text>
+  <text x="47" y="534" class="card-sub">Up to 32 prior purchase events + live 5-span flags</text>
   <text x="47" y="551" class="card-hi">4,352 params → (B, 32, 128) + 10 stats</text>
   <rect x="47" y="563" width="50" height="18" rx="4" fill="#083344" stroke="#67e8f9" stroke-width="0.85" stroke-opacity="0.65"/>
   <text x="72.0" y="575.3" text-anchor="middle" class="pill" fill="#67e8f9">NumPy</text>
@@ -157,7 +155,7 @@
   <rect x="147" y="687" width="74" height="18" rx="4" fill="#064e3b" stroke="#6ee7b7" stroke-width="0.85" stroke-opacity="0.65"/>
   <text x="184.0" y="699.3" text-anchor="middle" class="pill" fill="#6ee7b7">EB Priors</text>
   <rect x="227" y="687" width="74" height="18" rx="4" fill="#1e293b" stroke="#cbd5e1" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="264.0" y="699.3" text-anchor="middle" class="pill" fill="#cbd5e1">No Cliffs</text>
+  <text x="264.0" y="699.3" text-anchor="middle" class="pill" fill="#cbd5e1">5 spans</text>
   <rect x="36" y="742" width="310" height="102" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="40,736 340,736 351,727 49,727" fill="#0e7490" stroke="#06b6d4" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="342,736 351,727 351,827 342,836" fill="#155e75" stroke="#06b6d4" stroke-width="1" stroke-opacity="0.6"/>
@@ -177,35 +175,29 @@
   <polygon points="724,276 733,267 733,443 724,452" fill="#312e81" stroke="#6366f1" stroke-width="1" stroke-opacity="0.6"/>
   <rect x="424" y="276" width="300" height="178" rx="8" fill="#0d1526" stroke="#6366f1" stroke-width="1.6"/>
   <rect x="424" y="286" width="4" height="158" rx="2" fill="#6366f1"/>
-  <text x="439" y="299" class="card-title">2-Layer Memory Transformer</text>
-  <text x="439" y="316" class="card-sub">Self-attention over Token 0 + 32 orders</text>
-  <text x="439" y="333" class="card-hi-p">330,752 params · d=128 · 8H · FFN=384</text>
-  <text x="439" y="349" class="card-code">In:  [Token 0, Hist_1..32] (B, 33, 128)</text>
-  <text x="439" y="365" class="card-code">Mask: Token 0 unmasked (Cold-Start OK)</text>
-  <text x="439" y="381" class="card-code">Out: Contextual Memory M (B, 33, 128)</text>
-  <rect x="439" y="427" width="61" height="18" rx="4" fill="#1e1b4b" stroke="#a5b4fc" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="469.5" y="439.3" text-anchor="middle" class="pill" fill="#a5b4fc">PyTorch</text>
-  <rect x="506" y="427" width="68" height="18" rx="4" fill="#312e81" stroke="#c7d2fe" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="540.0" y="439.3" text-anchor="middle" class="pill" fill="#c7d2fe">All-Muon</text>
-  <rect x="580" y="427" width="68" height="18" rx="4" fill="#172554" stroke="#93c5fd" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="614.0" y="439.3" text-anchor="middle" class="pill" fill="#93c5fd">BF16 AMP</text>
+  <text x="439" y="299" class="card-title">Transformer encoder × 2</text>
+  <text x="439" y="316" class="card-sub">Buyer token + up to 32 events · (B, 33, 128)</text>
+  <text x="439" y="333" class="card-hi-p">330,752 params · d=128 · 8 heads</text>
+  <text x="439" y="349" class="card-code">1. Self-attention → Add + LayerNorm</text>
+  <text x="439" y="365" class="card-code">2. GELU MLP → Add + LayerNorm</text>
+  <text x="439" y="381" class="card-code">   MLP width 128 → 384 → 128</text>
+  <text x="439" y="398" class="card-code">Token 0 stays visible for new buyers.</text>
+  <text x="439" y="414" class="card-code">Output M (B, 33, 128)</text>
+  <rect x="439" y="427" width="68" height="18" rx="4" fill="#172554" stroke="#93c5fd" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="473" y="439.3" text-anchor="middle" class="pill" fill="#93c5fd">BF16 AMP</text>
   <rect x="810" y="184" width="310" height="128" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="814,178 1114,178 1125,169 823,169" fill="#047857" stroke="#10b981" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1116,178 1125,169 1125,295 1116,304" fill="#065f46" stroke="#10b981" stroke-width="1" stroke-opacity="0.6"/>
   <rect x="806" y="178" width="310" height="128" rx="8" fill="#0d1526" stroke="#10b981" stroke-width="1.6"/>
   <rect x="806" y="188" width="4" height="108" rx="2" fill="#10b981"/>
-  <text x="821" y="201" class="card-title">Main 8-Head Biased Cross-Attn</text>
+  <text x="821" y="201" class="card-title">Shared 8-head cross-attention</text>
   <text x="821" y="218" class="card-sub">Pure-Q (Q=v_bn) × Full-43 bilinear stats bias</text>
   <text x="821" y="235" class="card-hi-g">72,384 params + O(C) Repeat Competition</text>
   <text x="821" y="251" class="card-code">Full: C=1,231  |  Buy-Now: K≈4 seen</text>
-  <rect x="821" y="279" width="61" height="18" rx="4" fill="#064e3b" stroke="#6ee7b7" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="851.5" y="291.3" text-anchor="middle" class="pill" fill="#6ee7b7">PyTorch</text>
-  <rect x="888" y="279" width="68" height="18" rx="4" fill="#065f46" stroke="#a7f3d0" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="922.0" y="291.3" text-anchor="middle" class="pill" fill="#a7f3d0">All-Muon</text>
-  <rect x="962" y="279" width="55" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="989.5" y="291.3" text-anchor="middle" class="pill" fill="#5eead4">Pure-Q</text>
-  <rect x="1023" y="279" width="61" height="18" rx="4" fill="#1e293b" stroke="#cbd5e1" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1053.5" y="291.3" text-anchor="middle" class="pill" fill="#cbd5e1">Full-43</text>
+  <rect x="821" y="279" width="55" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="848.5" y="291.3" text-anchor="middle" class="pill" fill="#5eead4">Pure-Q</text>
+  <rect x="882" y="279" width="61" height="18" rx="4" fill="#1e293b" stroke="#cbd5e1" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="912.5" y="291.3" text-anchor="middle" class="pill" fill="#cbd5e1">Full-43</text>
   <rect x="810" y="350" width="310" height="130" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="814,344 1114,344 1125,335 823,335" fill="#047857" stroke="#10b981" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1116,344 1125,335 1125,463 1116,472" fill="#065f46" stroke="#10b981" stroke-width="1" stroke-opacity="0.6"/>
@@ -215,28 +207,20 @@
   <text x="821" y="384" class="card-sub">Shared trunk [384→192→96] + 5-span FiLM</text>
   <text x="821" y="401" class="card-hi-g">268,037 params → z_cond_main (B, C, 5)</text>
   <text x="821" y="417" class="card-code">Modulated by item_span (5,3) physics</text>
-  <rect x="821" y="447" width="61" height="18" rx="4" fill="#064e3b" stroke="#6ee7b7" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="851.5" y="459.3" text-anchor="middle" class="pill" fill="#6ee7b7">PyTorch</text>
-  <rect x="888" y="447" width="68" height="18" rx="4" fill="#065f46" stroke="#a7f3d0" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="922.0" y="459.3" text-anchor="middle" class="pill" fill="#a7f3d0">All-Muon</text>
-  <rect x="962" y="447" width="87" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1005.5" y="459.3" text-anchor="middle" class="pill" fill="#5eead4">5-Span FiLM</text>
+  <rect x="821" y="447" width="87" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="864.5" y="459.3" text-anchor="middle" class="pill" fill="#5eead4">5-Span FiLM</text>
   <rect x="810" y="628" width="310" height="152" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="814,622 1114,622 1125,613 823,613" fill="#b45309" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1116,622 1125,613 1125,763 1116,772" fill="#78350f" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.6"/>
   <rect x="806" y="622" width="310" height="152" rx="8" fill="#0d1526" stroke="#f59e0b" stroke-width="1.6"/>
   <rect x="806" y="632" width="4" height="132" rx="2" fill="#f59e0b"/>
   <text x="821" y="645" class="card-title">OptionAUnseenHead (Cross-Sell)</text>
-  <text x="821" y="662" class="card-sub">Isolated 8H unseen attn + 5-span FiLM MLP</text>
+  <text x="821" y="662" class="card-sub">Shared attention + separate FiLM head</text>
   <text x="821" y="679" class="card-hi-a">266,501 params · Pure Unseen@10: 47.9%</text>
   <text x="821" y="695" class="card-code">Signals: CF, Mgr 30d/90d, Industry</text>
   <text x="821" y="711" class="card-code">Out: z_cond_unseen (B, 1231, 5)</text>
-  <rect x="821" y="747" width="61" height="18" rx="4" fill="#451a03" stroke="#fcd34d" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="851.5" y="759.3" text-anchor="middle" class="pill" fill="#fcd34d">PyTorch</text>
-  <rect x="888" y="747" width="68" height="18" rx="4" fill="#78350f" stroke="#fde68a" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="922.0" y="759.3" text-anchor="middle" class="pill" fill="#fde68a">All-Muon</text>
-  <rect x="962" y="747" width="100" height="18" rx="4" fill="#1e293b" stroke="#e2e8f0" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1012.0" y="759.3" text-anchor="middle" class="pill" fill="#e2e8f0">Grad-Isolated</text>
+  <rect x="821" y="747" width="100" height="18" rx="4" fill="#1e293b" stroke="#e2e8f0" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="871" y="759.3" text-anchor="middle" class="pill" fill="#e2e8f0">Discovery</text>
   <rect x="1202" y="200" width="258" height="148" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="1206,194 1454,194 1465,185 1215,185" fill="#047857" stroke="#10b981" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1456,194 1465,185 1465,331 1456,340" fill="#065f46" stroke="#10b981" stroke-width="1" stroke-opacity="0.6"/>
@@ -247,12 +231,10 @@
   <text x="1213" y="251" class="card-hi-g">2,309 params · (B,5,18) → (B,5)</text>
   <text x="1213" y="267" class="card-code">In: 14D cust/span + 4D seen stats</text>
   <text x="1213" y="283" class="card-hi-g">Val AUC: 0.8803 · ECE: 0.0007</text>
-  <rect x="1213" y="315" width="61" height="18" rx="4" fill="#064e3b" stroke="#6ee7b7" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1243.5" y="327.3" text-anchor="middle" class="pill" fill="#6ee7b7">PyTorch</text>
-  <rect x="1280" y="315" width="50" height="18" rx="4" fill="#065f46" stroke="#a7f3d0" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1305.0" y="327.3" text-anchor="middle" class="pill" fill="#a7f3d0">ESMM</text>
-  <rect x="1336" y="315" width="87" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1379.5" y="327.3" text-anchor="middle" class="pill" fill="#5eead4">Bayes Shift</text>
+  <rect x="1213" y="315" width="50" height="18" rx="4" fill="#065f46" stroke="#a7f3d0" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="1238" y="327.3" text-anchor="middle" class="pill" fill="#a7f3d0">ESMM</text>
+  <rect x="1269" y="315" width="87" height="18" rx="4" fill="#042f2e" stroke="#5eead4" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="1312.5" y="327.3" text-anchor="middle" class="pill" fill="#5eead4">Bayes Shift</text>
   <rect x="1202" y="634" width="258" height="138" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="1206,628 1454,628 1465,619 1215,619" fill="#b45309" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1456,628 1465,619 1465,755 1456,764" fill="#78350f" stroke="#f59e0b" stroke-width="1" stroke-opacity="0.6"/>
@@ -262,12 +244,10 @@
   <text x="1213" y="668" class="card-sub">Predicts p(any_unseen | order, span)</text>
   <text x="1213" y="685" class="card-hi-a">2,117 params · (B,5,15) → (B,5)</text>
   <text x="1213" y="701" class="card-code">Controls repeat vs cross-sell mix</text>
-  <rect x="1213" y="739" width="61" height="18" rx="4" fill="#451a03" stroke="#fcd34d" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1243.5" y="751.3" text-anchor="middle" class="pill" fill="#fcd34d">PyTorch</text>
-  <rect x="1280" y="739" width="50" height="18" rx="4" fill="#78350f" stroke="#fde68a" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1305.0" y="751.3" text-anchor="middle" class="pill" fill="#fde68a">ESMM</text>
-  <rect x="1336" y="739" width="81" height="18" rx="4" fill="#1e293b" stroke="#e2e8f0" stroke-width="0.85" stroke-opacity="0.65"/>
-  <text x="1376.5" y="751.3" text-anchor="middle" class="pill" fill="#e2e8f0">Cross-Sell</text>
+  <rect x="1213" y="739" width="50" height="18" rx="4" fill="#78350f" stroke="#fde68a" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="1238" y="751.3" text-anchor="middle" class="pill" fill="#fde68a">ESMM</text>
+  <rect x="1269" y="739" width="81" height="18" rx="4" fill="#1e293b" stroke="#e2e8f0" stroke-width="0.85" stroke-opacity="0.65"/>
+  <text x="1309.5" y="751.3" text-anchor="middle" class="pill" fill="#e2e8f0">Cross-Sell</text>
   <rect x="1528" y="190" width="224" height="158" rx="8" fill="#02050d" opacity="0.55"/>
   <polygon points="1532,184 1746,184 1757,175 1541,175" fill="#be185d" stroke="#ec4899" stroke-width="1" stroke-opacity="0.75"/>
   <polygon points="1748,184 1757,175 1757,331 1748,340" fill="#831843" stroke="#ec4899" stroke-width="1" stroke-opacity="0.6"/>
@@ -275,7 +255,7 @@
   <rect x="1524" y="194" width="4" height="138" rx="2" fill="#ec4899"/>
   <text x="1539" y="207" class="card-title">ESMM Joint + Calibration</text>
   <text x="1539" y="224" class="card-sub">Log-prob fusion + OOF Platt + SKU</text>
-  <text x="1539" y="241" class="card-hi-g">15 ms Full | 0.24 ms Buy-Now</text>
+  <text x="1539" y="241" class="card-hi-g">Full ~15 ms · Gate 0.24 ms</text>
   <text x="1539" y="257" class="card-code">Seen: σ(z_ord)·σ(z_main)</text>
   <text x="1539" y="273" class="card-code">New:  σ(z_ord)·σ(z_ug)·σ(z_un)</text>
   <rect x="1539" y="315" width="74" height="18" rx="4" fill="#500724" stroke="#f9a8d4" stroke-width="0.85" stroke-opacity="0.65"/>
@@ -324,7 +304,7 @@
   <path d="M 733,336 L 745.6,336.0 Q 754,336 754.0,327.6 L 754.0,256.0 Q 754,246 764.0,246.0 L 803,246" fill="none" stroke="#60a5fa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrBlue)"/>
   <rect x="735.0" y="242.5" width="70" height="18" rx="4" fill="#070d1c" stroke="#60a5fa" stroke-width="1" stroke-opacity="0.85"/>
   <text x="770" y="255.2" text-anchor="middle" class="wire-lbl" fill="#60a5fa">M (33×128)</text>
-  <path d="M 733,396 L 742.0,396.0 Q 748,396 748.0,402.0 L 748.0,676.0 Q 748,686 758.0,686.0 L 803,686" fill="none" stroke="#fbbf24" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrAmber)"/>
+  <path d="M 845,306 V 317 Q 845,325 837,325 H 756 Q 748,325 748,333 V 678 Q 748,686 756,686 H 803" fill="none" stroke="#fbbf24" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrAmber)"/>
   <path d="M 351,774 L 772.0,774.0 Q 782,774 782.0,764.0 L 782.0,284.4 Q 782,276 790.4,276.0 L 803,276" fill="none" stroke="#22d3ee" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrCyan)"/>
   <rect x="544.0" y="764.5" width="60" height="18" rx="4" fill="#070d1c" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.85"/>
   <text x="574" y="777.2" text-anchor="middle" class="wire-lbl" fill="#22d3ee">cand_43</text>
@@ -335,9 +315,9 @@
   <path d="M 960,548 L 960,477" fill="none" stroke="#2dd4bf" stroke-width="1.9" stroke-dasharray="4,3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrTeal)"/>
   <rect x="923.5" y="500.5" width="73" height="18" rx="4" fill="#070d1c" stroke="#2dd4bf" stroke-width="1" stroke-opacity="0.85"/>
   <text x="960" y="513.2" text-anchor="middle" class="wire-lbl" fill="#2dd4bf">item_span</text>
-  <path d="M 1162,548 L 1316.0,548.0 Q 1326,548 1326.0,558.0 L 1326,625" fill="none" stroke="#2dd4bf" stroke-width="1.8" stroke-dasharray="4,3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrTeal)"/>
-  <rect x="1204.0" y="538.5" width="112" height="18" rx="4" fill="#070d1c" stroke="#2dd4bf" stroke-width="1" stroke-opacity="0.85"/>
-  <text x="1260" y="551.2" text-anchor="middle" class="wire-lbl" fill="#2dd4bf">cust_span (5,4)</text>
+  <path d="M 1089,474 V 552 Q 1089,560 1097,560 H 1318 Q 1326,560 1326,568 V 625" fill="none" stroke="#2dd4bf" stroke-width="1.8" stroke-dasharray="4,3" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrTeal)"/>
+  <rect x="1204.0" y="550.5" width="112" height="18" rx="4" fill="#070d1c" stroke="#2dd4bf" stroke-width="1" stroke-opacity="0.85"/>
+  <text x="1260" y="563.2" text-anchor="middle" class="wire-lbl" fill="#2dd4bf">seen sum + max</text>
   <path d="M 960,306 L 960,341" fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrGreen)"/>
   <rect x="976.5" y="313.5" width="99" height="18" rx="4" fill="#070d1c" stroke="#34d399" stroke-width="1" stroke-opacity="0.85"/>
   <text x="1026" y="326.2" text-anchor="middle" class="wire-lbl" fill="#34d399">(B, K/C, 128)</text>
@@ -352,7 +332,7 @@
   <text x="1492" y="209.2" text-anchor="middle" class="wire-lbl" fill="#34d399">p_purchase</text>
   <path d="M 1125,696 L 1195,696" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrAmber)"/>
   <rect x="1129.0" y="666.5" width="60" height="18" rx="4" fill="#070d1c" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.85"/>
-  <text x="1159" y="679.2" text-anchor="middle" class="wire-lbl" fill="#fbbf24">ctx (5D)</text>
+  <text x="1159" y="679.2" text-anchor="middle" class="wire-lbl" fill="#fbbf24">sum,max</text>
   <path d="M 1465,696 L 1488.0,696.0 Q 1498,696 1498.0,686.0 L 1498.0,313.2 Q 1498,304 1507.2,304.0 L 1521,304" fill="none" stroke="#fbbf24" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrAmber)"/>
   <rect x="1464.5" y="504.5" width="67" height="18" rx="4" fill="#070d1c" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.85"/>
   <text x="1498" y="517.2" text-anchor="middle" class="wire-lbl" fill="#fbbf24">z_unseen</text>
@@ -389,5 +369,5 @@
 <text x="1214" y="931" class="footer-cat" fill="#c4b5fd">LIVE SERVING, STANDALONE DEMO &amp; QUALITY GATES</text>
 <text x="1214" y="954" class="footer-txt">Python ThreadingHTTPServer REST API  ·  Zero-CDN HTML/JS + Offline 3D Canvas</text>
 <text x="1214" y="976" class="footer-sub">SHA-256 Sealed Releases · Atomic Hot-Reload · AST-Traced 404 MB Demo ZIP</text>
-<text x="1214" y="998" class="footer-sub">595 Synthetic CI Tests (pytest) · Ruff Static Gate · &lt;1e-5 Buy-Now Parity</text>
+<text x="1214" y="998" class="footer-sub">Synthetic tests + Ruff · Max. absolute order logit difference 5.96e-7</text>
 </svg>

@@ -52,7 +52,7 @@ Every metric below comes directly from strict temporal-split evaluation runs (ze
 | **Data Engineering & Features** | **Python 3.11+**, **Pandas**, **PyArrow / Parquet**, **NumPy**, **TOML** (`configs/product_scope.toml`) | Causal `< t` ERP sales ingestion (`NativeBaseNameFeatureEngine` `cand_38` + `_LiveExtraCand5Engine` manager/region/CF + `65D` structured technical specs + canonical pack-variant unification). |
 | **Renewal & Calibration Math** | **SciPy / NumPy** (`v5 EWMA Fenton-Wilkinson Log-Normal` survival, Train-Only Empirical Bayes priors, **OOF Platt Logistic Calibration**, analytic Bayes shift `log(q_-)`) | Cadence-invariant 5-span purchase hazard modeling (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`) achieving `0.0007` ECE without weekday cliff artifacts. |
 | **Serving, UI & 3D Docs** | **Python `ThreadingHTTPServer` REST API**, Zero-CDN **HTML5 Canvas + SVG** (`docs/architecture_3d.html`, `docs/architecture_3d.svg`), **SHA-256** release manifests | Zero external web frameworks or CDNs required — works 100% offline in the standalone demo ZIP with interactive 3-tab UI (Live Inference, Buy Now Radar, Historical Validation) and interactive 3D architecture explorer. |
-| **Quality & CI** | **pytest** (`595` synthetic CI tests), **Ruff** static analysis, **AST-traced Demo Packager** | Strict zero-leakage temporal split guards, `< 1e-5` Buy-Now parity tests, and automated demo-only ZIP packaging verified in isolated directories. |
+| **Quality & CI** | **pytest** (synthetic CI tests), **Ruff** static analysis, **AST-traced Demo Packager** | Strict zero-leakage temporal split guards, `< 1e-5` Buy-Now parity tests, and automated demo-only ZIP packaging verified in isolated directories. |
 
 ---
 

@@ -118,11 +118,11 @@
       <span>Wave2BE2ERanker (T2-1 5-Span ESMM)</span>
       <span class="pill">3D ARCHITECTURE</span>
     </div>
-    <div class="brand-sub">1,399,353 Total Params · 1,157,241 Per-Request · 1,231 Formulations · 5 Horizons (1d..60d)</div>
+    <div class="brand-sub">~1.40M parameters · ~1.16M online · 1,231 Formulations · 5 Horizons (1d..60d)</div>
   </div>
   <div class="controls-card">
     <div class="btn-row">
-      <button class="ctrl active" id="mode-full" type="button">Full E2E Inference (1,231 SKUs)</button>
+      <button class="ctrl active" id="mode-full" type="button">Full E2E Inference (1,231 formulations)</button>
       <button class="ctrl mode-buynow" id="mode-buynow" type="button">Separated Buy-Now Gate (K≈4 Seen)</button>
       <button class="ctrl mode-offline" id="mode-offline" type="button">Offline ProductTower Cache</button>
     </div>
@@ -156,7 +156,7 @@
     Single-stage End-to-End 5-Span ESMM neural ranker trained with All-Muon (2D/3D weights) + AdamW (1D/embeddings) on uniform-calendar negative dates. Scores all 1,231 active formulations in one pass (~15 ms CPU) or runs strictly over each buyer's K seen formulations for Buy-Now Radar (0.24 ms/user CPU, &lt;1e-5 parity).
   </div>
   <div class="kv-grid">
-    <div class="kv"><div class="k">Parameters</div><div class="v" id="i-params">1,399,353 total</div></div>
+    <div class="kv"><div class="k">Parameters</div><div class="v" id="i-params">~1.40M total</div></div>
     <div class="kv"><div class="k">Tensor Flow</div><div class="v" id="i-shape">(B, 1231, 5)</div></div>
     <div class="kv"><div class="k">Optimizer</div><div class="v" id="i-opt">All-Muon + AdamW</div></div>
     <div class="kv"><div class="k">Val Benchmark</div><div class="v" id="i-bench">R@10 82.09% · AUC 0.880</div></div>
@@ -266,7 +266,7 @@
     {
       id: 'mem_transformer',
       label: '2-Layer Memory Transformer',
-      sub: '33 Tokens · d=128 · 8H\n[PyTorch · All-Muon · Colab L4]',
+      sub: '8-head self-attention → MLP\n[128 → 384 → 128 · GELU]',
       stack: ['PyTorch 2.14', 'All-Muon Optimizer', 'Colab L4 · BF16 AMP'],
       tier: 'UNIFIED CUSTOMER MEMORY',
       x: -1.1, y: 0.0, z: 0.0, w: 2.15, h: 2.1, d: 1.65,
@@ -278,14 +278,14 @@
       bench: 'Self-attention over history',
       eq: 'M = TransformerEncoder_2L(concat([t_0, t_hist]), mask=attn_mask)\nToken 0 is never masked (supports cold-start customers)',
       file: 'wave2b_models.py :: memory_encoder',
-      desc: '2-layer, 8-head Transformer encoder contextualizing Customer Token 0 together with all 32 historical purchase tokens so every memory slot encodes basket cadence, brand loyalty, and portfolio trajectory.'
+      desc: 'A profile MLP creates token 0, followed by up to 32 purchase events. Each encoder layer runs eight-head self-attention and then a feed-forward MLP, with a residual connection and LayerNorm after each step. The second layer produces the memory for candidate cross-attention.'
     },
     {
       id: 'main_xattn',
       label: '8-Head Biased Cross-Attn',
       sub: 'Pure-Q × Full-43 + RCR\n[PyTorch · PyArrow · All-Muon]',
       stack: ['PyTorch 2.14', 'All-Muon', 'PyArrow 25', 'NumPy Feature Engine'],
-      tier: 'MAIN REPEAT INTERACTION',
+      tier: 'SHARED CROSS-ATTENTION',
       x: 1.9, y: 0.85, z: -1.35, w: 2.15, h: 1.2, d: 1.4,
       color: '#10b981',
       modes: ['full', 'buynow'],
@@ -317,19 +317,19 @@
     {
       id: 'option_a',
       label: 'OptionAUnseenHead',
-      sub: 'Dedicated 8H Cross-Sell\n[PyTorch · All-Muon · Grad-Iso]',
-      stack: ['PyTorch 2.14', 'All-Muon', 'Gradient-Isolated', 'Colab L4'],
+      sub: 'Discovery FiLM head\n[Shared attention · 5 spans]',
+      stack: ['PyTorch 2.14', 'All-Muon', 'Shared attention', 'Colab L4'],
       tier: 'SEPARATED CROSS-SELL HEAD',
       x: 3.35, y: -1.25, z: 1.65, w: 2.6, h: 1.35, d: 1.45,
       color: '#f59e0b',
       modes: ['full'],
       params: '266,501 (19.0%)',
       shape: '(B, 1231, 5) Unseen Logits',
-      opt: 'All-Muon (Attn + Trunk)',
+      opt: 'All-Muon (Trunk)',
       bench: 'Pure Unseen@10: 2,153/4,496 (47.9%)',
-      eq: 'Isolated from repeat gradients (detached memory / separate QKV)\nScores strictly unseen candidates via CF, manager, industry & equipment signals',
+      eq: 'Shared cross-attention → discovery MLP\nScores strictly unseen candidates via CF, manager, industry & equipment signals',
       file: 'wave2b_models.py :: OptionAUnseenHead',
-      desc: 'Completely separated cross-sell branch preventing high-confidence repeat items from dominating gradients. Skipped 100% in Buy-Now Radar (forward_order_gate_only), saving ~50% of per-candidate compute.'
+      desc: 'At inference the discovery MLP reuses the main attention context and scores formulations the buyer has never ordered. Order-only inference skips this branch.'
     },
     {
       id: 'order_gate',
@@ -346,7 +346,7 @@
       bench: 'Val ROC-AUC 0.8803 · ECE 0.0007',
       eq: 'in_18 = [static_cust_8, seen_cnt, mean_qty, cust_span_4,\n         weighted_due, weighted_qty_due, Σp_seen, max(p_seen)]\nz_order[s] = OrderGate_s(in_18) + bayes_shift_1d',
       file: 'wave2b_models.py :: esmm_order_gate_head',
-      desc: 'Predicts whether the customer will place ANY order in each of the 5 future spans. Depends strictly on customer state + seen-item summaries (zero unseen items!), enabling 0.24 ms/buyer CPU scans across all 8,723 buyers with 5.96e-7 parity.'
+      desc: 'Predicts the probability of an order in each window from customer features and previously purchased items. CPU inference averaged 0.24 ms per buyer for 2,678 active buyers and 0.17 ms across all 8,723 buyers. The maximum absolute difference from the full model’s order logits was 5.96e-7.'
     },
     {
       id: 'unseen_gate',
@@ -395,14 +395,15 @@
     { from: 'span_engine', to: 'main_mlp', modes: ['full', 'buynow'], color: '#2dd4bf' },
     { from: 'span_engine', to: 'order_gate', modes: ['full', 'buynow'], color: '#2dd4bf' },
     { from: 'mem_transformer', to: 'main_xattn', modes: ['full', 'buynow'], color: '#818cf8' },
-    { from: 'mem_transformer', to: 'option_a', modes: ['full'], color: '#f59e0b' },
+    { from: 'main_xattn', to: 'option_a', modes: ['full'], color: '#f59e0b' },
     { from: 'main_xattn', to: 'main_mlp', modes: ['full', 'buynow'], color: '#34d399' },
     { from: 'main_mlp', to: 'order_gate', modes: ['full', 'buynow'], color: '#34d399' },
     { from: 'main_mlp', to: 'joint_out', modes: ['full'], color: '#34d399' },
     { from: 'option_a', to: 'joint_out', modes: ['full'], color: '#fbbf24' },
     { from: 'order_gate', to: 'joint_out', modes: ['full', 'buynow'], color: '#4ade80' },
     { from: 'unseen_gate', to: 'joint_out', modes: ['full'], color: '#facc15' },
-    { from: 'mem_transformer', to: 'unseen_gate', modes: ['full'], color: '#eab308' }
+    { from: 'main_mlp', to: 'unseen_gate', modes: ['full'], color: '#34d399' },
+    { from: 'option_a', to: 'unseen_gate', modes: ['full'], color: '#eab308' }
   ];
 
   const NODE_MAP = Object.fromEntries(NODES.map(n => [n.id, n]));

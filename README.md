@@ -21,8 +21,8 @@ I trained on **137,765 orders** before February 2026 and validated on February�
 | Model | Recall@10 | NDCG@10 |
 |:---|---:|---:|
 | CatBoost | 81.61% | 0.64380 |
-| Transformer with a discovery head | **82.26%** | 0.65476 |
-| Transformer with five forecast windows (T2-1) | 82.09% | **0.65614** |
+| Transformer with a discovery head (Phase 7) | **82.26%** | 0.65476 |
+| Five-window Transformer (T2-1, Phase 8) | 82.09% | **0.65614** |
 
 The first Transformer gained **0.65 percentage points** of recall over CatBoost. The five-window model traded 0.17 points of recall for a higher NDCG@10. The next-day purchase model reached **0.8803 ROC-AUC** across 24,878 buyer-days, including days without orders.
 
@@ -40,18 +40,19 @@ For the discovery-only evaluation, each buyer’s candidate list excludes prior 
 | **Returning Calendar (`24,878` Buyer-Days, `1.24%` rate)** | Order Gate `p_purchase` ROC-AUC (1d) | **`0.8803`** |
 | **Returning Calendar Calibration** | OOF Platt ECE-15 / Brier Score | **`0.0007`** / **`0.0111`** |
 | **Future Horizons (`1–7d` .. `31–60d`)** | Window Recall@10 / Any-Buy ROC-AUC | **`78.5% – 80.3%`** / **`0.863 – 0.875`** |
-| **Model Footprint** | Total / Per-Request Parameters | **`1,399,353`** / **`1,157,241`** |
+| **Model Footprint** | [Parameters](docs/TECHNICAL_ARCHITECTURE.md) in total / excluding the cached product tower | ≈1.40M / ≈1.16M |
 
 </details>
 
 ## Architecture
 
-I used self-attention to encode the order history and cross-attention to compare each candidate with prior purchases. A separate discovery head scores products the buyer has never ordered. Evaluating that head independently exposed a trade-off hidden in the aggregate ranking score.
+In **T2-1**, I used an MLP to encode the buyer profile and placed that token before up to 32 purchase events. Two Transformer encoder layers process the sequence. Each applies eight-head self-attention followed by a feed-forward MLP, with a residual connection and layer normalization after each step.
 
+Each product embedding then queries the encoded history through shared cross-attention. Separate heads score repeat purchases and new products. The ESMM gates combine those scores with the probability of an order in each forecast window.
 
-[![How purchase history, product features and reorder timing feed the ranking model](docs/architecture_3d.svg)](docs/architecture_3d.svg)
+[![T2-1 architecture. A buyer MLP and two Transformer encoder layers feed shared cross-attention with cached product vectors. Repeat and discovery heads feed five-window ESMM gates.](docs/model-overview.svg)](docs/model-overview.svg)
 
-[Interactive 3D diagram](docs/architecture_3d.html) · [Training code](recommender/experiments/v2_full/) · [Serving code](recommender/deployment_training/)
+[Detailed architecture (SVG)](docs/architecture_3d.svg) · [Interactive 3D diagram](docs/architecture_3d.html) · [Training code](recommender/experiments/v2_full/) · [Serving code](recommender/deployment_training/)
 
 Download the HTML diagram and open it locally to explore the layers.
 
@@ -159,7 +160,7 @@ PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training run \
 | :--- | :--- |
 | [`docs/TECHNICAL_ARCHITECTURE.md`](docs/TECHNICAL_ARCHITECTURE.md) | Complete technical spec: feature schemas, v5 Log-Normal replenishment equations, `Wave2BE2ERanker` param breakdown, ESMM factorization, training & serving API. |
 | [`docs/PROJECT_EVOLUTION.md`](docs/PROJECT_EVOLUTION.md) | Complete Phase 0 → Phase 9 engineering evolution, verified benchmark progression, turning points, and technology stack rationale. |
-| [`docs/architecture_3d.html`](docs/architecture_3d.html) / [`docs/architecture_3d.svg`](docs/architecture_3d.svg) | Interactive offline 3D architecture viewer + 5-stage 3D vector diagram with embedded tech stack badges. |
+| [Model overview](docs/model-overview.svg) · [Detailed diagram](docs/architecture_3d.svg) · [3D viewer](docs/architecture_3d.html) | T2-1 encoder, ranking heads, ESMM gates and CPU inference paths. |
 | [`recommender/deployment_training/`](recommender/deployment_training/) | Production 100%-data preparation, training, immutable SHA-256 release bundling, `DeploymentLiveInferenceEngine`, HTTP server, CLI, and standalone ZIP packager. |
 | [`recommender/experiments/v2_full/`](recommender/experiments/v2_full/) | Core T2-1 5-Span ESMM architecture (`wave2b_models.py`, `span_replenishment.py`, `replenishment_timing.py`, `extra_features.py`, `multi_horizon.py`, `muon.py`, `demo_engine.py`, `run_v2_full_neg_dates.py`). |
 | [`recommender/experiments/roadmap_v2/`](recommender/experiments/roadmap_v2/) | Base-name feature engine (`native_base_name.py`), commercial & parsed-spec features, dated baskets, and the unified web dashboard (`demo_dashboard.py`). |

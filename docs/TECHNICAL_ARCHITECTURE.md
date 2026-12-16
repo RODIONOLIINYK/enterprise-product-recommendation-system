@@ -2,7 +2,7 @@
 
 ![Wave2BE2ERanker 3D Architecture](architecture_3d.svg)
 
-> **Interactive 3D Explorer:** Open [`docs/architecture_3d.html`](architecture_3d.html) in any browser (100% offline, zero CDN dependencies) to orbit the 3D architecture 360°, switch between **Full E2E Inference (1,231 SKUs)**, **Separated Buy-Now Gate (`K≈4` Seen)**, and **Offline ProductTower Cache**, and click any module to inspect exact tensor shapes, equations, parameter counts, and technology stack tags.
+> **Interactive 3D Explorer:** Open [`docs/architecture_3d.html`](architecture_3d.html) in any browser (100% offline, zero CDN dependencies) to orbit the 3D architecture 360°, switch between **Full E2E Inference (1,231 formulations)**, **Separated Buy-Now Gate (`K≈4` Seen)**, and **Offline ProductTower Cache**, and click any module to inspect exact tensor shapes, equations, parameter counts, and technology stack tags.
 >
 > **Project History & Achieved Gains:** See [`docs/PROJECT_EVOLUTION.md`](PROJECT_EVOLUTION.md) for the complete Phase 0 → Phase 9 progression (`17.88% → 82.26%` Recall@10, `0.0925 → 0.65614` NDCG@10, `0.8803` Order Gate AUC, `0.0007` ECE, `0.24 ms/buyer` Buy-Now Radar).
 
@@ -10,7 +10,7 @@
 
 ## 1. System Overview & Temporal Governance
 
-The final system is a **single-stage End-to-End 5-Span ESMM neural recommender (`Wave2BE2ERanker`)** that jointly answers two B2B commercial questions across five disjoint future horizons (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`):
+The final system is a **single-stage End-to-End 5-Span ESMM neural recommender (`Wave2BE2ERanker`)** that jointly answers two B2B commercial questions across five forecast windows (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`):
 
 1. **Order Probability (`p_purchase`):** Will customer $c$ place *any* order in span $s$?
 2. **Product & Cross-Sell Ranking (`1,231` formulations → pack SKUs):** Which repeat formulations are due for replenishment, and which unseen formulations are strongest cross-sell candidates?
@@ -29,7 +29,7 @@ All features, sequences, replenishment statistics, and catalogue eligibility mas
 | **Deep Learning** | `PyTorch` (`torch.nn`, `BF16 AMP`), **`All-Muon + AdamW`** | Single-stage `Wave2BE2ERanker` (`1.40M` params); Newton-Schulz orthogonalization on `>90%` of matrix weights. |
 | **Compute** | **Google Colab (NVIDIA L4 24GB GPU)**, `MPS` / `CPU` | `42.8 min` 100%-data training via pinned GPU-resident ring buffer; deterministic commodity CPU live serving (`~15 ms` full slate, `0.24 ms/buyer` Buy-Now). |
 | **NLP & Data** | **`BAAI/bge-m3`** (`1024D`), `Pandas`, `PyArrow / Parquet`, `NumPy`, `SciPy` | Multilingual formulation/company embeddings, causal `< t` feature engines, v5 EWMA Fenton-Wilkinson Log-Normal renewal, OOF Platt calibration. |
-| **Serving & QA** | Python `ThreadingHTTPServer`, Zero-CDN HTML5 Canvas/SVG, `SHA-256`, `pytest` (`595` CI tests), `Ruff` | Offline standalone demo bundle, live REST API + 3-tab dashboard, cryptographic release verification. |
+| **Serving & QA** | Python `ThreadingHTTPServer`, Zero-CDN HTML5 Canvas/SVG, `SHA-256`, `pytest`, `Ruff` | Offline standalone demo bundle, live REST API + 3-tab dashboard, cryptographic release verification. |
 
 ---
 
@@ -84,16 +84,21 @@ Audited directly from `release/v2_full_202612/best_ndcg.pt`:
 | **Memory Transformer** | 2-layer TransformerEncoder (`d=128`, `8` heads, `FFN=384`) | `(B, 33, 128)` | `330,752` | `23.64%` | Full + Buy-Now |
 | **Main Cross-Attention** | 8-head Pure-Q (`Q=v_bn`) + Full-43 bilinear stats bias | `(B, C, 128)` | `72,384` | `5.17%` | Full (`C=1231`) / Buy-Now (`K≈4`) |
 | **Main 5-Span FiLM MLP** | Trunk `[384, 192, 96]` + `main_span_films` + `main_span_out` | `(B, C, 5)` | `268,037` | `19.15%` | Full (`C=1231`) / Buy-Now (`K≈4`) |
-| **Option A Unseen Head** | `OptionAUnseenHead` (8-head unseen attn + 5-span FiLM MLP) | `(B, 1231, 5)` | `266,501` | `19.04%` | **Full only** (skipped in Buy-Now) |
+| **Option A Unseen Head** | `OptionAUnseenHead` (shared attention context + 5-span FiLM MLP) | `(B, 1231, 5)` | `266,501` | `19.04%` | **Full only** (skipped in Buy-Now) |
 | **ESMM Order Gate** | `esmm_order_gate_head` (`18D → 64D` + 5-span FiLM → `5`) | `(B, 5)` | `2,309` | `0.17%` | Full + Buy-Now |
 | **ESMM Unseen Gate** | `esmm_unseen_gate_head` (`15D → 64D` + 5-span FiLM → `5`) | `(B, 5)` | `2,117` | `0.15%` | **Full only** (skipped in Buy-Now) |
-| **Total** | **`Wave2BE2ERanker` (`T2-1`)** | `(B, 1231, 5)` | **`1,399,353`** | `100.0%` | **`1,157,241` per-request** |
+| **Listed module subtotal** | **`Wave2BE2ERanker` (`T2-1`)** | `(B, 1231, 5)` | **`1,399,348`** | `100.0%` | **`1,157,236` excluding the cached tower** |
+
+The nine module counts sum to five fewer parameters than the previous total of 1,399,353. The [implementation](../recommender/experiments/v2_full/wave2b_models.py) registers a five-element Boolean buffer, `_span_one_hot_5d`. Whether the original count included this buffer is unverified.
 
 ### Key Architectural Mechanisms
+
+The profile MLPs produce the first token. Up to 32 product embeddings with position and type information follow it. Each of two Transformer encoder layers applies eight-head self-attention, a residual connection and LayerNorm, then a feed-forward MLP (`128 → 384 → 128`, GELU) with another residual connection and LayerNorm. Only then do the candidate products query the encoded sequence via cross-attention.
+
 1. **Pure-Q Candidate Queries (`Q = v_bn`):** Eliminates redundant candidate projection MLPs; candidates attend directly in the shared `128D` formulation manifold.
 2. **Full-43 Bilinear Statistics Attention Bias:** Each of the 8 cross-attention heads adds $[1, \mathbf{s}_c]^\top W_h [1, \mathbf{s}_m]$ linking all 43 candidate features to the 10 sequence / customer statistics.
 3. **`O(C)` Seen-Only Repeat Competition Context (RCR):** Aggregates due pressure and max/mean repeat scores strictly across the customer's seen items so competing pack/formulation substitutes calibrate against each other without quadratic $O(C^2)$ cost.
-4. **Separated `OptionAUnseenHead`:** Isolates unseen cross-sell gradients from dominant repeat items via dedicated cross-attention and MLP trunk, lifting Pure Unseen Recall@10 to **`47.9%`** (`2,153 / 4,496`).
+4. **Discovery head (`OptionAUnseenHead`).** At inference, the discovery MLP reuses the shared cross-attention output and scores new-to-buyer formulations. T2-1 reached a discovery-only Recall@10 of **`47.9%`** (`2,153 / 4,496`).
 
 ---
 
@@ -105,7 +110,7 @@ $$P(\text{buy seen } i, s) = \sigma(z_{\text{order}, s}) \cdot \sigma(z_{\text{c
 
 $$P(\text{buy unseen } i, s) = \sigma(z_{\text{order}, s}) \cdot \sigma(z_{\text{unseen\_gate}, s}) \cdot \sigma(z_{\text{cond\_unseen}, i, s})$$
 
-### Why Buy-Now Radar Runs 87× Faster with Bit-Exact Parity
+### Order-only inference and numerical agreement
 `esmm_order_gate_head` takes an `18D` per-span vector consisting of `14D` customer/replenishment features plus `4D` seen-item summaries (`weighted_due_count`, `weighted_qty_due`, $\sum_{i \in \text{seen}} p_{m,i}$, $\max_{i \in \text{seen}} p_{m,i}$). It has **zero dependence** on unseen formulations, `OptionAUnseenHead`, or `esmm_unseen_gate_head`.
 
 [`Wave2BE2ERanker.forward_order_gate_only()`](../recommender/experiments/v2_full/wave2b_models.py) executes Customer Token 0 → Memory Transformer → Main Cross-Attn → Main 5-Span MLP → `esmm_order_gate_head` **strictly over each buyer's $K$ seen formulations** (median $K=4$, mean $7.78$, vs. $C=1,231$ — a **158× candidate reduction**):
