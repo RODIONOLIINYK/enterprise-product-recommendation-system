@@ -4,6 +4,8 @@
 
 I trained a **PyTorch Transformer** that beat CatBoost on product ranking and extended it to forecast reorders.
 
+[![Transformer · Cross-attention](https://img.shields.io/badge/Transformer-Cross--attention-345BB5)](#architecture) [![ESMM · 5 windows](https://img.shields.io/badge/ESMM-5%20windows-7547AD)](docs/TECHNICAL_ARCHITECTURE.md) [![Optimizer · Muon + AdamW](https://img.shields.io/badge/Optimizer-Muon%20%2B%20AdamW-087A72)](recommender/experiments/v2_full/muon.py)
+
 [![Synthetic tests and lint](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml/badge.svg)](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml) ![PyTorch](https://img.shields.io/badge/PyTorch-D84427?logo=pytorch&logoColor=white) ![Python 3.12](https://img.shields.io/badge/Python%203.12-3776AB?logo=python&logoColor=white)
 
 [Results](#results) · [Run the tests](#quick-start) · [Model](recommender/experiments/v2_full/wave2b_models.py) · [Architecture](docs/TECHNICAL_ARCHITECTURE.md) · [Experiments](docs/PROJECT_EVOLUTION.md)
