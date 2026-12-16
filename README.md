@@ -1,42 +1,36 @@
-# B2B product ranking and replenishment
+<div align="center">
 
-Which products is a buyer likely to reorder, and when will the next order arrive? This PyTorch system ranks product formulations across pack sizes and estimates purchase probability over five forecast windows. It scores repeat purchases and new products separately so that strong reorder performance cannot hide weak discovery.
+# B2B Product Recommender
 
-On **16,623 later validation baskets**, the T2-1 model reached **82.09% Recall@10** and **0.6561 NDCG@10** at the formulation level. The next-day order model reached **0.8803 ROC-AUC** across 24,878 returning-buyer days, including days without orders. These are offline results from the chronological split.
+A Transformer that predicts **what a business will buy next** and **when it will reorder**.
 
-[Model implementation](recommender/experiments/v2_full/wave2b_models.py) · [Technical design](docs/TECHNICAL_ARCHITECTURE.md) · [Experiment history](docs/PROJECT_EVOLUTION.md) · [CI runs](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml)
+[![Synthetic tests and lint](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml/badge.svg)](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml) ![PyTorch](https://img.shields.io/badge/PyTorch-D84427?logo=pytorch&logoColor=white) ![Python 3.12](https://img.shields.io/badge/Python%203.12-3776AB?logo=python&logoColor=white)
 
-## Run the public tests
+[Results](#results) · [Run the tests](#quick-start) · [Model](recommender/experiments/v2_full/wave2b_models.py) · [Architecture](docs/TECHNICAL_ARCHITECTURE.md) · [Experiments](docs/PROJECT_EVOLUTION.md)
 
-[![Synthetic tests and lint](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml/badge.svg)](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml)
-
-The synthetic suite exercises the pipeline without private transactions, trained weights or embedding downloads. From the repository root with Python 3.12 on Linux, follow the [CI environment](.github/workflows/synthetic.yml).
-
-```bash
-python3.12 -m venv venv
-./venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
-./venv/bin/python -m pip install -r requirements-dev.txt
-PYTHONPATH=. ./venv/bin/pytest tests/ --synthetic-only -q
-```
-
-For a quick code review, start with [chronological splits](tests/test_split.py) and [deployment checks](tests/test_deployment_training.py). Reproducing the reported metrics requires private data and checkpoints. The full-data refit serves live requests and is separate from the model used for validation.
-
-![Model architecture from buyer history to product ranking and purchase probability](docs/architecture_3d.svg)
-
-Download the [interactive architecture diagram](docs/architecture_3d.html) and open the HTML file locally.
-
-## Key Capabilities
-
-- **Full-Pool 5-Horizon Product Ranking (`Live Inference`):** Scores all **`1,231`** active pack-free formulations across **`43,830`** searchable ERP companies (`8,771` active buyers) in **`~15 ms` model / `~48 ms` total on CPU** across 5 forecast windows (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`), resolving each top formulation to the customer's exact pack-size SKU.
-- **Fast Separated `p_purchase` Order Gate (`Buy Now Radar`):** [`Wave2BE2ERanker.forward_order_gate_only()`](recommender/experiments/v2_full/wave2b_models.py) uses only previously purchased formulations (median 4 of 1,231) and skips cross-sell scoring. The maximum absolute logit difference from full scoring was **`5.96e-7`**.
-  - **Active 90d (`2,678` buyers):** `0.64 s` neural gate (`0.24 ms/buyer`), `5.07 s` fresh end-to-end, `1.0 ms` cached.
-  - **All ERP Buyers (`8,723` buyers):** `1.46 s` neural gate (`0.17 ms/buyer`), `11.05 s` fresh end-to-end, `2.3 ms` cached.
-- **Out-of-Time Train → Val Validation (`Historical Validation`):** Runs the companion **Train-Split T2-1 model** (trained strictly `< 2026-02-01`, zero held-out Test `>= 2026-07-01` access) live over all **`16,623` Validation baskets (`2026-02-02 .. 2026-06-30`)** for both **Basket Ranking Validation** and **`p_purchase` Val-Date Backtesting** against actual orders.
-- **Standalone Portable Demo ZIP:** Package both model versions, minimal runtime data, code, and one-click macOS/Linux/Windows start & stop launchers into a single **~405 MB** launchable ZIP.
+</div>
 
 ---
 
-## Out-of-time validation (Train `< 2026-02-01` → Val `2026-02-02 .. 2026-06-30`)
+A buyer who regularly orders the same lubricant might switch from a 20 L pail to a 200 L drum. The model ranks the underlying formulation first, then resolves the pack size. That lets it learn from repeat purchases across SKUs and measure discovery separately.
+
+## Results
+
+Training used **137,765 order baskets** before February 2026. The comparison below uses **16,623 later baskets** from February through June. Both metrics measure ranking at the formulation level.
+
+| Model | Recall@10 | NDCG@10 |
+|:---|---:|---:|
+| CatBoost | 81.61% | 0.64380 |
+| Transformer with a discovery head | **82.26%** | 0.65476 |
+| Transformer with five forecast windows (T2-1) | 82.09% | **0.65614** |
+
+The first Transformer gained **0.65 percentage points** of recall over CatBoost. The five-window model traded 0.17 points of recall for a higher NDCG@10. The next-day purchase model reached **0.8803 ROC-AUC** across 24,878 buyer-days, including days without orders.
+
+
+<details>
+<summary><strong>Discovery, calibration and forecast windows</strong></summary>
+
+For the discovery-only evaluation, each buyer’s candidate list excludes prior purchases. The earlier Transformer’s discovery checkpoint recovered 2,350 of 4,496 new targets in the top ten. The T2-1 checkpoint recovered 2,153. The [experiment log](docs/PROJECT_EVOLUTION.md) documents the checkpoints and the separate held-out experiment.
 
 | Benchmark | Metric | T2-1 5-Span ESMM (`best_ndcg.pt`, Ep 4) |
 | :--- | :--- | ---: |
@@ -48,35 +42,46 @@ Download the [interactive architecture diagram](docs/architecture_3d.html) and o
 | **Future Horizons (`1–7d` .. `31–60d`)** | Window Recall@10 / Any-Buy ROC-AUC | **`78.5% – 80.3%`** / **`0.863 – 0.875`** |
 | **Model Footprint** | Total / Per-Request Parameters | **`1,399,353`** / **`1,157,241`** |
 
----
+</details>
 
-## Experiment history
+## Architecture
 
-The [experiment log](docs/PROJECT_EVOLUTION.md) tracks changes to the data, prediction target and model. Compare scores only within the same evaluation protocol. Phase 7 reports a separate held-out result for trained pairs. Phase 9 measures serving speed and numerical agreement.
+[![How purchase history, product features and reorder timing feed the ranking model](docs/architecture_3d.svg)](docs/architecture_3d.svg)
 
-| Stage | Milestone | Recall@10 or latency | NDCG@10 or logit difference | Finding |
-| :--- | :--- | :---: | :---: | :--- |
-| **Phase 1** | Popularity Baseline (strict temporal split) | `17.88%` | `0.0925` | Zero-leakage benchmark floor |
-| **Phase 2** | First Two-Tower (`BAAI/bge-m3` + History Transformer) | `47.60%` | `0.3007` | **`+29.72 pp`** Recall@10 |
-| **Phase 3–4** | `UPS-CANR` Cross-Attn + Rolling Pool + Bilinear Stats Attn | `76.15%` | `0.5924` | **`+28.55 pp`** Recall@10, `11.25%` New@10 |
-| **Phase 5** | Rolling Causality (`< t`) + 100-Slates | `77.10%` | `0.6022` | Beat CatBoost (`75.82%`) by **`+1.28 pp`** & **`+53`** new hits |
-| **Phase 6** | Canonical `base_name` Unification + Full-Pool Stage 5 | `80.89%` | `0.6346` | **`400×`** speedup (`1,845 ms → 4.6 ms`), `21.62%` New@10 |
-| **Phase 7** | 3-Year `v2_full` Single-Stage E2E (`Wave2BE2ERanker`) | `82.26%` | `0.65476` | Beat `v2_full` CatBoost (`81.61%`), **`52.27%`** Pure Unseen@10, **`83.03%`** held-out Recall@10 on trained pairs |
-| **Phase 8** | **T2-1 5-Span ESMM + v5 Log-Normal + All-Muon** | `82.09%` | **`0.65614`** | **Order Gate AUC `0.8803`**, **OOF ECE `0.0007`**, 4 future horizons `78.5%–80.3%` |
-| **Phase 9** | **100%-Data Colab L4 Refit + Separated Buy-Now Gate + Demo ZIP** | `~15 ms` live | `5.96e-7` max difference | **`0.24 ms/buyer`** Buy-Now (`87×` neural / `38×` E2E speedup), **`12.4×`** Top-20 Val-date lift |
+[Interactive 3D diagram](docs/architecture_3d.html) · [Training code](recommender/experiments/v2_full/) · [Serving code](recommender/deployment_training/)
 
----
+Download the HTML diagram and open it locally to explore the layers.
 
-## Technology Stack
+The full model scores all **1,231 formulations** for a buyer. For the narrower question of who will order tomorrow, the [order gate](recommender/experiments/v2_full/wave2b_models.py) needs only previously purchased formulations, a median of four per buyer. The largest absolute difference from the full model’s order logits was 5.96 × 10⁻⁷.
 
-- **Modeling & Optimization:** `PyTorch` (`BF16 AMP`, SDPA/einsum), custom **`All-Muon + AdamW`** optimizer (`>90%` params orthogonalized via Newton-Schulz), `Wave2BE2ERanker` (`1.40M` params).
-- **Training & Compute:** **Google Colab (NVIDIA L4 24GB GPU)** with pinned GPU-resident ring buffer (`42.8 min` full 100%-data refit); Apple Silicon `MPS` / deterministic `CPU` serving.
-- **Embeddings & Data Pipeline:** **`BAAI/bge-m3`** (`1024D` multilingual text), **Python 3.11+**, **Pandas**, **PyArrow / Parquet**, **NumPy**, **SciPy** (v5 EWMA Fenton-Wilkinson Log-Normal renewal + OOF Platt calibration).
-- **Serving, UI & QA:** Python `ThreadingHTTPServer` REST API, Zero-CDN interactive **HTML5 Canvas 3D + SVG** docs, **SHA-256** sealed release manifests, [synthetic pytest suite](.github/workflows/synthetic.yml), `Ruff`, AST-traced standalone demo ZIP packager.
+| CPU workload | Neural inference | End to end, uncached |
+|:---|---:|---:|
+| Rank the catalogue for one buyer | ~15 ms | ~48 ms |
+| Score purchase intent for 2,678 active buyers | 0.64 s | 5.07 s |
+| Score purchase intent for 8,723 buyers | 1.46 s | 11.05 s |
 
----
+## Quick start
 
-## Running with private artifacts
+Run the same synthetic checks as [GitHub Actions](.github/workflows/synthetic.yml) on Linux with Python 3.12. They require no ERP records, model checkpoints or embedding downloads.
+
+```bash
+git clone https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system.git
+cd enterprise-product-recommendation-system
+python3.12 -m venv venv
+./venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+./venv/bin/python -m pip install -r requirements-dev.txt
+PYTHONPATH=. ./venv/bin/pytest tests/ --synthetic-only -q
+```
+
+Start with the [time split tests](tests/test_split.py) and [inference checks](tests/test_deployment_training.py). The public tests check implementation behavior. Reproducing the offline scores requires private transactions and checkpoints.
+
+## Training and deployment
+
+The validation checkpoint uses only the training period. The serving checkpoint was refit on all available data and is kept separate from the benchmark.
+
+
+<details>
+<summary><strong>Dashboard, inference, demo packaging and GPU retraining</strong></summary>
 
 The dashboard and inference commands below assume a prepared release bundle. Training also requires the original data. For a public checkout, use the synthetic tests above.
 
@@ -128,9 +133,22 @@ PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training run \
   --device cuda --amp --activate
 ```
 
+</details>
+
+
+<details>
+<summary><strong>Implementation guide and development commands</strong></summary>
+
+### Technology stack
+
+- **Modeling & Optimization:** `PyTorch` (`BF16 AMP`, SDPA/einsum), custom **`All-Muon + AdamW`** optimizer (`>90%` params orthogonalized via Newton-Schulz), `Wave2BE2ERanker` (`1.40M` params).
+- **Training & Compute:** **Google Colab (NVIDIA L4 24GB GPU)** with pinned GPU-resident ring buffer (`42.8 min` full 100%-data refit); Apple Silicon `MPS` / deterministic `CPU` serving.
+- **Embeddings & Data Pipeline:** **`BAAI/bge-m3`** (`1024D` multilingual text), **Python 3.11+**, **Pandas**, **PyArrow / Parquet**, **NumPy**, **SciPy** (v5 EWMA Fenton-Wilkinson Log-Normal renewal + OOF Platt calibration).
+- **Serving, UI & QA:** Python `ThreadingHTTPServer` REST API, Zero-CDN interactive **HTML5 Canvas 3D + SVG** docs, **SHA-256** sealed release manifests, [synthetic pytest suite](.github/workflows/synthetic.yml), `Ruff`, AST-traced standalone demo ZIP packager.
+
 ---
 
-## Repository Structure
+### Repository structure
 
 | Path | Purpose |
 | :--- | :--- |
@@ -148,7 +166,7 @@ PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training run \
 
 ---
 
-## Testing & Verification
+### Tests and lint
 
 ```bash
 # Fast CI synthetic suite (zero private data or checkpoints required)
@@ -160,3 +178,5 @@ PYTHONPATH=. ./venv/bin/pytest tests/test_deployment_training.py -v
 # Static undefined-symbol check (CI gate)
 ./venv/bin/python -m ruff check recommender tests experiments tools --select F821,F822,F823
 ```
+
+</details>
