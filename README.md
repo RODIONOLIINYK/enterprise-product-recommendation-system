@@ -8,6 +8,8 @@ On **16,623 later validation baskets**, the T2-1 model reached **82.09% Recall@1
 
 ## Run the public tests
 
+[![Synthetic tests and lint](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml/badge.svg)](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml)
+
 The synthetic suite exercises the pipeline without private transactions, trained weights or embedding downloads. From the repository root with Python 3.12 on Linux, follow the [CI environment](.github/workflows/synthetic.yml).
 
 ```bash
@@ -70,7 +72,7 @@ The [experiment log](docs/PROJECT_EVOLUTION.md) tracks changes to the data, pred
 - **Modeling & Optimization:** `PyTorch` (`BF16 AMP`, SDPA/einsum), custom **`All-Muon + AdamW`** optimizer (`>90%` params orthogonalized via Newton-Schulz), `Wave2BE2ERanker` (`1.40M` params).
 - **Training & Compute:** **Google Colab (NVIDIA L4 24GB GPU)** with pinned GPU-resident ring buffer (`42.8 min` full 100%-data refit); Apple Silicon `MPS` / deterministic `CPU` serving.
 - **Embeddings & Data Pipeline:** **`BAAI/bge-m3`** (`1024D` multilingual text), **Python 3.11+**, **Pandas**, **PyArrow / Parquet**, **NumPy**, **SciPy** (v5 EWMA Fenton-Wilkinson Log-Normal renewal + OOF Platt calibration).
-- **Serving, UI & QA:** Python `ThreadingHTTPServer` REST API, Zero-CDN interactive **HTML5 Canvas 3D + SVG** docs, **SHA-256** sealed release manifests, `pytest` (`595` synthetic CI tests), `Ruff`, AST-traced standalone demo ZIP packager.
+- **Serving, UI & QA:** Python `ThreadingHTTPServer` REST API, Zero-CDN interactive **HTML5 Canvas 3D + SVG** docs, **SHA-256** sealed release manifests, [synthetic pytest suite](.github/workflows/synthetic.yml), `Ruff`, AST-traced standalone demo ZIP packager.
 
 ---
 
