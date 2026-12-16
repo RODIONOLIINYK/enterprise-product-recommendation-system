@@ -2,7 +2,7 @@
 
 # B2B Product Recommender
 
-A Transformer that predicts **what a business will buy next** and **when it will reorder**.
+I trained a **PyTorch Transformer** that beat CatBoost on product ranking and extended it to forecast reorders.
 
 [![Synthetic tests and lint](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml/badge.svg)](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml) ![PyTorch](https://img.shields.io/badge/PyTorch-D84427?logo=pytorch&logoColor=white) ![Python 3.12](https://img.shields.io/badge/Python%203.12-3776AB?logo=python&logoColor=white)
 
@@ -12,11 +12,11 @@ A Transformer that predicts **what a business will buy next** and **when it will
 
 ---
 
-A buyer who regularly orders the same lubricant might switch from a 20 L pail to a 200 L drum. The model ranks the underlying formulation first, then resolves the pack size. That lets it learn from repeat purchases across SKUs and measure discovery separately.
+I built a single-stage ranker that combines purchase history, product embeddings and reorder intervals. On **16,623 later orders**, it reached **82.26% Recall@10** against **81.61% for CatBoost**. I then added a purchase-probability head and evaluated it on days with and without orders.
 
 ## Results
 
-Training used **137,765 order baskets** before February 2026. The comparison below uses **16,623 later baskets** from February through June. Both metrics measure ranking at the formulation level.
+I trained on **137,765 orders** before February 2026 and validated on February–June purchases. I grouped pack sizes by formulation, so a customer switching from a 20 L pail to a 200 L drum still counts as a repeat buyer of the same product.
 
 | Model | Recall@10 | NDCG@10 |
 |:---|---:|---:|
@@ -46,13 +46,18 @@ For the discovery-only evaluation, each buyer’s candidate list excludes prior 
 
 ## Architecture
 
+I used self-attention to encode the order history and cross-attention to compare each candidate with prior purchases. A separate discovery head scores products the buyer has never ordered. Evaluating that head independently exposed a trade-off hidden in the aggregate ranking score.
+
+
 [![How purchase history, product features and reorder timing feed the ranking model](docs/architecture_3d.svg)](docs/architecture_3d.svg)
 
 [Interactive 3D diagram](docs/architecture_3d.html) · [Training code](recommender/experiments/v2_full/) · [Serving code](recommender/deployment_training/)
 
 Download the HTML diagram and open it locally to explore the layers.
 
-The full model scores all **1,231 formulations** for a buyer. For the narrower question of who will order tomorrow, the [order gate](recommender/experiments/v2_full/wave2b_models.py) needs only previously purchased formulations, a median of four per buyer. The largest absolute difference from the full model’s order logits was 5.96 × 10⁻⁷.
+### CPU inference
+
+I separated next-day purchase scoring from full catalogue ranking. The [order gate](recommender/experiments/v2_full/wave2b_models.py) processes a median of four previously purchased formulations per buyer instead of all **1,231**. The largest absolute difference from the full model’s order logits was 5.96 × 10⁻⁷.
 
 | CPU workload | Neural inference | End to end, uncached |
 |:---|---:|---:|
