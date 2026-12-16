@@ -1,17 +1,32 @@
-# B2B Product Demand & Replenishment Engine
+# B2B product ranking and replenishment
 
-Production-ready **Single-Stage 5-Span ESMM Neural Recommender (`Wave2BE2ERanker`, T2-1)** for B2B lubricant & chemical replenishment forecasting, cross-sell discovery, and all-buyer purchase-intent ranking.
+Which products is a buyer likely to reorder, and when will the next order arrive? This PyTorch system ranks product formulations across pack sizes and estimates purchase probability over five forecast windows. It scores repeat purchases and new products separately so that strong reorder performance cannot hide weak discovery.
 
-![Wave2BE2ERanker 3D Architecture](docs/architecture_3d.svg)
+On **16,623 later validation baskets**, the T2-1 model reached **82.09% Recall@10** and **0.6561 NDCG@10** at the formulation level. The next-day order model reached **0.8803 ROC-AUC** across 24,878 returning-buyer days, including days without orders. These are offline results from the chronological split.
 
-> **[Open Interactive 3D Architecture Explorer (`docs/architecture_3d.html`)](docs/architecture_3d.html)** · **[Full Technical Architecture Spec (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md)** · **[Project Evolution & Achieved Improvements (`docs/PROJECT_EVOLUTION.md`)](docs/PROJECT_EVOLUTION.md)**
+[Model implementation](recommender/experiments/v2_full/wave2b_models.py) · [Technical design](docs/TECHNICAL_ARCHITECTURE.md) · [Experiment history](docs/PROJECT_EVOLUTION.md) · [CI runs](https://github.com/RODIONOLIINYK/enterprise-product-recommendation-system/actions/workflows/synthetic.yml)
 
----
+## Run the public tests
+
+The synthetic suite exercises the pipeline without private transactions, trained weights or embedding downloads. From the repository root with Python 3.12 on Linux, follow the [CI environment](.github/workflows/synthetic.yml).
+
+```bash
+python3.12 -m venv venv
+./venv/bin/python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+./venv/bin/python -m pip install -r requirements-dev.txt
+PYTHONPATH=. ./venv/bin/pytest tests/ --synthetic-only -q
+```
+
+For a quick code review, start with [chronological splits](tests/test_split.py) and [deployment checks](tests/test_deployment_training.py). Reproducing the reported metrics requires private data and checkpoints. The full-data refit serves live requests and is separate from the model used for validation.
+
+![Model architecture from buyer history to product ranking and purchase probability](docs/architecture_3d.svg)
+
+Download the [interactive architecture diagram](docs/architecture_3d.html) and open the HTML file locally.
 
 ## Key Capabilities
 
-- **Full-Pool 5-Horizon Product Ranking (`Live Inference`):** Scores all **`1,231`** active pack-free formulations across **`43,830`** searchable ERP companies (`8,771` active buyers) in **`~15 ms` model / `~48 ms` total on CPU** across 5 disjoint future windows (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`), resolving each top formulation to the customer's exact pack-size SKU.
-- **Fast Separated `p_purchase` Order Gate (`Buy Now Radar`):** [`Wave2BE2ERanker.forward_order_gate_only()`](recommender/experiments/v2_full/wave2b_models.py) runs strictly over each buyer's seen formulations (`median K = 4` vs. `1,231` catalogue — `158×` smaller, skipping all unseen cross-sell heads) with **`5.96e-7` bit-exact parity** to the full model:
+- **Full-Pool 5-Horizon Product Ranking (`Live Inference`):** Scores all **`1,231`** active pack-free formulations across **`43,830`** searchable ERP companies (`8,771` active buyers) in **`~15 ms` model / `~48 ms` total on CPU** across 5 forecast windows (`1d`, `1–7d`, `8–16d`, `17–30d`, `31–60d`), resolving each top formulation to the customer's exact pack-size SKU.
+- **Fast Separated `p_purchase` Order Gate (`Buy Now Radar`):** [`Wave2BE2ERanker.forward_order_gate_only()`](recommender/experiments/v2_full/wave2b_models.py) uses only previously purchased formulations (median 4 of 1,231) and skips cross-sell scoring. The maximum absolute logit difference from full scoring was **`5.96e-7`**.
   - **Active 90d (`2,678` buyers):** `0.64 s` neural gate (`0.24 ms/buyer`), `5.07 s` fresh end-to-end, `1.0 ms` cached.
   - **All ERP Buyers (`8,723` buyers):** `1.46 s` neural gate (`0.17 ms/buyer`), `11.05 s` fresh end-to-end, `2.3 ms` cached.
 - **Out-of-Time Train → Val Validation (`Historical Validation`):** Runs the companion **Train-Split T2-1 model** (trained strictly `< 2026-02-01`, zero held-out Test `>= 2026-07-01` access) live over all **`16,623` Validation baskets (`2026-02-02 .. 2026-06-30`)** for both **Basket Ranking Validation** and **`p_purchase` Val-Date Backtesting** against actual orders.
@@ -19,7 +34,7 @@ Production-ready **Single-Stage 5-Span ESMM Neural Recommender (`Wave2BE2ERanker
 
 ---
 
-## Verified Out-of-Time Validation Results (Train `< 2026-02-01` → Val `2026-02-02 .. 2026-06-30`)
+## Out-of-time validation (Train `< 2026-02-01` → Val `2026-02-02 .. 2026-06-30`)
 
 | Benchmark | Metric | T2-1 5-Span ESMM (`best_ndcg.pt`, Ep 4) |
 | :--- | :--- | ---: |
@@ -33,20 +48,20 @@ Production-ready **Single-Stage 5-Span ESMM Neural Recommender (`Wave2BE2ERanker
 
 ---
 
-## Project Evolution & Achieved Improvements
+## Experiment history
 
-Full phase-by-phase history with verified ground-truth numbers is documented in [`docs/PROJECT_EVOLUTION.md`](docs/PROJECT_EVOLUTION.md):
+The [experiment log](docs/PROJECT_EVOLUTION.md) tracks changes to the data, prediction target and model. Compare scores only within the same evaluation protocol. Phase 7 reports a separate held-out result for trained pairs. Phase 9 measures serving speed and numerical agreement.
 
-| Stage | Milestone | Recall@10 | NDCG@10 | Key Win |
+| Stage | Milestone | Recall@10 or latency | NDCG@10 or logit difference | Finding |
 | :--- | :--- | :---: | :---: | :--- |
 | **Phase 1** | Popularity Baseline (strict temporal split) | `17.88%` | `0.0925` | Zero-leakage benchmark floor |
 | **Phase 2** | First Two-Tower (`BAAI/bge-m3` + History Transformer) | `47.60%` | `0.3007` | **`+29.72 pp`** Recall@10 |
 | **Phase 3–4** | `UPS-CANR` Cross-Attn + Rolling Pool + Bilinear Stats Attn | `76.15%` | `0.5924` | **`+28.55 pp`** Recall@10, `11.25%` New@10 |
 | **Phase 5** | Rolling Causality (`< t`) + 100-Slates | `77.10%` | `0.6022` | Beat CatBoost (`75.82%`) by **`+1.28 pp`** & **`+53`** new hits |
 | **Phase 6** | Canonical `base_name` Unification + Full-Pool Stage 5 | `80.89%` | `0.6346` | **`400×`** speedup (`1,845 ms → 4.6 ms`), `21.62%` New@10 |
-| **Phase 7** | 3-Year `v2_full` Single-Stage E2E (`Wave2BE2ERanker`) | `82.26%` | `0.65476` | Beat `v2_full` CatBoost (`81.61%`), **`52.27%`** Pure Unseen@10, **`83.03%`** 7.4-mo Test |
+| **Phase 7** | 3-Year `v2_full` Single-Stage E2E (`Wave2BE2ERanker`) | `82.26%` | `0.65476` | Beat `v2_full` CatBoost (`81.61%`), **`52.27%`** Pure Unseen@10, **`83.03%`** held-out Recall@10 on trained pairs |
 | **Phase 8** | **T2-1 5-Span ESMM + v5 Log-Normal + All-Muon** | `82.09%` | **`0.65614`** | **Order Gate AUC `0.8803`**, **OOF ECE `0.0007`**, 4 future horizons `78.5%–80.3%` |
-| **Phase 9** | **100%-Data Colab L4 Refit + Separated Buy-Now Gate + Demo ZIP** | `~15 ms` live | `5.96e-7` parity | **`0.24 ms/buyer`** Buy-Now (`87×` neural / `38×` E2E speedup), **`12.4×`** Top-20 Val-date lift |
+| **Phase 9** | **100%-Data Colab L4 Refit + Separated Buy-Now Gate + Demo ZIP** | `~15 ms` live | `5.96e-7` max difference | **`0.24 ms/buyer`** Buy-Now (`87×` neural / `38×` E2E speedup), **`12.4×`** Top-20 Val-date lift |
 
 ---
 
@@ -59,7 +74,9 @@ Full phase-by-phase history with verified ground-truth numbers is documented in 
 
 ---
 
-## Quick Start
+## Running with private artifacts
+
+The dashboard and inference commands below assume a prepared release bundle. Training also requires the original data. For a public checkout, use the synthetic tests above.
 
 ### 1. Environment Setup
 ```bash
@@ -76,9 +93,10 @@ Open **http://127.0.0.1:8780/** — includes **Live Inference**, **Buy Now Radar
 
 ### 3. CLI Inference & All-Buyers Scan
 ```bash
+# Set CUSTOMER_ID to a buyer in your local data before running this command.
 # Single customer live recommendations (1,231 formulations, 5 horizons)
 PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training infer \
-  --customer-id КЛН-С028044 --top-k 20 --no-lazy-text
+  --customer-id "$CUSTOMER_ID" --top-k 20 --no-lazy-text
 
 # Fast separated p_purchase scan across active 90d buyers
 PYTHONPATH=. ./venv/bin/python -m recommender.deployment_training buy-now \
